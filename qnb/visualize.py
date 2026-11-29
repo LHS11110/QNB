@@ -524,7 +524,7 @@ def probe_lean_lsp(vm_id, file_path, document, entries=None):
     return lines, queries, lsp_rows
 
 
-def collect_lean_visualization(vm_id, file_path, document, *, status, rows, definitions, entries, output, pre_probed=None):
+def collect_lean_visualization(vm_id, file_path, document, *, status, rows, definitions, entries, output, pre_probed=None, derivations=()):
     """Collect Lean 4 tactic-by-tactic goals, proposition computation traces, and 4-stage pipeline."""
     has_live_goals = (
         pre_probed is not None
@@ -645,6 +645,7 @@ def collect_lean_visualization(vm_id, file_path, document, *, status, rows, defi
         "steps": steps,
         "pipeline": pipeline,
         "declarations": decls,
+        "derivations": list(derivations),
         "recovered": recovered,
         "output": output,
     }

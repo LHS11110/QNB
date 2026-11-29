@@ -1217,6 +1217,16 @@ html[data-ide-theme="dark"] .viz-return-pill { color: #93c5fd; }
 .viz-step-hint { margin: 0; font-size: .82rem; line-height: 1.5; }
 
 .viz-subhead, .viz-section h4, .viz-decls h4 { margin: .2rem 0 .35rem; font-size: .74rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.viz-lean-derivations { min-width: 0; padding: .65rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--background); }
+.viz-lean-derivations select { max-width: 100%; margin-bottom: .5rem; }
+.viz-derivation-viewport { overflow: auto; max-height: 28rem; padding: .75rem; border: 1px solid var(--line); border-radius: .45rem; }
+.viz-inference { display: flex; flex-direction: column; justify-content: flex-end; }
+.viz-derivation-viewport > .viz-inference { width: max-content; margin-inline: auto; }
+.viz-inference-premises { display: flex; justify-content: center; align-items: end; gap: 1rem; }
+.viz-inference-separator { display: flex; align-items: center; gap: .35rem; margin-top: .2rem; color: var(--muted); font-size: .72rem; }
+.viz-inference-line { flex: 1; min-width: 1rem; border-top: 1px solid var(--text); }
+.viz-inference-judgment { padding: .12rem .2rem .35rem; text-align: center; white-space: pre-wrap; font-size: .8rem; }
+.viz-inference-judgment code { color: inherit; }
 .viz-lean-goals { display: grid; gap: .5rem; }
 .viz-goal-card { border: 1px solid var(--line); border-radius: .65rem; background: var(--background); overflow: hidden; }
 .viz-goal-head { display: flex; align-items: center; gap: .45rem; padding: .34rem .6rem; background: var(--surface); border-bottom: 1px solid var(--line); }

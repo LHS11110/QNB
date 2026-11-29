@@ -952,6 +952,55 @@ window.QNBVisualizer = (() => {
     goalsBox.replaceChildren(...nodes);
   }
 
+  function renderInference(node) {
+    const inference = el("div", undefined, "viz-inference");
+    const premises = node.premises || [];
+    if (premises.length) {
+      const branch = el("div", undefined, "viz-inference-premises");
+      branch.append(...premises.map(renderInference));
+      inference.append(branch);
+    }
+    const ruleName = { hyp: "가정", ref: "참조", term: "항" }[node.rule] || node.rule;
+    const separator = el("div", undefined, "viz-inference-separator");
+    const label = el("span", node.binder ? `${ruleName} [${node.binder}]` : ruleName);
+    label.title = node.constant || (node.rule === "⋯" ? "표시 한도를 초과한 하위 증명" : "");
+    separator.append(el("span", undefined, "viz-inference-line"), label);
+    const judgment = el("div", undefined, "viz-inference-judgment");
+    const text = premises.length ? node.type : `${node.term} : ${node.type}`;
+    judgment.append(el("code", text));
+    judgment.title = `${node.term} : ${node.type}`;
+    inference.append(separator, judgment);
+    return inference;
+  }
+
+  function renderLeanDerivations(viz) {
+    const box = $("viz-lean-derivations");
+    box.replaceChildren();
+    const proofs = viz.derivations || [];
+    box.hidden = !proofs.length;
+    if (!proofs.length) return;
+
+    const selector = el("select");
+    selector.setAttribute("aria-label", "자연 연역으로 볼 증명");
+    for (const [index, proof] of proofs.entries()) {
+      const option = el("option", `${proof.name} · ${proof.line}행`);
+      option.value = String(index);
+      selector.append(option);
+    }
+    const viewport = el("div", undefined, "viz-derivation-viewport");
+    viewport.tabIndex = 0;
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", "자연 연역 추론 트리");
+    const render = () => {
+      viewport.replaceChildren(renderInference(proofs[Number(selector.value)].tree));
+      viewport.scrollTop = viewport.scrollHeight;
+      viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2;
+    };
+    selector.onchange = render;
+    box.append(el("h4", "자연 연역", "viz-subhead"), selector, viewport);
+    render();
+  }
+
   function renderLeanViz(viz, context = {}) {
     stopLeanPlay();
     leanViz = viz;
@@ -964,6 +1013,7 @@ window.QNBVisualizer = (() => {
     if (!viz) return;
 
     renderLeanPipeline(viz.pipeline);
+    renderLeanDerivations(viz);
     const slider = $("viz-lean-slider");
     slider.max = String(Math.max(0, (viz.steps?.length || 1) - 1));
     slider.disabled = !hasSteps;

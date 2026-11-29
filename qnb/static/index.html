@@ -1314,11 +1314,12 @@
             <div id="viz-lean-empty" class="viz-empty">
               <div class="viz-empty-icon">⊢</div>
               <h3>증명 상태가 눈앞에서 변화합니다</h3>
-              <p>왼쪽에서 Lean 4 셀 또는 <code>.lean</code> 파일을 실행(<code>Shift+Enter</code>)하면, 각 전술(tactic)마다 <strong>가정(Context)</strong>과 <strong>증명 목표(⊢ Goal)</strong>가 어떻게 변환되고 커널이 검증하는지 단계별로 확인할 수 있습니다.</p>
+              <p>왼쪽에서 Lean 4 셀 또는 <code>.lean</code> 파일을 실행(<code>Shift+Enter</code>)하면, 커널이 검사한 증명항의 <strong>자연 연역 트리</strong>와 전술에 따른 가정 및 목표의 변화를 확인할 수 있습니다.</p>
               <button type="button" class="primary viz-open-examples">✦ Lean 4 학습 예제로 체험하기</button>
             </div>
             <div id="viz-lean-content" class="viz-scroll" hidden>
               <div id="viz-lean-pipeline" class="viz-pipeline"></div>
+              <section id="viz-lean-derivations" class="viz-lean-derivations" hidden></section>
               <div class="viz-scrubber">
                 <div class="viz-controls">
                   <button id="viz-lean-first" type="button" title="처음">⏮</button>

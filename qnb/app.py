@@ -1598,11 +1598,13 @@ def serve_vm_request(ws, operation):
 def _run_lean_document(vm_id, owner, file_path, document, *, want_viz=False):
     lookup = lambda name: store.lookup_declaration(owner, name)
     pre_probed = None
+    derivations = []
     if want_viz:
         # Execute Lean kernel check and LSP goal+hover probing concurrently in the VM.
         with ThreadPoolExecutor(max_workers=2) as pool:
             kernel_future = pool.submit(
                 runtime.check_lean, vm_id, file_path, document, 0, secrets.token_hex(24), lookup,
+                derivations=derivations,
             )
             probe_future = pool.submit(visualize.probe_lean_lsp, vm_id, file_path, document, None)
             status, output, rows, names, definitions, entries, imported = kernel_future.result()
@@ -1634,7 +1636,7 @@ def _run_lean_document(vm_id, owner, file_path, document, *, want_viz=False):
         result["visualization"] = visualize.collect_lean_visualization(
             vm_id, file_path, document,
             status=status, rows=rows, definitions=definitions, entries=entries, output=output,
-            pre_probed=pre_probed,
+            pre_probed=pre_probed, derivations=derivations,
         )
     return result
 

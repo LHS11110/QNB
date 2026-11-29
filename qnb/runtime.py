@@ -417,7 +417,7 @@ def lean_cell_source(cell):
     return code
 
 
-def lean_command(document, directory, marker, archives, *, allow_local_axioms=False):
+def lean_command(document, directory, marker, archives, *, allow_local_axioms=False, want_derivations=False):
     # Only encoded data and shell-quoted arguments enter the fixed VM command.
     from shlex import quote
 
@@ -430,7 +430,7 @@ def lean_command(document, directory, marker, archives, *, allow_local_axioms=Fa
         if not archives
         else f"printf '%s' '{b64(gzip.compress(saved, mtime=0))}' | /usr/bin/base64 -d | /usr/bin/gzip -d > \"$tmp/archives.json\""
     )
-    extra_flag = " allow-local-axioms" if allow_local_axioms else ""
+    flags = (" allow-local-axioms" if allow_local_axioms else "") + (" derivations" if want_derivations else "")
     return f"""(
 set -e
 cd -- {working}
@@ -452,12 +452,12 @@ if [ ! -x "$bin" ] && [ -x "$lean_root/bin/leanc" ]; then
 fi
 export LEAN_PATH="$PWD:/workspace"
 if [ -x "$bin" ]; then
-  LEAN_SYSROOT="$lean_root" "$bin" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{extra_flag}
+  LEAN_SYSROOT="$lean_root" "$bin" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{flags}
 else
   if [ ! -f "$tmp/Inspect.lean" ]; then
     printf '%s' '{INSPECTOR_GZ}' | /usr/bin/base64 -d | /usr/bin/gzip -d > "$tmp/Inspect.lean"
   fi
-  "$lean" --run "$tmp/Inspect.lean" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{extra_flag}
+  "$lean" --run "$tmp/Inspect.lean" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{flags}
 fi
 printf '\\n%s\\n' '{marker}'
 /bin/cat "$tmp/report.json"
@@ -548,9 +548,11 @@ def recovery_line(diagnostics, selected, line):
     return line
 
 
-def lean_attempt(vm_id, file_path, document, marker, archives, *, preparing=False, allow_local_axioms=False):
+def lean_attempt(vm_id, file_path, document, marker, archives, *, preparing=False,
+                 allow_local_axioms=False, want_derivations=False):
     command = lean_command(
-        document, posixpath.dirname(file_path), marker, archives, allow_local_axioms=allow_local_axioms
+        document, posixpath.dirname(file_path), marker, archives,
+        allow_local_axioms=allow_local_axioms, want_derivations=want_derivations,
     )
     if len(command.encode()) > 65536:
         raise RequestError("Lean 소스와 저장된 선언이 VM 실행 한도를 초과했습니다.", 413)
@@ -596,13 +598,15 @@ def ensure_lean_ready(vm_id, marker):
         lean_ready_until[vm_id] = time.monotonic() + LEAN_READY_TTL
 
 
-def _run_lean_with_recovery(vm_id, file_path, document, marker, lookup, *, allow_local_axioms=False):
+def _run_lean_with_recovery(vm_id, file_path, document, marker, lookup, *,
+                            allow_local_axioms=False, want_derivations=False):
     entries, bindings = [], {}
     attempted = set()
     ensure_lean_ready(vm_id, marker)
     while True:
         inspection, output = lean_attempt(
-            vm_id, file_path, document, marker, entries, allow_local_axioms=allow_local_axioms
+            vm_id, file_path, document, marker, entries,
+            allow_local_axioms=allow_local_axioms, want_derivations=want_derivations,
         )
         if inspection is None:
             lean_ready_until.pop(vm_id, None)
@@ -650,10 +654,10 @@ def _resolve_imported(inspection, bindings):
     return imported
 
 
-def check_lean(vm_id, file_path, document, offset, marker, lookup):
+def check_lean(vm_id, file_path, document, offset, marker, lookup, *, derivations=None):
     try:
         inspection, output, entries, bindings = _run_lean_with_recovery(
-            vm_id, file_path, document, marker, lookup
+            vm_id, file_path, document, marker, lookup, want_derivations=derivations is not None,
         )
         if inspection is None:
             return 1, output, [], [], [], [], {}
@@ -679,6 +683,8 @@ def check_lean(vm_id, file_path, document, offset, marker, lookup):
         elif rejected:
             notes.append("검증 조건을 충족하지 않아 DB 저장에서 제외된 정리 · " + ", ".join(rejected))
         output = "\n".join(filter(None, [output, *notes]))
+        if derivations is not None:
+            derivations.extend(inspection.get("derivations", []))
     except RequestError:
         lean_ready_until.pop(vm_id, None)
         raise

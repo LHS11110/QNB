@@ -264,18 +264,23 @@ class VisualizeEndpointTests(unittest.TestCase):
             self.assertEqual(body["visualization"]["kind"], "python")
             self.assertEqual(body["outputs"][0]["text"], "42\n")
 
+            derivation = {"name": "t", "line": 1, "tree": {
+                "rule": "⊤I", "term": "True.intro", "type": "True", "premises": [],
+            }}
+
+            def checked_with_derivation(*args, derivations):
+                derivations.append(derivation)
+                return 0, "", [], [], [], [], {}
+
             with patch("qnb.runtime.configure_disk"), \
-                    patch("qnb.runtime.check_lean", return_value=(0, "", [], [], [], [], {})), \
-                    patch("qnb.visualize.probe_lean_lsp", return_value=([], [], {})), \
-                    patch("qnb.visualize.collect_lean_visualization", return_value={
-                        "kind": "lean4", "path": "/b.lean", "ok": True,
-                        "steps": [], "pipeline": [], "declarations": [], "recovered": [], "output": "Lean 검사 통과",
-                    }):
+                    patch("qnb.runtime.check_lean", side_effect=checked_with_derivation), \
+                    patch("qnb.visualize.probe_lean_lsp", return_value=([], [], {})):
                 lean_res = client.post("/api/visualize", json={
                     "path": "/b.lean", "language": "lean4", "code": "theorem t : True := True.intro",
                 })
             self.assertEqual(lean_res.status_code, 200)
             self.assertEqual(lean_res.get_json()["visualization"]["kind"], "lean4")
+            self.assertEqual(lean_res.get_json()["visualization"]["derivations"], [derivation])
 
             cat_res = client.post("/api/visualize", json={
                 "path": "/cat.cat",
