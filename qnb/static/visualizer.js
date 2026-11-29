@@ -2601,6 +2601,138 @@ window.QNBVisualizer = (() => {
       }
       summaryBox.replaceChildren(...(items.length ? [el("h4", "범주론 정리 검증 목록"), ...items] : []));
     }
+    renderCatDatabase(viz.database);
+  }
+
+  // ---------- categorical databases (schema = category, instance = functor to Set) ----------
+
+  function catdbCell(value) {
+    if (value === null || value === undefined) return el("td", "null", "catdb-null");
+    return el("td", typeof value === "string" ? value : JSON.stringify(value));
+  }
+
+  function catdbTable(table) {
+    const wrap = el("div", undefined, "catdb-table-wrap");
+    const caption = el("div", undefined, "catdb-table-caption");
+    caption.append(el("strong", table.entity), el("small", `${table.total}행`));
+    const grid = el("table", undefined, "catdb-table");
+    const head = el("tr");
+    head.append(el("th", "id"));
+    for (const col of table.columns) {
+      const th = el("th", col.name);
+      th.append(el("small", col.kind === "fk" ? ` → ${col.target}` : ` : ${col.type}`));
+      head.append(th);
+    }
+    const thead = el("thead");
+    thead.append(head);
+    const tbody = el("tbody");
+    for (const row of table.rows) {
+      const tr = el("tr");
+      row.forEach((value, i) => tr.append(i === 0 ? el("th", value) : catdbCell(value)));
+      tbody.append(tr);
+    }
+    grid.append(thead, tbody);
+    wrap.append(caption, grid);
+    if (table.total > table.rows.length) wrap.append(el("small", `처음 ${table.rows.length}행만 표시`, "catdb-note"));
+    return wrap;
+  }
+
+  function renderCatDatabase(db) {
+    const box = $("viz-cat-db");
+    if (!box) return;
+    box.hidden = !db;
+    if (!db) { box.replaceChildren(); return; }
+    const children = [el("h4", "범주형 데이터베이스")];
+    for (const schema of db.schemas || []) {
+      const card = el("div", undefined, "viz-decl-card catdb-schema");
+      const head = el("div", undefined, "viz-decl-head");
+      head.append(el("span", "schema", "viz-decl-kind"), el("strong", schema.name),
+        el("span", `entity ${schema.entities.length} · fk ${Object.keys(schema.fks).length} · eq ${schema.equations.length}`, "viz-decl-line"));
+      card.append(head);
+      for (const eq of schema.equations) card.append(el("div", `${eq.name} : ${eq.text}`, "viz-decl-deps"));
+      children.push(card);
+    }
+    for (const mapping of db.mappings || []) {
+      const card = el("div", undefined, "viz-decl-card");
+      const head = el("div", undefined, "viz-decl-head");
+      head.append(el("span", "mapping", "viz-decl-kind"), el("strong", `${mapping.name} : ${mapping.source} → ${mapping.target}`));
+      card.append(head);
+      for (const warn of mapping.warnings || []) card.append(el("div", warn, "viz-decl-deps"));
+      children.push(card);
+    }
+    const stored = new Map((db.persisted || []).map((p) => [p.database + "/" + p.instance, p]));
+    for (const inst of db.instances || []) {
+      const card = el("div", undefined, "viz-decl-card catdb-instance");
+      const head = el("div", undefined, "viz-decl-head");
+      const saved = Boolean(inst.database) && stored.has(inst.database + "/" + inst.name);
+      head.append(el("span", "instance", "viz-decl-kind"), el("strong", `${inst.name} : ${inst.schema}`), el("span", inst.origin, "viz-decl-line"));
+      if (inst.database) {
+        head.append(el("span", saved ? `✓ ${inst.database} 저장됨` : `→ ${inst.database} (미반영)`, "catdb-badge" + (saved ? " saved" : "")));
+      }
+      card.onclick = () => host?.highlightLine(catContext.path, catContext.cell, inst.line, "lean", true);
+      card.append(head, ...inst.tables.map(catdbTable));
+      children.push(card);
+    }
+    const drops = (db.persisted || []).filter((p) => p.op === "drop");
+    for (const d of drops) children.push(el("div", `${d.database}.${d.instance} ${d.existed ? "삭제됨" : "(저장된 테이블 없음)"}`, "catdb-note"));
+    const storeBox = el("div", undefined, "catdb-store");
+    const browse = el("button", "저장소 보기", "catdb-btn");
+    browse.type = "button";
+    browse.onclick = () => loadCatdbStore(storeBox);
+    children.push(browse, storeBox);
+    box.replaceChildren(...children);
+  }
+
+  async function loadCatdbStore(box) {
+    box.replaceChildren(el("small", "불러오는 중…", "catdb-note"));
+    let data;
+    try {
+      data = await host.api("catdb");
+    } catch (error) {
+      box.replaceChildren(el("small", error.message, "catdb-note error"));
+      return;
+    }
+    if (!data.configured) {
+      box.replaceChildren(el("small", "지정된 범주형 데이터베이스(QNB_CATDB_DSN)가 없습니다.", "catdb-note"));
+      return;
+    }
+    if (!data.databases.length) {
+      box.replaceChildren(el("small", "저장된 인스턴스가 없습니다. `database hr` 후 `instance I : S in hr`로 저장하세요.", "catdb-note"));
+      return;
+    }
+    const items = [];
+    for (const db of data.databases) {
+      items.push(el("div", `${db.name} (${db.namespace})`, "catdb-store-db"));
+      for (const inst of db.instances) {
+        const row = el("div", undefined, "catdb-store-row");
+        const counts = Object.entries(inst.rowCounts).map(([e, n]) => `${e} ${n}`).join(" · ");
+        row.append(el("strong", `${inst.name} : ${inst.schema}`), el("small", counts));
+        const status = el("small", "", "catdb-note");
+        const check = el("button", "무결성 검사", "catdb-btn");
+        check.type = "button";
+        check.onclick = async () => {
+          try {
+            const res = await host.api("catdb/check?" + new URLSearchParams({ database: db.name, instance: inst.name }));
+            status.textContent = res.ok ? "✓ 모든 경로 등식 성립"
+              : "✕ " + res.violations.slice(0, 3).map((v) => `${v.entity} ${v.row} · ${v.equation} (${v.lhs} ≠ ${v.rhs})`).join(", ");
+          } catch (error) { status.textContent = error.message; }
+        };
+        row.append(check);
+        if (data.canManage) {
+          const drop = el("button", "삭제", "catdb-btn danger");
+          drop.type = "button";
+          drop.onclick = async () => {
+            if (!confirm(`${db.name}의 인스턴스 ${inst.name} 테이블을 삭제할까요?`)) return;
+            try { await host.api("catdb/drop", { database: db.name, instance: inst.name }); loadCatdbStore(box); }
+            catch (error) { status.textContent = error.message; }
+          };
+          row.append(drop);
+        }
+        row.append(status);
+        items.push(row);
+      }
+    }
+    box.replaceChildren(...items);
   }
 
   function showExecutionResult(viz, context = {}) {

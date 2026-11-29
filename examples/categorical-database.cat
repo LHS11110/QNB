@@ -1,0 +1,44 @@
+-- 범주형 데이터베이스 예제: 스키마는 범주, 인스턴스는 스키마에서 Set으로 가는 함자입니다.
+-- `in hr` 인스턴스는 검증을 통과하면 지정된 범주형 DB(QNB_CATDB_DSN)에 테이블로 저장됩니다.
+
+database hr
+
+schema Emp
+  entity Employee, Department
+  fk manager : Employee -> Employee
+  fk worksIn : Employee -> Department
+  fk secretary : Department -> Employee
+  attr name : Employee -> String
+  attr salary : Employee -> Int
+  attr title : Department -> String
+  eq bossDept : worksIn ∘ manager = worksIn          -- 상사는 같은 부서
+  eq secDept : worksIn ∘ secretary = id(Department)  -- 비서는 그 부서 소속
+  eq idem : manager ∘ manager = manager
+
+instance I : Emp in hr
+  Department math { title = "Mathematics", secretary = noether }
+  Department cs { title = "Computer Science", secretary = hopper }
+  Employee noether { name = "Emmy Noether", manager = noether, worksIn = math, salary = 120 }
+  Employee hilbert { name = "David Hilbert", manager = noether, worksIn = math }
+  Employee hopper { name = "Grace Hopper", manager = hopper, worksIn = cs }
+
+-- 스키마의 경로 등식은 `Emp.<이름>` 공리로 증명에 쓸 수 있습니다.
+theorem bossOfBoss : worksIn ∘ manager ∘ manager = worksIn by
+  rw [Emp.bossDept]
+  rw [Emp.bossDept]
+  rfl
+
+-- Δ (pullback): Emp 인스턴스를 더 단순한 스키마로 옮깁니다.
+schema Directory
+  entity Person
+  attr label : Person -> String
+  attr dept : Person -> String
+
+mapping F : Directory -> Emp
+  entity Person -> Employee
+  attr label -> name
+  attr dept -> title ∘ worksIn
+
+instance People : Directory := delta F I in hr
+
+-- 저장된 인스턴스는 다른 노트북에서 `instance J : Emp from hr.I` 로 다시 불러옵니다.

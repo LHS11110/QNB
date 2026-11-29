@@ -2315,3 +2315,25 @@ body[data-view="ide"] label:has(> input[type="checkbox"]:checked:not(.native-che
   background: var(--surface-paper); border: 1px solid var(--border-hair); font-size: 12px;
 }
 .demo-dbg-row strong { font-family: var(--font-mono); font-size: 10.5px; color: var(--ash); min-width: 64px; }
+
+/* Categorical databases in the category pane */
+.viz-catdb { display: grid; gap: .45rem; margin-top: .6rem; }
+.catdb-instance { cursor: default; }
+.catdb-table-wrap { display: grid; gap: .2rem; overflow-x: auto; }
+.catdb-table-caption { display: flex; align-items: baseline; gap: .4rem; font-size: .78rem; }
+.catdb-table-caption small, .catdb-note { color: var(--muted); font-size: .72rem; }
+.catdb-note.error { color: #dc2626; }
+.catdb-table { border-collapse: collapse; font: .74rem var(--mono); min-width: 100%; }
+.catdb-table th, .catdb-table td { border: 1px solid var(--line); padding: .16rem .4rem; text-align: left; white-space: nowrap; }
+.catdb-table thead th { background: var(--surface); font-weight: 700; }
+.catdb-table thead small { color: var(--muted); font-weight: 400; }
+.catdb-table tbody th { font-weight: 600; }
+.catdb-null { color: var(--muted); font-style: italic; }
+.catdb-badge { margin-left: auto; font: 600 .66rem var(--mono); padding: .08rem .4rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.catdb-badge.saved { color: var(--green); border-color: rgba(21, 128, 61, .42); }
+.catdb-btn { justify-self: start; font-size: .74rem; padding: .2rem .55rem; border-radius: .4rem; border: 1px solid var(--line); background: var(--background); color: inherit; cursor: pointer; }
+.catdb-btn:hover { border-color: var(--primary); }
+.catdb-btn.danger:hover { border-color: #dc2626; color: #dc2626; }
+.catdb-store { display: grid; gap: .3rem; }
+.catdb-store-db { font: 700 .74rem var(--mono); margin-top: .2rem; }
+.catdb-store-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; font-size: .78rem; padding: .3rem .45rem; border: 1px solid var(--line); border-radius: .45rem; }

@@ -1011,10 +1011,8 @@ _HINT_MAP = {
 }
 
 
-def verify_and_visualize(file_path: str, source: str):
-    """Parse, type-check, verify proofs, and build Category Theory diagram & step trace."""
-    lines = source.replace("\r\n", "\n").split("\n")
-    env = {
+def new_env():
+    return {
         "categories": [],
         "objects": {},
         "morphisms": {},
@@ -1031,6 +1029,20 @@ def verify_and_visualize(file_path: str, source: str):
         "injections": {},
         "laws": {},
     }
+
+
+def verify_and_visualize(file_path: str, source: str, database=None):
+    """Parse, type-check, verify proofs, and build Category Theory diagram & step trace.
+
+    ``database`` is the categorical database store (see :mod:`qnb.catdb_store`) used to load
+    instances ``from`` a database and to materialize instances declared ``in`` one.
+    """
+    from . import catdb
+
+    lines = source.replace("\r\n", "\n").split("\n")
+    env = new_env()
+    db_state = catdb.DatabaseState(env, database)
+    db_blocks, db_body_lines = catdb.split_blocks(lines)
 
     steps = []
     theorems = []
@@ -1066,6 +1078,26 @@ def verify_and_visualize(file_path: str, source: str):
         })
 
     for idx, raw_line in enumerate(lines, start=1):
+        if idx in db_body_lines:
+            continue
+        if idx in db_blocks:
+            header, body = db_blocks[idx]
+            try:
+                if cur_thm is not None:
+                    open_name = cur_thm["name"]
+                    cur_thm = None
+                    raise CatTypeError(f"정리 `{open_name}` 증명이 `rfl` 또는 `qed`로 닫히지 않았습니다.")
+                info = db_state.handle(idx, header, body)
+                steps.append({
+                    "index": len(steps), "line": idx, "endLine": body[-1][0] if body else idx,
+                    "code": raw_line, "status": "decl", **info,
+                })
+            except catdb.CatDBError as exc:
+                at = exc.line or idx
+                record_error(at, lines[at - 1], str(exc))
+            except (ParseError, CatTypeError, ValueError) as exc:
+                record_error(idx, raw_line, str(exc))
+            continue
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -1572,17 +1604,47 @@ def verify_and_visualize(file_path: str, source: str):
     else:
         summary_out = first_error
 
+    proof_ok = ok
+    persist_stage = None
+    persisted = []
+    if db_state.plan:
+        if not ok:
+            persist_stage = {"id": "persist", "label": "데이터베이스 반영", "status": "skipped",
+                             "detail": "검증이 끝나지 않아 테이블을 바꾸지 않았습니다"}
+        elif database is None:
+            ok = False
+            summary_out = "범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않아 `in <데이터베이스>` 인스턴스를 저장하지 못했습니다."
+            persist_stage = {"id": "persist", "label": "데이터베이스 반영", "status": "error", "detail": "저장소 미설정"}
+        else:
+            try:
+                persisted = database.apply(db_state.plan)
+            except Exception as exc:  # report store failures in the cell output
+                ok = False
+                summary_out = f"범주형 데이터베이스 반영 실패: {exc}"
+                persist_stage = {"id": "persist", "label": "데이터베이스 반영", "status": "error", "detail": str(exc)}
+            else:
+                stored = [p for p in persisted if p["op"] == "store"]
+                tables = sum(len(p.get("tables", [])) for p in stored)
+                note = f"데이터베이스 반영 · 인스턴스 {len(stored)}개 · 테이블 {tables}개"
+                dropped = [p for p in persisted if p["op"] == "drop"]
+                if dropped:
+                    note += f" · 삭제 {len(dropped)}개"
+                summary_out = f"{summary_out}\n{note}"
+                persist_stage = {"id": "persist", "label": "데이터베이스 반영", "status": "ok", "detail": note}
+
     diagram = _build_diagram(env)
     pipeline = [
         {"id": "parse", "label": "범주 구문 분석", "status": "ok" if not first_error else "error",
          "detail": f"범주 {len(env['categories'])}개 · 대상 {len(env['objects'])}개"},
         {"id": "type", "label": "정의역·공역 검사", "status": "ok" if not first_error else "error",
          "detail": f"사상 {len(env['morphisms'])}개 · 함자 {len(env['functors'])}개"},
-        {"id": "proof", "label": "도식 가환 증명", "status": "ok" if ok else "error",
+        {"id": "proof", "label": "도식 가환 증명", "status": "ok" if proof_ok else "error",
          "detail": f"정리 {verified_count}/{len(theorems)}개 완료" if theorems else "선언 전용"},
         {"id": "diagram", "label": "가환 도식 생성", "status": "ok",
          "detail": f"노드 {len(diagram['nodes'])}개 · 화살 {len(diagram['edges'])}개"},
     ]
+    if persist_stage:
+        pipeline.append(persist_stage)
 
     return {
         "exitCode": 0 if ok else 1,
@@ -1618,5 +1680,6 @@ def verify_and_visualize(file_path: str, source: str):
             "steps": steps,
             "pipeline": pipeline,
             "error": first_error,
+            "database": dict(db_state.to_json(), persisted=persisted) if db_state.used else None,
         },
     }

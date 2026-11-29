@@ -18,8 +18,11 @@ services:
       QNB_SMTP_FROM: "${QNB_SMTP_FROM:-}"
       QNB_SMTP_SECURITY: "${QNB_SMTP_SECURITY:-starttls}"
       QNB_SECRET_KEY: "${QNB_SECRET_KEY:-}"
+      # Categorical database instances (`instance I : S in <db>` in .cat sources) are materialized here.
+      QNB_CATDB_DSN: "${QNB_CATDB_DSN:-host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog}"
     volumes:
       - qnb-data:/data
+      - catdb-socket:/var/run/catdb
       - type: bind
         source: "${QNB_VM_SOCKET_DIR:-/run/agora-runtime}"
         target: /run/agora-runtime
@@ -27,7 +30,7 @@ services:
         bind:
           create_host_path: false
     networks: [frontend, graph]
-    depends_on: [neo4j]
+    depends_on: [neo4j, catdb]
   persistence:
     image: qnb-web
     build: .
@@ -54,6 +57,19 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - postgres-socket:/var/run/postgresql
     network_mode: none
+  catdb:
+    # Dedicated PostgreSQL for categorical database tables, separate from the proof journal.
+    image: postgres:16
+    command: ["postgres", "-c", "listen_addresses="]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: qnb_catalog
+      POSTGRES_DB: qnb_catalog
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - catdb-data:/var/lib/postgresql/data
+      - catdb-socket:/var/run/postgresql
+    network_mode: none
   neo4j:
     image: neo4j:5.26-community
     restart: unless-stopped
@@ -75,3 +91,5 @@ volumes:
   neo4j-data:
   postgres-data:
   postgres-socket:
+  catdb-data:
+  catdb-socket:

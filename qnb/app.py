@@ -17,7 +17,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, visualize
+from . import auth, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, visualize
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1677,7 +1677,7 @@ def kernel_operation(data):
         if len(code.encode("utf-8")) > 65536:
             raise RequestError("셀 코드가 64 KiB를 초과했습니다.", 413)
         nb_dir = file_path.rsplit("/", 1)[0] or ""
-        return category.verify_and_visualize(f"{nb_dir}/cell.cat", code)
+        return category.verify_and_visualize(f"{nb_dir}/cell.cat", code, database=_category_database())
     runtime.configure_disk(vm_id)
     if selected_language == "python":
         code = runtime.source(cell)
@@ -1710,7 +1710,7 @@ def visualize_operation(data):
     if len(code.encode("utf-8")) > 65536:
         raise RequestError("코드 크기가 64 KiB를 초과했습니다.", 413)
     if lang == "category":
-        return category.verify_and_visualize(file_path, code)
+        return category.verify_and_visualize(file_path, code, database=_category_database())
     vm_id = g.workspace["vm_id"]
     runtime.configure_disk(vm_id)
     if lang == "python":
@@ -1723,6 +1723,69 @@ def visualize_operation(data):
 @app.post("/api/visualize")
 def visualize_route():
     return jsonify(visualize_operation(payload()))
+
+
+def _category_database():
+    """The workspace owner's categorical database store, or None when none is designated."""
+    return catdb_store.session_for(g.workspace["owner_id"])
+
+
+def _catdb_session(*, manage=False):
+    session = _category_database()
+    if session is None:
+        raise RequestError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.", 503)
+    if manage and (g.workspace["shared"] or g.account["id"] != g.workspace["owner_id"]):
+        raise RequestError("VM 워크스페이스 소유자만 범주형 데이터베이스를 변경할 수 있습니다.", 403)
+    return session
+
+
+def _catdb_call(fn, *args):
+    try:
+        return fn(*args)
+    except catdb_store.StoreError as error:
+        raise RequestError(str(error), 400) from error
+
+
+def _catdb_text(source, key):
+    value = source.get(key)
+    if not isinstance(value, str) or not value or len(value) > 63:
+        raise RequestError(f"`{key}` 값이 필요합니다.")
+    return value
+
+
+@app.get("/api/catdb")
+def catdb_overview():
+    if not catdb_store.configured():
+        return jsonify(configured=False, databases=[])
+    session = _catdb_session()
+    can_manage = (not g.workspace["shared"]) and g.account["id"] == g.workspace["owner_id"]
+    return jsonify(configured=True, canManage=can_manage, databases=_catdb_call(session.overview))
+
+
+@app.get("/api/catdb/rows")
+def catdb_rows():
+    session = _catdb_session()
+    args = request.args
+    try:
+        offset = max(0, int(args.get("offset", 0)))
+        limit = min(500, max(1, int(args.get("limit", 100))))
+    except ValueError:
+        raise RequestError("offset/limit 값이 올바르지 않습니다.") from None
+    return jsonify(_catdb_call(session.rows, _catdb_text(args, "database"), _catdb_text(args, "instance"),
+                               _catdb_text(args, "entity"), offset, limit))
+
+
+@app.get("/api/catdb/check")
+def catdb_check():
+    session = _catdb_session()
+    return jsonify(_catdb_call(session.check, _catdb_text(request.args, "database"), _catdb_text(request.args, "instance")))
+
+
+@app.post("/api/catdb/drop")
+def catdb_drop():
+    session = _catdb_session(manage=True)
+    data = payload()
+    return jsonify(_catdb_call(session.drop, _catdb_text(data, "database"), _catdb_text(data, "instance")))
 
 
 @app.get("/api/axioms")

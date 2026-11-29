@@ -19,6 +19,7 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 | `QNB_SECURE_COOKIE` | HTTPS 프록시 뒤에서 실행할 때 `1` 설정 |
 | `QNB_BATCH_SIZE` | 증명 관련 레코드를 PostgreSQL에 보낼 배치 크기. 기본값 100건 |
 | `QNB_BATCH_INTERVAL` | 미반영 레코드가 배치 크기보다 적을 때 가장 오래된 레코드의 대기 시간(초). 기본값 30초 |
+| `QNB_CATDB_DSN` | 범주형 데이터베이스 테이블을 만들 PostgreSQL. 기본값은 Compose `catdb` 서비스의 Unix 소켓 |
 
 계정, 세션, 정리 원본, VM ID 할당은 `qnb-data` 볼륨에 저장됩니다. 파일은 호스트 런타임이 보관하는 VM 디스크에 저장되며 그래프는 `neo4j-data` 볼륨에 저장됩니다. 증명 레코드와 Lean 복원용 아카이브는 `postgres-data` 볼륨에도 배치로 영속화됩니다. 기존 VM을 유지하거나 복구할 때는 동일한 SQLite 볼륨과 ID 범위를 함께 사용하세요. Neo4j는 내부 Compose 네트워크에서 접근하며 PostgreSQL은 배치 워커와 공유하는 Unix 소켓에서 접근합니다. 주어진 호스트에서 동시에 실행하거나 보관할 수 있는 VM 수는 관리자 한도를 따릅니다.
 
@@ -92,6 +93,42 @@ Lean이 셀에서 해석할 수 없는 이름을 보고하면 현재 계정의 S
 
 커널이 확정한 명제가 들어 있지 않은 이전 기록은 원본 노트북을 한 번 실행해 갱신할 수 있습니다. 가져온 Lean 모듈은 실행 VM에서 사용할 수 있어야 합니다.
 
+## 범주형 데이터베이스
+
+`.cat` 파일과 Category Theory 셀에서 [범주형 데이터베이스](https://arxiv.org/abs/1009.1166)를 선언할 수 있습니다. 스키마는 유한 표시 범주이고, 인스턴스는 스키마에서 `Set`으로 가는 함자입니다. 실제 테이블은 QNB의 SQLite나 증명 기록용 PostgreSQL이 아니라 `QNB_CATDB_DSN`으로 지정한 전용 PostgreSQL(Compose의 `catdb` 서비스)에서 생성·관리됩니다. [예제](examples/categorical-database.cat)
+
+```text
+database hr                                   -- 저장할 데이터베이스 지정
+schema Emp
+  entity Employee, Department                 -- 대상 = 테이블
+  fk manager : Employee -> Employee           -- 사상 = 외래 키
+  fk worksIn : Employee -> Department
+  attr name : Employee -> String              -- String · Int · Float · Bool
+  eq bossDept : worksIn ∘ manager = worksIn   -- 경로 등식(가환 조건)
+instance I : Emp in hr
+  Department math { }
+  Employee noether { name = "Emmy Noether", manager = noether, worksIn = math }
+```
+
+- 블록 본문은 머리 줄보다 들여씁니다. 경로는 범주론 문법과 같이 `g ∘ f`(f 다음 g)와 `id(A)`로 씁니다.
+- 인스턴스는 모든 외래 키가 존재하는 행을 가리키는지, 속성 타입이 맞는지, 모든 행이 경로 등식을 만족하는지 검사합니다. 실패하면 해당 행 줄에 오류를 표시합니다.
+- 스키마는 범주로 등록되어 도식에 표시되며, 경로 등식은 `rw [Emp.bossDept]`처럼 증명에 쓸 수 있습니다.
+- `mapping F : S -> T` 본문에 `entity A -> X`, `fk f -> 경로`, `attr a -> 경로`를 씁니다. 이름과 타입이 같은 항목은 생략할 수 있습니다. `instance J : S := delta F I`는 Δ(당김)를, `:= sigma F I`는 Σ(왼쪽 칸 확장, chase로 계산)를 만듭니다. Σ는 원소가 5000개를 넘으면 수렴하지 않는 것으로 보고 거부합니다.
+- `instance J : S from hr.I`는 저장된 인스턴스를 불러오며, 저장된 스키마와 선언한 스키마가 다르면 거부합니다. `drop I from hr`는 저장된 테이블을 삭제합니다.
+
+`in <데이터베이스>` 인스턴스는 파일 전체의 검증과 증명이 통과한 경우에만 반영하며, 한 실행의 모든 저장·삭제를 하나의 트랜잭션으로 커밋합니다. 계정과 데이터베이스마다 PostgreSQL 스키마 `qnb_<계정 ID>_<이름>`을 만들고, 인스턴스 `I`의 entity마다 `"I.<Entity>"` 테이블을 둡니다. `id`가 기본 키이고 외래 키 열은 대상 테이블을 참조하는 지연 제약이며 속성은 타입 열입니다. `"I$violations"` 뷰는 경로 등식을 어기는 행을 DB 안에서 다시 계산하므로 외부에서 테이블을 수정한 뒤에도 확인할 수 있습니다. `_qnb_instances` 카탈로그에 스키마 정의와 행 수가 기록됩니다. 같은 인스턴스를 다시 저장하면 테이블을 새로 만듭니다.
+
+범주론 시각화의 **저장소 보기**와 아래 API로 저장된 인스턴스를 조회·검사·삭제할 수 있습니다. 삭제는 워크스페이스 소유자만 할 수 있습니다.
+
+| API | 용도 |
+| --- | --- |
+| `GET /api/catdb` | 데이터베이스와 인스턴스, 테이블별 행 수 |
+| `GET /api/catdb/rows?database=&instance=&entity=&offset=&limit=` | 테이블 행 조회(최대 500행) |
+| `GET /api/catdb/check?database=&instance=` | DB 안에서 경로 등식 재검사 |
+| `POST /api/catdb/drop` `{database, instance}` | 인스턴스 테이블 삭제 |
+
+다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
+
 ## 코드 의존성 그래프
 
 상단의 **코드 의존성** 또는 탐색기 하단의 **코드 의존성 그래프**를 누르면 VM 워크스페이스의 Python(`.py`), C++(`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp` 등), Java(`.java`) 소스를 분석해 다음 관계를 그래프로 표시합니다. 분석 경로에 폴더나 파일 하나를 지정할 수 있으며 기본값은 현재 탐색기 폴더입니다.
@@ -111,6 +148,8 @@ Lean이 셀에서 해석할 수 없는 이름을 보고하면 현재 계정의 S
 
 ```bash
 python3 -m unittest discover -s tests -v
+QNB_TEST_CATDB_DSN="host=127.0.0.1 port=5432 dbname=qnb_catalog user=qnb_catalog" \
+  python3 -m unittest tests.test_catdb -v
 QNB_TEST_LEAN=/usr/local/lib/agora-hypervisor/guest/proof-tools/lean/bin/lean \
   python3 -m unittest discover -s tests -v
 node --check qnb/static/app.js
