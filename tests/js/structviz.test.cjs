@@ -1,4 +1,4 @@
-// node tests/js/structviz.test.cjs — graph / network detection on real C++, Java and Python
+// node tests/js/structviz.test.cjs — graph detection on real C++, Java and Python
 // tracer output (one step each, see fixtures/stdlib_steps.json).
 const assert = require("node:assert/strict");
 global.window = {};

@@ -630,18 +630,18 @@ window.QNBVisualizer = (() => {
         ].join("\n") },
     },
     {
-      id: "py-dijkstra-network",
+      id: "py-dijkstra-graph",
       langGroup: "python",
-      badge: "Python · 네트워크",
-      title: "다익스트라 최단 경로와 가중치 네트워크",
-      description: "도시 간 거리 네트워크에서 dist 값이 줄어들고 prev 간선이 최단 경로 트리를 이루는 과정을 '네트워크' 보기로 봅니다.",
-      entryPath: "/examples/python_dijkstra_network.py",
+      badge: "Python · 가중 그래프",
+      title: "다익스트라 최단 경로와 가중 그래프",
+      description: "가중 그래프 G = (V, E, w)에서 dist 값이 줄어들고 prev 간선이 최단 경로 트리를 이루는 과정을 '그래프' 보기로 봅니다.",
+      entryPath: "/examples/python_dijkstra.py",
       runMode: "plain",
-      files: { "/examples/python_dijkstra_network.py": [
+      files: { "/examples/python_dijkstra.py": [
           "import heapq",
           "",
-          "# 가중치 네트워크 (dict of dict) — '네트워크' 보기에서 간선 굵기 = 가중치, dist 값이 정점 아래에 표시됩니다.",
-          "net = {",
+          "# 가중 그래프 G = (V, E, w) (dict of dict) — '그래프' 보기에서 간선에 w(e), 정점 아래에 dist가 표시됩니다.",
+          "graph = {",
           "    \"서울\": {\"대전\": 2, \"강릉\": 3},",
           "    \"대전\": {\"서울\": 2, \"대구\": 2, \"광주\": 3},",
           "    \"강릉\": {\"서울\": 3, \"대구\": 4},",
@@ -651,7 +651,7 @@ window.QNBVisualizer = (() => {
           "}",
           "",
           "def dijkstra(src):",
-          "    dist = {v: float(\"inf\") for v in net}",
+          "    dist = {v: float(\"inf\") for v in graph}",
           "    dist[src] = 0",
           "    prev = {}",
           "    pq = [(0, src)]",
@@ -661,7 +661,7 @@ window.QNBVisualizer = (() => {
           "        if u in done:",
           "            continue",
           "        done.add(u)",
-          "        for v, w in net[u].items():",
+          "        for v, w in graph[u].items():",
           "            if d + w < dist[v]:",
           "                dist[v] = d + w",
           "                prev[v] = u",
@@ -1361,7 +1361,7 @@ window.QNBVisualizer = (() => {
     renderStruct();
   }
 
-  /* Data structure / graph / network view of the current execution step. */
+  /* Data structure / graph view of the current execution step. */
   function renderStruct() {
     if (!structView) return;
     const step = pyViz?.steps?.[pyStepIdx] || null;
@@ -1371,9 +1371,9 @@ window.QNBVisualizer = (() => {
     const clearlyGraph = graphs.find((g) => /adjacency|objects/.test(g.kind) || /^(g|graph|adj|net|network)$/i.test(g.name));
     if (clearlyGraph && !renderStruct.autoSwitched && structMode === "structure") {
       renderStruct.autoSwitched = true;
-      structMode = clearlyGraph.weighted ? "network" : "graph";
+      structMode = "graph";
     }
-    for (const mode of ["structure", "graph", "network"]) {
+    for (const mode of ["structure", "graph"]) {
       $("viz-struct-mode-" + mode).setAttribute("aria-pressed", String(mode === structMode));
     }
     const select = $("viz-struct-target");
@@ -1652,7 +1652,7 @@ window.QNBVisualizer = (() => {
     { key: "category", icon: "𝒞", label: "범주론", hint: "가환 도식과 함자·자연변환·수반으로 보는 등식 증명", ids: ["category-naturality", "category-adjunction-product"] },
     { key: "algorithm", icon: "↻", label: "알고리즘 · 재귀", hint: "호출 스택이 쌓이고 풀리며 값이 돌아오는 흐름", ids: ["python-mergesort", "java-recursion-bst"] },
     { key: "structure", icon: "▤", label: "자료구조 · 포인터", hint: "노드와 포인터가 이어지는 모습을 상자와 화살표로", ids: ["cpp-pointers-list", "py-linked-tree"] },
-    { key: "graph", icon: "◉", label: "그래프 · 네트워크", hint: "탐색 상태(방문·큐·거리)와 가중치 네트워크", ids: ["py-bfs-graph", "py-dijkstra-network", "cpp-stl-project"] },
+    { key: "graph", icon: "◉", label: "그래프", hint: "그래프 G = (V, E)와 가중 그래프 위의 탐색 상태(방문·큐·거리)", ids: ["py-bfs-graph", "py-dijkstra-graph", "cpp-stl-project"] },
     { key: "project", icon: "⇄", label: "멀티파일 프로젝트", hint: "여러 파일이 import·호출로 협력하는 구조", ids: ["python-orbit-project", "java-oop-project"] },
     { key: "plot", icon: "📐", label: "좌표계", hint: "식·부등식·배열·반복문을 2D · 3D 그래프로", ids: ["plot-2d", "plot-3d"] },
   ];
@@ -1792,7 +1792,7 @@ window.QNBVisualizer = (() => {
     window.QNBPlot?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {
       structView = new QNBStructViz.View($("viz-struct-canvas"));
-      for (const mode of ["structure", "graph", "network"]) {
+      for (const mode of ["structure", "graph"]) {
         $("viz-struct-mode-" + mode).onclick = () => { structMode = mode; renderStruct.autoSwitched = true; renderStruct(); };
       }
       $("viz-struct-target").onchange = (event) => { structView.target = event.target.value; structView.draw(); };

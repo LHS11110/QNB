@@ -2228,7 +2228,7 @@ body[data-view="ide"] label:has(> input[type="checkbox"]:checked:not(.native-che
 .viz-plot-swatch.none { border-style: dashed !important; opacity: .45; cursor: default; }
 .viz-plot-foot { padding: .4rem .75rem .2rem; font-size: .7rem; color: var(--soft); }
 
-/* ===================== 구조 시각화 (data structures / graph / network) ===================== */
+/* ===================== 구조 시각화 (data structures / graph) ===================== */
 .viz-struct-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; margin-bottom: .45rem; }
 .viz-struct-head h4 { margin: 0 !important; }
 .viz-struct-modes { display: inline-flex; border: 1px solid var(--line); border-radius: .5rem; overflow: hidden; }

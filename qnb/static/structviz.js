@@ -1,17 +1,16 @@
 "use strict";
 
-/* Data structure · graph · network views of one execution step (Python / C++ / Java).
+/* Data structure and graph views of one execution step (Python / C++ / Java).
  *
  * Input is a stepper step: { stack: [{ func, locals: {name: value} }], heap: {id: obj} } where a
  * value is {kind: "prim"|"ref"|"repr"} and a heap object has items (sequences) or fields
  * (dicts, objects, structs).
  *   자료구조  boxes-and-pointers: variables → arrays / dicts / objects, linked lists in a row,
  *            binary trees as trees.
- *   그래프    adjacency (dict→list, list of lists, 0/1 matrix, edge list, node objects) drawn as
- *            vertices and edges, with traversal state taken from the other variables
- *            (visited / queue / stack / current vertex / parent).
- *   네트워크  the same detection with weights (dict→dict, weighted edge list, weight matrix):
- *            edge thickness and labels, degree-sized nodes, distance labels (dist / d / cost).
+ *   그래프    G = (V, E) read from adjacency (dict→list, list of lists, 0/1 matrix, edge list, node
+ *            objects), or (V, E, w) from weights (dict→dict, weighted edge list, weight matrix):
+ *            uniform vertices, edges labelled with w(e), and traversal state taken from the other
+ *            variables (visited / queue / stack / current vertex / parent / d(v)).
  */
 window.QNBStructViz = (() => {
   const NEXT_KEYS = ["next", "nxt", "link", "succ", "_next"];
@@ -444,10 +443,10 @@ window.QNBStructViz = (() => {
 
   /* ------------------------------ layout ------------------------------ */
 
-  const layoutCache = new Map(); // `${graph.name}:${mode}` -> Map(node id -> {x, y})
+  const layoutCache = new Map(); // graph name -> Map(node id -> {x, y})
 
-  function forceLayout(graph, mode, w, h) {
-    const key = graph.name + ":" + mode;
+  function forceLayout(graph, w, h) {
+    const key = graph.name;
     const known = layoutCache.get(key) || new Map();
     const nodes = graph.nodes.map((n, i) => {
       const prev = known.get(n.id);
@@ -463,8 +462,6 @@ window.QNBStructViz = (() => {
       return { id: n.id, x: w / 2 + r * Math.cos(a), y: h / 2 + r * Math.sin(a) };
     });
     const index = new Map(nodes.map((n, i) => [n.id, i]));
-    const weights = graph.edges.map((e) => e.w).filter(Number.isFinite);
-    const wMin = Math.min(...weights, 1), wMax = Math.max(...weights, 1);
     const ideal = Math.max(60, Math.min(140, Math.sqrt((w * h) / Math.max(1, nodes.length)) * 0.75));
     const iterations = known.size ? 60 : 260;
     for (let it = 0; it < iterations; it++) {
@@ -483,9 +480,7 @@ window.QNBStructViz = (() => {
         if (a === undefined || b === undefined || a === b) continue;
         let dx = nodes[a].x - nodes[b].x, dy = nodes[a].y - nodes[b].y;
         const d = Math.hypot(dx, dy) || 0.01;
-        // networks: heavier (larger) weights pull to longer edges
-        const len = mode === "network" && Number.isFinite(e.w) && wMax > wMin ? ideal * (0.6 + 0.9 * (e.w - wMin) / (wMax - wMin)) : ideal;
-        const f = ((d - len) / d) * 0.12;
+        const f = ((d - ideal) / d) * 0.12;
         disp[a][0] -= dx * f * d * 0.1; disp[a][1] -= dy * f * d * 0.1;
         disp[b][0] += dx * f * d * 0.1; disp[b][1] += dy * f * d * 0.1;
       }
@@ -1042,12 +1037,11 @@ window.QNBStructViz = (() => {
       arrowHead(ctx, tx, ty, angle, 7);
     }
 
-    /* ---------------- graph & network ---------------- */
+    /* ---------------- graph ---------------- */
 
     drawGraph(ctx, pal, w, h, graph) {
-      const network = this.mode === "network";
       const state = traversal(this.step, graph);
-      const layout = forceLayout(graph, this.mode, w, h);
+      const layout = forceLayout(graph, w, h);
       this.positions = layout;
       // Fit the layout into the canvas below the legend; keep the fit fixed while a vertex is dragged.
       const TOP = 74, PAD = 34;
@@ -1060,12 +1054,7 @@ window.QNBStructViz = (() => {
       }
       const F = this.fitFrame;
       const positions = new Map([...layout].map(([id, q]) => [id, { x: F.ox + q.x * F.sc, y: F.oy + q.y * F.sc }]));
-      const degree = new Map(graph.nodes.map((n) => [n.id, 0]));
-      for (const e of graph.edges) { degree.set(e.from, (degree.get(e.from) || 0) + 1); degree.set(e.to, (degree.get(e.to) || 0) + 1); }
-      const maxDeg = Math.max(1, ...degree.values());
-      const weights = graph.edges.map((e) => e.w).filter(Number.isFinite);
-      const wMin = Math.min(...weights, 0), wMax = Math.max(...weights, 1);
-      const radius = (id) => (network ? 13 + 9 * (degree.get(id) || 0) / maxDeg : 17);
+      const radius = () => 17;
 
       // edges
       ctx.font = "11px ui-monospace, Menlo, monospace";
@@ -1073,7 +1062,7 @@ window.QNBStructViz = (() => {
         const a = positions.get(e.from), b = positions.get(e.to);
         if (!a || !b) continue;
         const onTree = state.parentEdges.has(e.from + "\u0000" + e.to) || (!graph.directed && state.parentEdges.has(e.to + "\u0000" + e.from));
-        const width = network && Number.isFinite(e.w) && wMax > wMin ? 1.2 + 4 * (e.w - wMin) / (wMax - wMin) : onTree ? 3 : 1.6;
+        const width = onTree ? 3 : 1.6;
         ctx.strokeStyle = onTree ? pal.tree : pal.edge;
         ctx.fillStyle = ctx.strokeStyle;
         ctx.lineWidth = width;
@@ -1096,7 +1085,7 @@ window.QNBStructViz = (() => {
         ctx.quadraticCurveTo(mx, my, ex, ey);
         ctx.stroke();
         if (graph.directed) arrowHead(ctx, ex, ey, endAng, 8 + width);
-        if (Number.isFinite(e.w) && (graph.weighted || network)) {
+        if (Number.isFinite(e.w) && graph.weighted) {
           const label = String(+e.w.toPrecision(4));
           const tw = ctx.measureText(label).width + 8;
           const lx = (a.x + 2 * mx + b.x) / 4, ly = (a.y + 2 * my + b.y) / 4;
