@@ -241,3 +241,34 @@ class CategoricalDatabaseStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CategoricalDatabaseDiagramTests(unittest.TestCase):
+    def test_schema_mapping_and_instance_steps_carry_diagrams(self):
+        src = SCHEMA + "\n" + ROWS + "\n" + "\n".join([
+            "schema Flat",
+            "  entity Person",
+            "  attr label : Person -> String",
+            "mapping F : Flat -> Emp",
+            "  entity Person -> Employee",
+            "  attr label -> name",
+            "instance P : Flat := delta F I",
+        ])
+        steps = {s["tactic"] + ":" + str(s["line"]): s for s in run(src, FakeStore())["visualization"]["steps"]}
+        schema = next(s for k, s in steps.items() if k.startswith("schema:"))["dbDiagram"]
+        self.assertEqual(schema["kind"], "schema")
+        (frame,) = schema["frames"]
+        self.assertEqual({n["id"] for n in frame["nodes"] if n["kind"] == "entity"}, {"Employee", "Department"})
+        self.assertIn({"id": "worksIn", "math": "worksIn", "source": "Employee", "target": "Department", "kind": "fk"}, frame["edges"])
+        self.assertEqual([c["name"] for c in schema["equations"]], ["bossDept", "secDept", "idem"])
+        self.assertTrue(all(c["diagram"]["commutes"] for c in schema["equations"]))
+
+        inst = next(s for k, s in steps.items() if k.startswith("instance:") and "I" in s["hint"].split("`")[1])["dbDiagram"]
+        employee = next(n for n in inst["frames"][0]["nodes"] if n["id"] == "Employee")
+        self.assertEqual(employee["sub"], "{e1, e2, e3}  |3|")
+        self.assertTrue(all(c["holds"] for c in inst["equations"]))
+
+        mapping = next(s for k, s in steps.items() if k.startswith("mapping:"))["dbDiagram"]
+        self.assertEqual(mapping["objectMap"], [["Person", "Employee"]])
+        self.assertEqual(mapping["arrowMap"], [{"name": "label", "image": "name", "kind": "attr"}])
+        self.assertEqual([f["name"] for f in mapping["frames"]], ["Flat", "Emp"])

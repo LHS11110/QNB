@@ -974,6 +974,69 @@ def path_diagram(lhs: CatTerm, rhs: CatTerm, env, *, commutes=False) -> dict | N
     }
 
 
+def _rewrite_cell(before: CatTerm, after: CatTerm, env, side: str) -> dict | None:
+    """The sub-path a step replaced on one side of the goal, as the commuting cell redex = contractum.
+
+    Both sides are compared as paths (flattened composites): the factors shared at the start and
+    end are context, and what is left in between is what the rule rewrote.
+    """
+    b, a = _reassoc_flat(before), _reassoc_flat(after)
+    if b == a:
+        return None
+    p = 0
+    while p < min(len(b), len(a)) and b[p] == a[p]:
+        p += 1
+    s = 0
+    while s < min(len(b), len(a)) - p and b[-1 - s] == a[-1 - s]:
+        s += 1
+    old, new = b[p:len(b) - s], a[p:len(a) - s]
+    try:
+        known = _fold_comp(old or new)
+        junction = infer_morphism(known, env)[0]
+        redex = _fold_comp(old) if old else MorphId(junction)
+        contractum = _fold_comp(new) if new else MorphId(junction)
+        diagram = path_diagram(redex, contractum, env, commutes=True)
+    except (CatTypeError, RecursionError, AssertionError):
+        return None
+    return {
+        "side": side,
+        "redex": format_morph(redex), "contractum": format_morph(contractum),
+        "redexMath": math_morph(redex), "contractumMath": math_morph(contractum),
+        "redexArrows": [format_morph(f) for f in old],
+        "contractumArrows": [format_morph(f) for f in new],
+        "diagram": diagram,
+    }
+
+
+def step_inference(tactic, lhs, rhs, new_lhs, new_rhs, env, *, operation, rules, solved=False) -> dict:
+    """What a proof step inferred: the goal diagram before, the cells it used, and a note."""
+    cells = []
+    note = ""
+    if tactic == "symm":
+        note = "좌변과 우변의 경로를 맞바꿉니다. 도식은 같고 방향만 뒤집힙니다."
+    else:
+        for side, old, new in (("lhs", lhs, new_lhs), ("rhs", rhs, new_rhs)):
+            cell = _rewrite_cell(old, new, env, side)
+            if cell:
+                cells.append(cell)
+        if not cells:
+            note = ("괄호만 바뀌었습니다. 결합법칙에 따라 경로(도식)는 그대로입니다."
+                    if _reassoc_flat(lhs) == _reassoc_flat(new_lhs) and _reassoc_flat(rhs) == _reassoc_flat(new_rhs)
+                    else "도식의 경로는 바뀌지 않았습니다.")
+    if solved:
+        done = "두 경로가 같은 사상이 되어 원래 도식이 가환합니다."
+        note = done if not cells or not note else f"{note} {done}"
+    return {
+        "operation": operation,
+        "rules": rules,
+        "before": path_diagram(lhs, rhs, env),
+        "after": path_diagram(new_lhs, new_rhs, env),
+        "cells": cells,
+        "note": note,
+        "solved": bool(solved),
+    }
+
+
 def context_math(env) -> dict:
     """Math labels for the declaration (2-category) view."""
     return {
@@ -1316,6 +1379,10 @@ def verify_and_visualize(file_path: str, source: str, database=None):
                     "diagram": (
                         path_diagram(cur_thm["orig_lhs"], cur_thm["orig_rhs"], env, commutes=True)
                         if solved_here else path_diagram(new_lhs, new_rhs, env)
+                    ),
+                    "inference": step_inference(
+                        tactic, lhs, rhs, new_lhs, new_rhs, env,
+                        operation=op, rules=rule_used, solved=solved_here,
                     ),
                 })
                 if solved_here:

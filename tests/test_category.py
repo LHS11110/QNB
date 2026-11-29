@@ -139,3 +139,63 @@ class CategoryProverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CategoryInferenceTests(unittest.TestCase):
+    """Each proof step records the cell it used: previous goal diagram ⟹ next goal diagram."""
+
+    SRC = "\n".join([
+        "category C, D",
+        "object A, B, X : C",
+        "morphism f : A -> B",
+        "morphism g : B -> X",
+        "functor F : C -> D",
+        "functor G : C -> D",
+        "nat alpha : F => G",
+        "theorem nc : G(g ∘ f) ∘ alpha(A) = alpha(X) ∘ F(g) ∘ F(f) by",
+        "  functor_comp",
+        "  naturality alpha",
+        "  assoc",
+        "  naturality alpha",
+        "  rfl",
+    ])
+
+    def steps(self):
+        res = category.verify_and_visualize("/n.cat", self.SRC)
+        self.assertEqual(res["exitCode"], 0)
+        return {s["line"]: s for s in res["visualization"]["steps"] if s.get("inference")}
+
+    def test_rewrite_cells_are_the_rules_used(self):
+        steps = self.steps()
+        (cell,) = steps[9]["inference"]["cells"]
+        self.assertEqual((cell["side"], cell["redex"], cell["contractum"]), ("lhs", "G(g ∘ f)", "G(g) ∘ G(f)"))
+        (square,) = steps[10]["inference"]["cells"]
+        self.assertEqual((square["redex"], square["contractum"]), ("G(f) ∘ alpha(A)", "alpha(B) ∘ F(f)"))
+        self.assertEqual(square["redexArrows"], ["G(f)", "alpha(A)"])
+        # The cell is the naturality square: two two-arrow paths F(A) → G(B) that commute.
+        self.assertEqual((len(square["diagram"]["top"]), len(square["diagram"]["bottom"])), (2, 2))
+        self.assertTrue(square["diagram"]["commutes"])
+        inf = steps[10]["inference"]
+        self.assertIn("G(f)", {a["label"] for a in inf["before"]["top"] + inf["before"]["prefix"]})
+        self.assertIn("alpha(B)", {a["label"] for a in inf["after"]["top"] + inf["after"]["prefix"]})
+
+    def test_bracketing_and_closing_steps_explain_themselves(self):
+        steps = self.steps()
+        self.assertEqual(steps[11]["inference"]["cells"], [])
+        self.assertIn("결합법칙", steps[11]["inference"]["note"])
+        self.assertTrue(steps[13]["inference"]["solved"])
+        self.assertIn("가환", steps[13]["inference"]["note"])
+
+    def test_identity_cells_use_the_junction_object(self):
+        src = "\n".join([
+            "category C",
+            "object A, B : C",
+            "morphism f : A -> B",
+            "theorem t : id(B) ∘ f = f by",
+            "  id_left",
+            "  rfl",
+        ])
+        res = category.verify_and_visualize("/i.cat", src)
+        (cell,) = next(s for s in res["visualization"]["steps"] if s["tactic"] == "id_left")["inference"]["cells"]
+        self.assertEqual(cell["redex"], "id(B)")
+        self.assertEqual(cell["contractum"], "id(B)")

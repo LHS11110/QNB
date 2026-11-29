@@ -643,7 +643,16 @@ class DatabaseState:
         self.schemas[name] = schema
         self._register_category(schema)
         counts = f"entity {len(schema.entities)} · fk {len(schema.fks)} · attr {len(schema.attrs)} · eq {len(schema.equations)}"
-        return {"tactic": "schema", "hint": f"스키마 범주 `{name}` 선언 ({counts})", "highlightEdges": list(schema.fks)}
+        return {
+            "tactic": "schema", "hint": f"스키마 범주 `{name}` 선언 ({counts})", "highlightEdges": list(schema.fks),
+            "dbDiagram": {
+                "kind": "schema",
+                "title": f"스키마 범주 {name}",
+                "subtitle": "대상 = entity (테이블) · 사상 = 외래 키 · 대상 아래 = 속성 a : E → 타입",
+                "frames": [quiver(schema)],
+                "equations": equation_cells(schema),
+            },
+        }
 
     def _register_category(self, schema: Schema):
         """Expose entities, foreign keys, and entity-only path equations to the `.cat` prover."""
@@ -727,7 +736,7 @@ class DatabaseState:
         hint = f"스키마 함자 `{name} : {src.name} → {tgt.name}` (Δ/Σ 데이터 이전)"
         if mp.warnings:
             hint += " · 주의: " + " ".join(mp.warnings)
-        return {"tactic": "mapping", "hint": hint, "highlightEdges": [name]}
+        return {"tactic": "mapping", "hint": hint, "highlightEdges": [name], "dbDiagram": mapping_diagram(mp)}
 
     # -- instance ----------------------------------------------------------------
 
@@ -786,6 +795,7 @@ class DatabaseState:
             "tactic": "instance",
             "hint": f"인스턴스 `{name} : {schema.name} → Set` ({inst.origin}, 행 {inst.count()}개){where}",
             "highlightEdges": [],
+            "dbDiagram": instance_diagram(inst),
         }
 
     def _literal_instance(self, name, schema, line, body):
@@ -866,6 +876,80 @@ class DatabaseState:
             "instances": instances,
             "plan": [{k: v for k, v in op.items() if k in ("op", "database", "instance")} for op in self.plan],
         }
+
+
+# --------------------------------------------------------------------------- diagrams
+#
+# Specs for the category pane: a schema is drawn as its category (entities and types as objects,
+# foreign keys and attributes as arrows) with each path equation as a commuting cell, a mapping as
+# a functor between two schema frames, and an instance as a functor into Set whose objects are the
+# sets of rows.
+
+def quiver(schema: Schema, inst: Instance | None = None, *, preview=4):
+    nodes = []
+    for ent in schema.entities:
+        node = {"id": ent, "math": cat.math_name(ent), "kind": "entity"}
+        if inst is not None:
+            ids = list(inst.rows.get(ent, {}))
+            shown = ", ".join(i if len(i) <= 12 else i[:11] + "…" for i in ids[:preview])
+            if len(shown) > 30:
+                shown = shown[:29] + "…"
+            elif len(ids) > preview:
+                shown += ", …"
+            node["sub"] = f"{{{shown}}}  |{len(ids)}|" if ids else "∅"
+        nodes.append(node)
+    for ty in dict.fromkeys(ty for _, ty in schema.attrs.values()):
+        nodes.append({"id": ty, "math": ty, "kind": "type"})
+    edges = [
+        {"id": f, "math": cat.math_name(f), "source": src, "target": dst, "kind": "fk"}
+        for f, (src, dst) in schema.fks.items()
+    ] + [
+        {"id": a, "math": cat.math_name(a), "source": src, "target": ty, "kind": "attr"}
+        for a, (src, ty) in schema.attrs.items()
+    ]
+    name = f"{cat.math_name(inst.name)} : {schema.name} → Set" if inst is not None else schema.name
+    return {"name": name, "nodes": nodes, "edges": edges}
+
+
+def equation_cells(schema: Schema):
+    cells = []
+    for eq in schema.equations:
+        diagram = cat.path_diagram(_path_term(eq.lhs, eq.entity), _path_term(eq.rhs, eq.entity), schema.env, commutes=True)
+        if diagram:
+            cells.append({"name": eq.name, "text": eq.text, "diagram": diagram})
+    return cells
+
+
+def mapping_diagram(mp: Mapping):
+    images = []
+    for f in mp.source.fks:
+        images.append({"name": cat.math_name(f), "image": _path_math(mp.fks[f], mp.entities[mp.source.fks[f][0]]), "kind": "fk"})
+    for a in mp.source.attrs:
+        images.append({"name": cat.math_name(a), "image": _path_math(mp.attrs[a], mp.entities[mp.source.attrs[a][0]]), "kind": "attr"})
+    return {
+        "kind": "mapping",
+        "title": f"스키마 함자 {mp.name} : {mp.source.name} → {mp.target.name}",
+        "subtitle": "점선 = 대상(entity)의 상 · 아래 = 외래 키와 속성이 가는 경로",
+        "functor": cat.math_name(mp.name),
+        "frames": [quiver(mp.source), quiver(mp.target)],
+        "objectMap": [[s_ent, t_ent] for s_ent, t_ent in mp.entities.items()],
+        "arrowMap": images,
+    }
+
+
+def instance_diagram(inst: Instance):
+    origin = inst.origin if inst.origin != "literal" else "행 목록"
+    return {
+        "kind": "instance",
+        "title": f"함자 {inst.name} : {inst.schema.name} → Set  ({origin})",
+        "subtitle": f"대상 E 아래 = 집합 {inst.name}(E)의 행 (|·| = 행 수) · 화살표 f = 행을 행으로 보내는 함수 {inst.name}(f)",
+        "frames": [quiver(inst.schema, inst)],
+        "equations": [dict(cell, holds=True) for cell in equation_cells(inst.schema)],
+    }
+
+
+def _path_math(path, entity):
+    return cat.math_morph(_path_term(path, entity))
 
 
 def _path_term(path, entity):

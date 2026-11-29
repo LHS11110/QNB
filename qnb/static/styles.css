@@ -2337,3 +2337,11 @@ body[data-view="ide"] label:has(> input[type="checkbox"]:checked:not(.native-che
 .catdb-store { display: grid; gap: .3rem; }
 .catdb-store-db { font: 700 .74rem var(--mono); margin-top: .2rem; }
 .catdb-store-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; font-size: .78rem; padding: .3rem .45rem; border: 1px solid var(--line); border-radius: .45rem; }
+
+/* Category proofs: what a step inferred (previous diagram ⟹ next diagram) */
+.viz-infer-card { display: grid; gap: .3rem; padding: .5rem .65rem; border: 1px solid var(--line); border-radius: .58rem; background: var(--background); font-size: .8rem; }
+.viz-infer-card small { color: var(--muted); }
+.viz-infer-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.viz-infer-old { color: #d97706; }
+.viz-infer-new { color: #0e7490; }
+html[data-ide-theme="dark"] .viz-infer-new { color: #22d3ee; }

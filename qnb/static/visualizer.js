@@ -21,7 +21,7 @@ window.QNBVisualizer = (() => {
   let catStepIdx = 0;
   let catTimer = null;
   let catContext = { path: null, cell: null };
-  let catMode = "commute";
+  let catMode = "derive";
   let catZoom = 1;
   let catPanX = 0;
   let catPanY = 0;
@@ -2077,10 +2077,10 @@ window.QNBVisualizer = (() => {
     };
     const setCatMode = (mode) => {
       catMode = mode;
-      $("viz-cat-mode-commute").classList.toggle("active", mode === "commute");
-      $("viz-cat-mode-context").classList.toggle("active", mode === "context");
+      for (const key of ["derive", "commute", "context"]) $("viz-cat-mode-" + key).classList.toggle("active", mode === key);
       drawCategoryCanvas();
     };
+    $("viz-cat-mode-derive").onclick = () => setCatMode("derive");
     $("viz-cat-mode-commute").onclick = () => setCatMode("commute");
     $("viz-cat-mode-context").onclick = () => setCatMode("context");
     $("viz-cat-zoom-in").onclick = () => { catZoom = Math.min(2.4, catZoom * 1.18); drawCategoryCanvas(); };
@@ -2216,6 +2216,7 @@ window.QNBVisualizer = (() => {
       ok: dark ? "#34d399" : "#059669",
       open: dark ? "#fbbf24" : "#b45309",
       twocell: dark ? "#a5b4fc" : "#4338ca",
+      derived: dark ? "#22d3ee" : "#0e7490",
     };
   }
 
@@ -2391,11 +2392,11 @@ window.QNBVisualizer = (() => {
     let S;
     let M;
     let regionCentre = null;
-    const placeChain = (from, list, pts, lastNode) => {
+    const placeChain = (from, list, pts, lastNode, group) => {
       let prev = from;
       list.forEach((arrow, i) => {
         const next = i === list.length - 1 && lastNode ? lastNode : add(arrow.dstMath, pts[i].x, pts[i].y);
-        arrows.push({ from: prev, to: next, arrow, bend: pts[i].bend || 0 });
+        arrows.push({ from: prev, to: next, arrow, bend: pts[i].bend || 0, group });
         prev = next;
       });
     };
@@ -2406,8 +2407,9 @@ window.QNBVisualizer = (() => {
       // One side is the identity on S: the other path is a loop back to S.
       S = M = add(startMath, 0, 0);
       const loop = p ? d.top : d.bottom;
+      const loopGroup = p ? "top" : "bottom";
       if (loop.length === 1) {
-        arrows.push({ from: S, to: S, arrow: loop[0], loop: true });
+        arrows.push({ from: S, to: S, arrow: loop[0], loop: true, group: loopGroup });
       } else {
         // Nodes on a circle standing on S (S at its bottom), walked anticlockwise on screen.
         const k = loop.length;
@@ -2419,21 +2421,21 @@ window.QNBVisualizer = (() => {
           pts.push({ x: Math.cos(ang) * R * 1.25, y: -R + Math.sin(ang) * R, bend });
         }
         pts.push({ x: 0, y: 0, bend });
-        placeChain(S, loop, pts, S);
+        placeChain(S, loop, pts, S, loopGroup);
         regionCentre = { x: 0, y: -R };
       }
     } else if (p === 1 && q === 1) {
       S = add(startMath, 0, 0);
       M = add(d.top[0].dstMath, U * 1.25, 0);
-      arrows.push({ from: S, to: M, arrow: d.top[0], bend: 34 });
-      arrows.push({ from: S, to: M, arrow: d.bottom[0], bend: -34 });
+      arrows.push({ from: S, to: M, arrow: d.top[0], bend: 34, group: "top" });
+      arrows.push({ from: S, to: M, arrow: d.bottom[0], bend: -34, group: "bottom" });
       regionCentre = { x: U * 0.62, y: 0 };
     } else if (p === 2 && q === 2) {
       // The commutative square.
       S = add(startMath, 0, 0);
       M = add(d.top[1].dstMath, U, V);
-      placeChain(S, d.top, [{ x: U, y: 0 }, { x: U, y: V }], M);
-      placeChain(S, d.bottom, [{ x: 0, y: V }, { x: U, y: V }], M);
+      placeChain(S, d.top, [{ x: U, y: 0 }, { x: U, y: V }], M, "top");
+      placeChain(S, d.bottom, [{ x: 0, y: V }, { x: U, y: V }], M, "bottom");
       regionCentre = { x: U / 2, y: V / 2 };
     } else if ((p === 2 && q === 1) || (p === 1 && q === 2)) {
       // The commutative triangle; the longer side goes round the corner.
@@ -2441,8 +2443,8 @@ window.QNBVisualizer = (() => {
       const one = p === 2 ? d.bottom : d.top;
       S = add(startMath, 0, 0);
       M = add(two[1].dstMath, U, V);
-      placeChain(S, two, [{ x: U, y: 0 }, { x: U, y: V }], M);
-      arrows.push({ from: S, to: M, arrow: one[0] });
+      placeChain(S, two, [{ x: U, y: 0 }, { x: U, y: V }], M, p === 2 ? "top" : "bottom");
+      arrows.push({ from: S, to: M, arrow: one[0], group: p === 2 ? "bottom" : "top" });
       regionCentre = { x: U * 0.68, y: V * 0.32 };
     } else {
       const span = Math.max(p, q) * U * 0.82;
@@ -2457,8 +2459,8 @@ window.QNBVisualizer = (() => {
         pts.push({ x: span, y: 0 });
         return pts;
       };
-      placeChain(S, d.top, side(p, -1), M);
-      placeChain(S, d.bottom, side(q, 1), M);
+      placeChain(S, d.top, side(p, -1), M, "top");
+      placeChain(S, d.bottom, side(q, 1), M, "bottom");
       regionCentre = { x: span / 2, y: 0 };
     }
 
@@ -2469,7 +2471,7 @@ window.QNBVisualizer = (() => {
       prev = add(d.domMath, S.x - U * k, S.y);
       d.prefix.forEach((arrow, i) => {
         const next = i === k - 1 ? S : add(arrow.dstMath, S.x - U * (k - 1 - i), S.y);
-        arrows.push({ from: prev, to: next, arrow, chain: true });
+        arrows.push({ from: prev, to: next, arrow, chain: true, group: "prefix" });
         prev = next;
       });
     }
@@ -2477,7 +2479,7 @@ window.QNBVisualizer = (() => {
     prev = M;
     d.suffix.forEach((arrow, i) => {
       const next = add(arrow.dstMath, M.x + U * (i + 1), M.y);
-      arrows.push({ from: prev, to: next, arrow, chain: true });
+      arrows.push({ from: prev, to: next, arrow, chain: true, group: "suffix" });
       prev = next;
     });
     return { nodes, arrows, regionCentre, S, M };
@@ -2560,6 +2562,311 @@ window.QNBVisualizer = (() => {
     ctx.restore();
   }
 
+  /**
+   * Draw a path diagram fitted into `box` (world coordinates). `style(arrow)` may return
+   * {color, labelColor, width} to emphasise an arrow; `marker` is written inside the cell.
+   */
+  function drawPathPanel(ctx, d, box, pal, { style = () => null, marker = null, markerColor } = {}) {
+    if (!d) return;
+    const layout = layoutPathDiagram(ctx, d);
+    ctx.save();
+    fitWorld(ctx, layout.nodes.map((n) => ({ x: n.x, y: n.y, w: n.w + 120, h: n.h + 70 })), box);
+    const away = layout.regionCentre;
+    for (const a of layout.arrows) {
+      const hot = style(a) || {};
+      const color = hot.color || pal.line;
+      const labelColor = hot.labelColor || hot.color || pal.ink;
+      if (a.loop) {
+        catLoop(ctx, a.from, { label: a.arrow.math, color, labelColor });
+      } else {
+        catArrow(ctx, a.from, a.to, {
+          bend: a.bend || 0, label: a.arrow.math, kind: a.arrow.kind, color, labelColor,
+          away: a.chain ? { x: a.from.x, y: a.from.y + 100 } : away, width: hot.width || 1.5,
+        });
+      }
+    }
+    for (const n of layout.nodes) drawMath(ctx, n.label, n.x, n.y, n.size, pal.ink);
+    if (marker && away && (d.top.length || d.bottom.length)) drawMath(ctx, marker, away.x, away.y, 26, markerColor || pal.ok);
+    ctx.restore();
+  }
+
+  function panelCaption(ctx, text, x, y, color, align = "left", size = 14, weight = 600) {
+    ctx.save();
+    ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
+  function panelFrame(ctx, box, pal) {
+    ctx.save();
+    ctx.fillStyle = pal.frameFill;
+    ctx.strokeStyle = pal.frame;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(box.x, box.y, box.w, box.h, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Which arrows of a goal diagram a set of rewrite cells touches (lhs = top, rhs = bottom). */
+  function cellArrowStyle(cells, key, color) {
+    const sides = { lhs: new Set(), rhs: new Set() };
+    for (const c of cells) for (const label of c[key]) sides[c.side].add(label);
+    return (a) => {
+      const label = a.arrow.label;
+      const hit = a.group === "top" ? sides.lhs.has(label)
+        : a.group === "bottom" ? sides.rhs.has(label)
+          : sides.lhs.has(label) || sides.rhs.has(label);
+      return hit ? { color, width: 2.6 } : null;
+    };
+  }
+
+  /** Previous goal diagram ⇒ next goal diagram, with the commuting cell(s) the step used. */
+  function drawDeriveDiagram(ctx, step, pal) {
+    const inf = step.inference;
+    const cells = inf.cells || [];
+    const used = pal.changed;      // the sub-path that is replaced
+    const made = pal.derived;      // the sub-path that replaces it
+    panelCaption(ctx, `${step.theorem || ""} · ${step.line}행 ${step.tactic}`, 40, 30, pal.muted, "left", 15);
+    panelCaption(ctx, inf.operation || "", 960, 30, pal.ink, "right", 15, 700);
+
+    const L = { x: 24, y: 64, w: 410, h: 262 };
+    const R = { x: 566, y: 64, w: 410, h: 262 };
+    panelFrame(ctx, L, pal);
+    panelFrame(ctx, R, pal);
+    panelCaption(ctx, "이전 도식 (현재 목표)", L.x + 14, L.y + 18, pal.muted);
+    panelCaption(ctx, inf.solved ? "이후 · 원래 도식이 가환함" : "이후 도식 (새 목표)", R.x + 14, R.y + 18, inf.solved ? pal.ok : pal.muted);
+    drawPathPanel(ctx, inf.before, { x: L.x + 10, y: L.y + 34, w: L.w - 20, h: L.h - 44 }, pal, {
+      style: cellArrowStyle(cells, "redexArrows", used), marker: "?", markerColor: pal.open,
+    });
+    const after = inf.solved ? step.diagram : inf.after;
+    drawPathPanel(ctx, after, { x: R.x + 10, y: R.y + 34, w: R.w - 20, h: R.h - 44 }, pal, {
+      style: inf.solved ? () => null : cellArrowStyle(cells, "contractumArrows", made),
+      marker: inf.solved ? "=" : "?", markerColor: inf.solved ? pal.ok : pal.open,
+    });
+    // The inference arrow between the two goals.
+    drawMath(ctx, "⟹", 500, 178, 44, pal.ink);
+    panelCaption(ctx, step.tactic, 500, 216, pal.ink, "center", 14, 700);
+    (inf.rules || []).slice(0, 2).forEach((r, i) => panelCaption(ctx, r.signature, 500, 238 + i * 18, pal.muted, "center", 11, 500));
+
+    // The cells: redex = contractum, which is what licenses replacing one path by the other.
+    const B = { x: 24, y: 346, w: 952, h: 232 };
+    panelFrame(ctx, B, pal);
+    if (!cells.length) {
+      panelCaption(ctx, "사용한 가환 칸 없음", B.x + 14, B.y + 18, pal.muted);
+      panelCaption(ctx, inf.note || "", 500, B.y + B.h / 2, pal.ink, "center", 15, 500);
+      return;
+    }
+    const w = (B.w - 20) / cells.length;
+    cells.forEach((c, i) => {
+      const x = B.x + 10 + i * w;
+      panelCaption(ctx, `사용한 가환 칸 · ${c.side === "lhs" ? "좌변" : "우변"}에서`, x + 6, B.y + 18, pal.muted);
+      drawPathPanel(ctx, c.diagram, { x: x + 4, y: B.y + 36, w: w - 8, h: B.h - 76 }, pal, {
+        style: (a) => (a.group === "top" ? { color: used, width: 2.4 } : a.group === "bottom" ? { color: made, width: 2.4 } : null),
+        marker: "=", markerColor: pal.ok,
+      });
+      drawMath(ctx, `${c.redexMath}  ⟹  ${c.contractumMath}`, x + w / 2, B.y + B.h - 22, 17, pal.ink);
+    });
+    if (inf.note) panelCaption(ctx, inf.note, 500, B.y + B.h + 12, pal.muted, "center", 12, 500);
+  }
+
+  /* ---------- categorical database diagrams (schema · mapping · instance) ---------- */
+
+  /**
+   * Spread a schema's entities inside a frame: start on an ellipse, then let edges pull and boxes
+   * push (box-size aware) for a fixed number of rounds, so the picture is the same on every draw.
+   */
+  function layoutSchemaGraph(nodes, edges, f) {
+    const n = nodes.length;
+    const cx = f.x + f.w / 2;
+    const cy = f.y + f.h / 2 + 8;
+    nodes.forEach((node, i) => {
+      const ang = (n === 2 ? Math.PI : -Math.PI / 2) + (2 * Math.PI * i) / Math.max(1, n);
+      node.x = n === 1 ? cx : cx + Math.cos(ang) * f.w * 0.3;
+      node.y = n === 1 ? cy : cy + Math.sin(ang) * f.h * 0.28;
+    });
+    const index = new Map(nodes.map((node, i) => [node.meta.id, i]));
+    const ideal = Math.min(230, Math.max(150, Math.sqrt((f.w * f.h) / Math.max(1, n)) * 0.7));
+    for (let it = 0; it < 300; it++) {
+      const step = 14 * (1 - it / 300) + 0.5;
+      const disp = nodes.map(() => [0, 0]);
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+        const a = nodes[i]; const b = nodes[j];
+        let dx = a.x - b.x; let dy = a.y - b.y;
+        const d = Math.hypot(dx, dy) || 0.01;
+        const room = (a.w + b.w) / 2 * Math.abs(dx / d) + (a.h + b.h) / 2 * Math.abs(dy / d) + 70;
+        const force = d < room ? (room - d) * 0.5 + 20 : (ideal * ideal) / d * 0.15;
+        dx /= d; dy /= d;
+        disp[i][0] += dx * force; disp[i][1] += dy * force;
+        disp[j][0] -= dx * force; disp[j][1] -= dy * force;
+      }
+      for (const e of edges) {
+        const i = index.get(e.source); const j = index.get(e.target);
+        if (i === undefined || j === undefined || i === j) continue;
+        const a = nodes[i]; const b = nodes[j];
+        const dx = a.x - b.x; const dy = a.y - b.y;
+        const d = Math.hypot(dx, dy) || 0.01;
+        const pull = (d - ideal) * 0.08;
+        disp[i][0] -= (dx / d) * pull; disp[i][1] -= (dy / d) * pull;
+        disp[j][0] += (dx / d) * pull; disp[j][1] += (dy / d) * pull;
+      }
+      nodes.forEach((node, i) => {
+        const d = Math.hypot(...disp[i]) || 1;
+        const lim = Math.min(d, step);
+        node.x += (disp[i][0] / d) * lim;
+        node.y += (disp[i][1] / d) * lim;
+        node.x = Math.min(f.x + f.w - node.w / 2 - 34, Math.max(f.x + node.w / 2 + 34, node.x));
+        node.y = Math.min(f.y + f.h - node.h / 2 - 26, Math.max(f.y + node.h / 2 + 30, node.y));
+      });
+    }
+    // Final pass: separate boxes that still overlap along the axis where they overlap least.
+    for (let it = 0; it < 80; it++) {
+      let moved = false;
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+        const a = nodes[i]; const b = nodes[j];
+        const dx = b.x - a.x; const dy = b.y - a.y;
+        const ox = (a.w + b.w) / 2 + 36 - Math.abs(dx);
+        const oy = (a.h + b.h) / 2 + 26 - Math.abs(dy);
+        if (ox <= 0 || oy <= 0) continue;
+        moved = true;
+        if (ox < oy) { const m = (ox / 2) * (dx >= 0 ? 1 : -1); a.x -= m; b.x += m; }
+        else { const m = (oy / 2) * (dy >= 0 ? 1 : -1); a.y -= m; b.y += m; }
+      }
+      for (const node of nodes) {
+        node.x = Math.min(f.x + f.w - node.w / 2 - 20, Math.max(f.x + node.w / 2 + 20, node.x));
+        node.y = Math.min(f.y + f.h - node.h / 2 - 12, Math.max(f.y + node.h / 2 + 16, node.y));
+      }
+      if (!moved) break;
+    }
+  }
+
+  /**
+   * Arrows of a quiver between placed boxes. Arrows sharing a pair of objects (either direction)
+   * fan out into a lens; loops go to the side of the box away from the frame centre.
+   */
+  function drawQuiverArrows(ctx, placed, edges, f, styleOf, labelSize = 15) {
+    const groups = new Map();
+    for (const e of edges) {
+      if (e.source === e.target) continue;
+      const key = [e.source, e.target].sort().join("\u0000");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    }
+    const loopsAt = new Map();
+    for (const e of edges) {
+      const a = placed.get(e.source);
+      const b = placed.get(e.target);
+      if (!a || !b) continue;
+      const st = styleOf(e);
+      if (a === b) {
+        const k = loopsAt.get(e.source) || 0;
+        loopsAt.set(e.source, k + 1);
+        catLoop(ctx, a, { label: st.label, color: st.color, labelColor: st.labelColor, labelSize, up: (a.y <= f.y + f.h / 2) !== (k % 2 === 1), r: 20 + 8 * Math.floor(k / 2) });
+        continue;
+      }
+      const group = groups.get([e.source, e.target].sort().join("\u0000"));
+      const i = group.indexOf(e);
+      let bend = (i - (group.length - 1) / 2) * 46;
+      if (e.source > e.target) bend = -bend;   // same side of the pair regardless of direction
+      catArrow(ctx, a, b, { bend, label: st.label, kind: st.kind || "morphism", color: st.color, labelColor: st.labelColor, width: st.width || 1.4, labelSize });
+    }
+  }
+
+  /**
+   * One schema (or instance) as a category in a frame: entities are objects and foreign keys are
+   * arrows; each attribute a : E → τ is written under its entity rather than drawn to a shared τ.
+   */
+  function drawQuiverFrame(ctx, q, f, pal) {
+    panelFrame(ctx, f, pal);
+    drawMath(ctx, q.name, f.x + 14, f.y - 14, 20, pal.ink, "left", "600");
+    const entities = q.nodes.filter((n) => n.kind !== "type");
+    const fks = q.edges.filter((e) => e.kind !== "attr");
+    const attrsOf = new Map(entities.map((n) => [n.id, []]));
+    for (const e of q.edges) if (e.kind === "attr") attrsOf.get(e.source)?.push(`${e.math} : ${e.target}`);
+    const crowded = entities.length > 3 && f.w / entities.length < 200;
+    const nodes = entities.map((meta) => {
+      const node = catNode(ctx, meta.math, 0, 0, crowded ? 16 : 19);
+      ctx.save();
+      ctx.font = "500 11px system-ui, sans-serif";
+      const lines = meta.sub ? [meta.sub] : attrsOf.get(meta.id) || [];
+      const widest = Math.max(0, ...lines.map((t) => ctx.measureText(t).width));
+      ctx.restore();
+      node.w = Math.max(node.w, widest + 12);
+      node.lines = lines;
+      node.h += lines.length * 14;
+      node.meta = meta;
+      return node;
+    });
+    layoutSchemaGraph(nodes, fks, f);
+    const placed = new Map(nodes.map((node) => [node.meta.id, node]));
+    drawQuiverArrows(ctx, placed, fks, f, (e) => ({ label: e.math, color: pal.line, labelColor: pal.ink, width: 1.4 }));
+    for (const node of nodes) {
+      const top = node.y - node.h / 2;
+      drawMath(ctx, node.label, node.x, top + 15, node.size, pal.ink);
+      node.lines.forEach((t, i) => panelCaption(ctx, t, node.x, top + 36 + i * 14, node.meta.sub ? pal.derived : pal.muted, "center", 11, 500));
+    }
+    return placed;
+  }
+
+  function drawDbDiagram(ctx, step, pal) {
+    const d = step.dbDiagram;
+    panelCaption(ctx, d.title, 40, 26, pal.ink, "left", 16, 700);
+    panelCaption(ctx, d.subtitle || "", 40, 48, pal.muted, "left", 12, 500);
+    const cells = d.equations || [];
+    const below = cells.length || d.arrowMap?.length;
+    const top = 92;
+    const bottom = below ? 372 : 576;
+    const n = d.frames.length;
+    const gap = n > 1 ? 110 : 0;
+    // Wider frames for schemas with more entities (a mapping's two sides can differ a lot).
+    const weight = d.frames.map((q) => Math.max(1.5, q.nodes.filter((x) => x.kind !== "type").length));
+    const total = weight.reduce((a, b) => a + b, 0);
+    let fx = 24;
+    const placed = d.frames.map((q, i) => {
+      const fw = ((952 - gap * (n - 1)) * weight[i]) / total;
+      const frame = { x: fx, y: top, w: fw, h: bottom - top };
+      fx += fw + gap;
+      return drawQuiverFrame(ctx, q, frame, pal);
+    });
+    const midGap = n > 1 ? 24 + ((952 - gap) * weight[0]) / total + gap / 2 : 500;
+    if (d.kind === "mapping") {
+      // The functor on objects: each source entity goes to its image.
+      for (const [s, t] of d.objectMap || []) {
+        const a = placed[0].get(s);
+        const b = placed[1].get(t);
+        if (a && b) catArrow(ctx, a, b, { kind: "universal", color: pal.twocell, label: "", width: 1.2 });
+      }
+      drawMath(ctx, d.functor, midGap, top + (bottom - top) / 2 - 24, 26, pal.twocell);
+      drawMath(ctx, "⟶", midGap, top + (bottom - top) / 2, 30, pal.twocell);
+      const B = { x: 24, y: 396, w: 952, h: 182 };
+      panelFrame(ctx, B, pal);
+      panelCaption(ctx, `외래 키·속성의 상 (${d.functor} 가 보내는 경로)`, B.x + 14, B.y + 18, pal.muted);
+      const rows = d.arrowMap || [];
+      const perCol = 5;
+      const colW = B.w / Math.max(1, Math.ceil(rows.length / perCol));
+      rows.forEach((r, i) => {
+        const x = B.x + 24 + Math.floor(i / perCol) * colW;
+        const y = B.y + 48 + (i % perCol) * 26;
+        drawMath(ctx, `${d.functor}(${r.name}) = ${r.image}`, x, y, 17, r.kind === "attr" ? pal.muted : pal.ink, "left");
+      });
+      if (!rows.length) panelCaption(ctx, "외래 키와 속성이 없습니다", 500, B.y + B.h / 2, pal.muted, "center");
+      return;
+    }
+    if (!cells.length) return;
+    const B = { x: 24, y: 396, w: 952, h: 182 };
+    panelFrame(ctx, B, pal);
+    const w = (B.w - 20) / cells.length;
+    cells.forEach((c, i) => {
+      const x = B.x + 10 + i * w;
+      panelCaption(ctx, `${c.name}${c.holds ? " ✓ 모든 행에서 성립" : " · 경로 등식"}`, x + 6, B.y + 16, c.holds ? pal.ok : pal.muted, "left", 12);
+      drawPathPanel(ctx, c.diagram, { x: x + 4, y: B.y + 28, w: w - 8, h: B.h - 34 }, pal, { marker: "=", markerColor: pal.ok });
+    });
+  }
+
   /** Simple layered layout of one category's quiver (longest-path ranks). */
   function layoutQuiver(ctx, nodeIds, edges) {
     const succ = new Map(nodeIds.map((id) => [id, []]));
@@ -2618,9 +2925,22 @@ window.QNBVisualizer = (() => {
 
     // Objects and morphisms inside each frame.
     const placed = new Map();
+    const schemaNames = new Set((catViz.database?.schemas || []).map((x) => x.name));
     for (const [c, f] of frames) {
       const ids = (diagram.nodes || []).filter((n) => n.category === c).map((n) => n.id);
       const edges = (diagram.edges || []).filter((e) => e.category === c);
+      if (schemaNames.has(c) && ids.length) {
+        // A database schema: box-aware force layout, like the schema view.
+        const boxes = ids.map((id) => Object.assign(catNode(ctx, mname("objects", id), 0, 0, 18), { meta: { id }, lines: [] }));
+        layoutSchemaGraph(boxes, edges, { x: f.x, y: f.y - 10, w: f.w, h: f.h });
+        for (const box of boxes) placed.set(box.meta.id, box);
+        drawQuiverArrows(ctx, placed, edges, f, (e) => {
+          const hot = highlights.has(e.name);
+          return { label: mname("morphisms", e.name), color: hot ? pal.changed : pal.line, labelColor: hot ? pal.changed : pal.ink, width: hot ? 2 : 1.4, kind: e.kind === "iso" ? "iso" : "morphism" };
+        }, 14);
+        for (const box of boxes) drawMath(ctx, box.label, box.x, box.y, box.size, pal.ink);
+        continue;
+      }
       const pos = layoutQuiver(ctx, ids, edges);
       const pts = [...pos.values()];
       if (!pts.length) {
@@ -2760,7 +3080,9 @@ window.QNBVisualizer = (() => {
     ctx.translate(w / 2 + catPanX, h / 2 + catPanY);
     ctx.scale(baseScale * catZoom, baseScale * catZoom);
     ctx.translate(-500, -300);
-    if (catMode === "commute" && step?.diagram) drawCommuteDiagram(ctx, step, pal);
+    if (catMode === "derive" && step?.inference) drawDeriveDiagram(ctx, step, pal);
+    else if (catMode !== "context" && step?.dbDiagram) drawDbDiagram(ctx, step, pal);
+    else if (catMode !== "context" && step?.diagram) drawCommuteDiagram(ctx, step, pal);
     else drawContextDiagram(ctx, step, pal);
     ctx.restore();
   }
@@ -2804,6 +3126,17 @@ window.QNBVisualizer = (() => {
       );
       gCard.append(targetRow);
       children.push(gCard);
+    }
+    if (step.inference) {
+      const card = el("div", undefined, "viz-infer-card");
+      card.append(el("strong", "이전 도식 ⟹ 이후 도식"));
+      for (const c of step.inference.cells || []) {
+        const row = el("div", undefined, "viz-infer-row");
+        row.append(el("span", c.side === "lhs" ? "좌변" : "우변", "viz-case-pill"), el("code", c.redex, "viz-infer-old"), el("span", "⟹"), el("code", c.contractum, "viz-infer-new"));
+        card.append(row);
+      }
+      if (step.inference.note) card.append(el("small", step.inference.note));
+      children.push(card);
     }
     stepBox.replaceChildren(...children);
     renderPropCalcCard($("viz-cat-calc"), step.computation);
