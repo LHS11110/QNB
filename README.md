@@ -19,9 +19,17 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 | `QNB_SECURE_COOKIE` | HTTPS 프록시 뒤에서 실행할 때 `1` 설정 |
 | `QNB_BATCH_SIZE` | 증명 관련 레코드를 PostgreSQL에 보낼 배치 크기. 기본값 100건 |
 | `QNB_BATCH_INTERVAL` | 미반영 레코드가 배치 크기보다 적을 때 가장 오래된 레코드의 대기 시간(초). 기본값 30초 |
+| `QNB_POSTGRES_DSN` | 증명 기록을 배치로 보낼 PostgreSQL(libpq 연결 문자열). 기본값은 Compose `postgres` 서비스의 Unix 소켓 |
 | `QNB_CATDB_DSN` | 범주형 데이터베이스 테이블을 만들 PostgreSQL. 기본값은 Compose `catdb` 서비스의 Unix 소켓 |
 
 계정, 세션, 정리 원본, VM ID 할당은 `qnb-data` 볼륨에 저장됩니다. 파일은 호스트 런타임이 보관하는 VM 디스크에 저장되며 그래프는 `neo4j-data` 볼륨에 저장됩니다. 증명 레코드와 Lean 복원용 아카이브는 `postgres-data` 볼륨에도 배치로 영속화됩니다. 기존 VM을 유지하거나 복구할 때는 동일한 SQLite 볼륨과 ID 범위를 함께 사용하세요. Neo4j는 내부 Compose 네트워크에서 접근하며 PostgreSQL은 배치 워커와 공유하는 Unix 소켓에서 접근합니다. 주어진 호스트에서 동시에 실행하거나 보관할 수 있는 VM 수는 관리자 한도를 따릅니다.
+
+## AWS RDS로 이전
+
+1. RDS(PostgreSQL 17 이상, Aurora 포함)를 만들고 보안 그룹에서 이 호스트의 5432 접근을 허용합니다. 마스터 사용자로 [`deploy/rds/init.sql`](deploy/rds/init.sql)을 실행해 `qnb`, `qnb_catalog` 사용자와 데이터베이스를 만듭니다(실행 방법은 파일 머리말 참고).
+2. `.env`의 `QNB_POSTGRES_DSN`, `QNB_CATDB_DSN` 주석을 해제하고 엔드포인트와 비밀번호를 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되어 `sslmode=verify-full`로 서버 인증서를 검증합니다.
+3. `deploy/rds/migrate.sh check`로 연결을 확인한 뒤 `deploy/rds/migrate.sh`로 데이터를 옮깁니다. 스크립트는 `web`과 `persistence`를 멈추고 두 데이터베이스를 덤프해 RDS에 복원합니다. 덤프는 `deploy/rds/dumps/`에 남습니다.
+4. `docker compose up -d web persistence`로 RDS를 사용해 다시 시작합니다. 확인 후 `postgres`, `catdb` 서비스는 정지할 수 있습니다.
 
 ## qnb.p-e.kr HTTPS 배포
 

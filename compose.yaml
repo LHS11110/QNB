@@ -24,6 +24,10 @@ services:
       - qnb-data:/data
       - catdb-socket:/var/run/catdb
       - type: bind
+        source: ./deploy/rds/global-bundle.pem
+        target: /etc/ssl/rds/global-bundle.pem
+        read_only: true
+      - type: bind
         source: "${QNB_VM_SOCKET_DIR:-/run/agora-runtime}"
         target: /run/agora-runtime
         read_only: true
@@ -37,13 +41,18 @@ services:
     command: ["python", "-m", "qnb.persistence"]
     restart: unless-stopped
     environment:
-      QNB_POSTGRES_DSN: "host=/var/run/postgresql dbname=qnb user=qnb"
+      QNB_POSTGRES_DSN: "${QNB_POSTGRES_DSN:-host=/var/run/postgresql dbname=qnb user=qnb}"
       QNB_BATCH_SIZE: "${QNB_BATCH_SIZE:-100}"
       QNB_BATCH_INTERVAL: "${QNB_BATCH_INTERVAL:-30}"
     volumes:
       - qnb-data:/data
       - postgres-socket:/var/run/postgresql
-    networks: [graph]
+      - type: bind
+        source: ./deploy/rds/global-bundle.pem
+        target: /etc/ssl/rds/global-bundle.pem
+        read_only: true
+    # rds: outbound access to an external PostgreSQL such as AWS RDS (graph is internal-only).
+    networks: [graph, rds]
     depends_on: [postgres, neo4j]
   postgres:
     image: postgres:16
@@ -86,6 +95,7 @@ networks:
   frontend:
   graph:
     internal: true
+  rds:
 volumes:
   qnb-data:
   neo4j-data:
