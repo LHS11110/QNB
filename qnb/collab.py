@@ -263,6 +263,9 @@ class StagingManager:
         with room.lock:
             room.clients[session_id] = {"queue": q, "actor": actor}
             snapshot = self._room_snapshot_locked(room)
+            joined = self._clients_event_locked(room)
+        # Clients that were already connected only received their own snapshot, so tell them.
+        self._broadcast(owner_id, joined, exclude_session=session_id)
         return q, snapshot
 
     def unregister_client(self, owner_id, session_id):
@@ -286,24 +289,33 @@ class StagingManager:
                         "collaborators": entry.collaborators(),
                         "activeCount": len(entry.active_sessions),
                     })
+            left = self._clients_event_locked(room)
         for ev in events:
             self._broadcast(owner_id, ev)
+        self._broadcast(owner_id, left)
         return events
+
+    @staticmethod
+    def _clients_locked(room):
+        return [
+            {
+                "sessionId": sid,
+                "email": info["actor"].get("email", ""),
+                "nickname": info["actor"].get("nickname", ""),
+                "handle": info["actor"].get("handle", info["actor"].get("nickname", "")),
+                "kind": info["actor"].get("kind", "browser"),
+            }
+            for sid, info in room.clients.items()
+        ]
+
+    def _clients_event_locked(self, room):
+        return {"type": "workspace_clients", "collaborators": self._clients_locked(room)}
 
     def _room_snapshot_locked(self, room):
         return {
             "type": "workspace_init",
             "ownerId": room.owner_id,
-            "collaborators": [
-                {
-                    "sessionId": sid,
-                    "email": info["actor"].get("email", ""),
-                    "nickname": info["actor"].get("nickname", ""),
-                    "handle": info["actor"].get("handle", info["actor"].get("nickname", "")),
-                    "kind": info["actor"].get("kind", "browser"),
-                }
-                for sid, info in room.clients.items()
-            ],
+            "collaborators": self._clients_locked(room),
             "stagedFiles": [
                 {
                     "path": entry.path,
@@ -349,16 +361,7 @@ class StagingManager:
                 }
                 for entry in sorted(room.files.values(), key=lambda x: x.path)
             ]
-            clients = [
-                {
-                    "sessionId": sid,
-                    "email": info["actor"].get("email", ""),
-                    "nickname": info["actor"].get("nickname", ""),
-                    "handle": info["actor"].get("handle", info["actor"].get("nickname", "")),
-                    "kind": info["actor"].get("kind", "browser"),
-                }
-                for sid, info in room.clients.items()
-            ]
+            clients = self._clients_locked(room)
         return {"stagedFiles": items, "connectedClients": clients}
 
     def get_staged_text_if_any(self, owner_id, path):

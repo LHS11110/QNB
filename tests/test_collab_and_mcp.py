@@ -194,6 +194,31 @@ class CollabStagingAndMcpTests(unittest.TestCase):
             # Check Bob's queue still clean / events consistent
             self.assertIsNotNone(q_b)
 
+    def test_connected_clients_hear_joins_and_leaves(self):
+        def drain(q):
+            events = []
+            while not q.empty():
+                events.append(q.get_nowait())
+            return events
+
+        def client_lists(events):
+            return [sorted(c["sessionId"] for c in ev["collaborators"])
+                    for ev in events if ev.get("type") == "workspace_clients"]
+
+        q_a, snap_a = collab.staging.register_client(1, "ws-a", self.alice)
+        self.assertEqual([c["sessionId"] for c in snap_a["collaborators"]], ["ws-a"])
+        self.assertEqual(client_lists(drain(q_a)), [])
+
+        # Bob joins later: Alice, already connected, must learn about him.
+        q_b, snap_b = collab.staging.register_client(1, "ws-b", self.bob)
+        self.assertEqual(sorted(c["sessionId"] for c in snap_b["collaborators"]), ["ws-a", "ws-b"])
+        self.assertEqual(client_lists(drain(q_a)), [["ws-a", "ws-b"]])
+        self.assertEqual(client_lists(drain(q_b)), [])
+
+        # Bob leaves: Alice sees the count drop again.
+        collab.staging.unregister_client(1, "ws-b")
+        self.assertEqual(client_lists(drain(q_a)), [["ws-a"]])
+
     def test_fs_mutations_broadcast_and_migrate_staged_files(self):
         fs = FakeVMFilesystem({"/dir/app.py": "print(1)\n"})
         with patch("qnb.runtime.workspace", side_effect=fs.workspace):

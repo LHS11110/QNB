@@ -378,6 +378,12 @@ function handleCollabEvent(msg) {
     return;
   }
 
+  if (msg.type === "workspace_clients") {
+    workspaceClients = msg.collaborators || [];
+    updatePresenceHeader();
+    return;
+  }
+
   if (msg.type === "stage_patch") {
     applyRemoteStagePatch(msg);
     return;
