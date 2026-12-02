@@ -118,16 +118,6 @@ CREATE TABLE IF NOT EXISTS function_verifications (
     PRIMARY KEY (owner_id, path, function_key),
     UNIQUE (owner_id, lean_path, lean_decl)
 );
-CREATE TABLE IF NOT EXISTS orchestration_tools (
-    owner_id INTEGER NOT NULL REFERENCES accounts(id),
-    path TEXT NOT NULL,
-    name TEXT NOT NULL,
-    line INTEGER NOT NULL,
-    source TEXT NOT NULL,
-    updated_by INTEGER REFERENCES accounts(id),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    PRIMARY KEY (owner_id, path, name)
-);
 """
 
 PROOF_SCHEMA = """
@@ -1166,39 +1156,3 @@ def delete_verification(owner_id, path, function_key):
     if not deleted:
         raise RequestError("이 함수에는 연결된 Lean 정리가 없습니다.", 404)
     return {"deleted": function_key}
-
-
-def list_orchestration_tools(owner_id):
-    """Orchestration blocks published as MCP tools in this workspace, ordered by path and name."""
-    with database() as db:
-        rows = db.execute("SELECT path, name, line, source, updated_by AS updatedBy, updated_at AS updatedAt "
-                          "FROM orchestration_tools WHERE owner_id = ? ORDER BY path, name", (owner_id,)).fetchall()
-    return [dict(row) for row in rows]
-
-
-def sync_orchestration_tools(owner_id, path, blocks, keep, account_id):
-    """Store ``blocks`` ({name: (line, source)}) for ``path``; drop the path's others not in ``keep``.
-
-    Returns True when anything changed."""
-    changed = False
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        current = {row["name"]: (row["line"], row["source"]) for row in db.execute(
-            "SELECT name, line, source FROM orchestration_tools WHERE owner_id = ? AND path = ?", (owner_id, path))}
-        for name in current:
-            if name not in keep and name not in blocks:
-                db.execute("DELETE FROM orchestration_tools WHERE owner_id = ? AND path = ? AND name = ?",
-                           (owner_id, path, name))
-                changed = True
-        for name, (line, source) in blocks.items():
-            if current.get(name) == (line, source):
-                continue
-            db.execute("""
-                INSERT INTO orchestration_tools (owner_id, path, name, line, source, updated_by, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, unixepoch())
-                ON CONFLICT (owner_id, path, name) DO UPDATE SET
-                    line = excluded.line, source = excluded.source, updated_by = excluded.updated_by,
-                    updated_at = excluded.updated_at
-            """, (owner_id, path, name, line, source, account_id))
-            changed = True
-    return changed

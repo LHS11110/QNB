@@ -1383,7 +1383,7 @@ window.QNBVisualizer = (() => {
   function switchPane(pane) {
     activePane = pane;
     if (!studioOpen) setStudioVisible(true);
-    for (const key of ["lean", "python", "category", "project", "branch", "plot", "orch"]) {
+    for (const key of ["lean", "python", "category", "project", "branch", "plot"]) {
       $("viz-tab-" + key)?.classList.toggle("active", key === pane);
       $("viz-tab-" + key)?.setAttribute("aria-selected", String(key === pane));
       const box = $("viz-pane-" + key);
@@ -1393,7 +1393,6 @@ window.QNBVisualizer = (() => {
       setTimeout(() => drawCategoryCanvas(), 20);
     }
     if (pane === "plot") setTimeout(() => window.QNBPlot?.redraw(), 20);
-    if (pane === "orch") setTimeout(() => window.QNBOrch?.redraw(), 20);
     if (pane === "branch") window.QNBBranch?.shown();
     else window.QNBBranch?.hidden();
     if (pane === "python") setTimeout(() => structView?.draw(), 20);
@@ -2531,9 +2530,7 @@ window.QNBVisualizer = (() => {
     $("viz-tab-project").onclick = () => switchPane("project");
     $("viz-tab-branch").onclick = () => switchPane("branch");
     $("viz-tab-plot").onclick = () => switchPane("plot");
-    $("viz-tab-orch").onclick = () => switchPane("orch");
     window.QNBPlot?.mount(host);
-    window.QNBOrch?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {
       structView = new QNBStructViz.View($("viz-struct-canvas"));
       for (const mode of ["structure", "graph"]) {
@@ -4110,14 +4107,10 @@ window.QNBVisualizer = (() => {
     const W = {
       schema: ["스키마", "대상", "외래 키", "경로 등식", "+ 외래키 (F)", "= 등식 (Q)"],
       category: ["범주", "대상", "사상", "공리", "+ 사상 (F)", "= 공리 (Q)"],
-      orchestration: ["오케스트레이션", "타입", "에이전트", "플로", "+ 에이전트 (F)", "⇢ 플로 (Q)"],
     }[frameKind];
     if (sel.kind === "schema") label = `${W[0]} ${sel.schema}`;
     else if (sel.kind === "entity") label = `${W[1]} ${sel.schema}.${sel.entity}`;
-    else if (sel.kind === "fk") {
-      const fk = parsed?.frames?.find((f) => f.name === sel.schema)?.fks.find((f) => f.name === sel.name);
-      label = `${W[2]} ${sel.schema}.${sel.name}` + (frameKind === "orchestration" && fk ? `  =  ${fk.executor}` : "");
-    }
+    else if (sel.kind === "fk") label = `${W[2]} ${sel.schema}.${sel.name}`;
     else if (sel.kind === "attr") label = `속성 ${sel.schema}.${sel.name}`;
     else if (sel.kind === "equation") label = `${W[3]} ${sel.schema}.${sel.name}`;
     else if (sel.kind === "mapping") label = parsed?.functors?.some((f) => f.name === sel.mapping) ? `함자 ${sel.mapping}` : `함자 매핑 ${sel.mapping}`;
@@ -4660,16 +4653,6 @@ window.QNBVisualizer = (() => {
     if (focus && activePane !== "plot") switchPane("plot");
   }
 
-  function showOrch(text, context = {}, { focus = true, register = false } = {}) {
-    const done = window.QNBOrch?.show(text, context, { register });
-    if (focus && activePane !== "orch") switchPane("orch");
-    return done;
-  }
-
-  function syncOrchCursor(path, line) {
-    window.QNBOrch?.highlightLine(path, line);
-  }
-
   function syncPlotCursor(path, line) {
     window.QNBPlot?.highlightLine(path, line);
   }
@@ -4699,8 +4682,6 @@ window.QNBVisualizer = (() => {
     setStructMode,
     showPlot,
     syncPlotCursor,
-    showOrch,
-    syncOrchCursor,
     showExecutionResult,
     syncCategorySource,
     syncLeanCursor,

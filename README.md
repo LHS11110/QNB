@@ -153,7 +153,7 @@ instance I : Emp in hr
 
 ## MCP 연결 (Codex · Claude Code 등 CLI 에이전트)
 
-QNB MCP 서버는 백엔드 안에서 항상 실행되며 `https://qnb.p-e.kr/mcp`(Streamable HTTP)로 접속합니다. 예전 클라이언트는 `https://qnb.p-e.kr/mcp/sse`(HTTP+SSE)를 씁니다. 에이전트는 이 서버로 워크스페이스 파일을 읽고 쓰고, 사용자가 보고 있는 편집기 상태를 읽고, 증명·검증·오케스트레이션 도구를 부릅니다.
+QNB MCP 서버는 백엔드 안에서 항상 실행되며 `https://qnb.p-e.kr/mcp`(Streamable HTTP)로 접속합니다. 예전 클라이언트는 `https://qnb.p-e.kr/mcp/sse`(HTTP+SSE)를 씁니다. 에이전트는 이 서버로 워크스페이스 파일을 읽고 쓰고, 사용자가 보고 있는 편집기 상태를 읽고, 증명·검증 도구를 부릅니다.
 
 ### MCP 토큰
 
@@ -192,68 +192,6 @@ claude mcp add --transport http qnb https://qnb.p-e.kr/mcp --header "Authorizati
 
 - `curl https://qnb.p-e.kr/mcp/health`로 서버 상태를 봅니다. 401이 나오면 토큰이 없거나 틀린 것입니다. 에이전트를 실행한 셸에 `QNB_MCP_TOKEN`이 있는지 확인하세요.
 - 서버는 `initialize` 응답의 `instructions`로 사용 규칙을 알려 주고, 도구 설명에도 같은 규칙을 넣습니다.
-- 도구 목록이 바뀌면 `notifications/tools/list_changed`를 보냅니다. 이 알림을 반영하지 않는 클라이언트는 시작할 때의 목록만 계속 씁니다. 그래서 그 뒤에 만들거나 고친 오케스트레이션의 `orch_…` 도구는 보이지 않거나 옛 계획을 따를 수 있습니다. 그럴 때는 항상 있는 `qnb_orchestration_run {path, orchestration, flow}`을 쓰거나 에이전트를 다시 시작하세요.
-
-## 에이전트 오케스트레이션 (`.orch`)
-
-CLI 에이전트는 MCP 서버에 다음 작업을 요청합니다. 서버는 시작할 때 읽은 그래프와 실행 상태를 보관하며, 호출할 때마다 현재 실행 가능한 단계만 `steps`로 반환합니다.
-
-```
-orchestration Support
-  start ticket
-  route triage = "문의가 오류인지 제안인지 판단한다" -> bug, idea
-  prompt diagnose = "문의 내용을 바탕으로 원인 후보를 작성한다"
-  database log = "제안을 suggestions 테이블에 저장하는 SQL을 작성한다"
-  function sign = python agents/support.py:sign
-
-  flow handle
-    ticket -> triage
-    triage.bug -> diagnose -> sign
-    triage.idea -> log
-```
-
-1. CLI가 `qnb_orchestration_run`에 `{"path":"/support.orch","orchestration":"Support","flow":"handle","input":"앱이 멈춰요"}`를 보냅니다. 서버는 전체 `plan`, 실행 식별자 `run_id`, 첫 단계인 `triage`의 지시와 출구를 돌려줍니다. 등록된 플로 도구 `orch_Support_handle`로도 시작할 수 있습니다.
-2. CLI가 지시를 수행한 뒤 `qnb_orchestration_step`에 같은 `run_id`와 `results: [{"node":"triage","route":"bug"}]`를 보냅니다. 서버는 선택된 출구를 따라 `diagnose`에 저장된 프롬프트와 입력을 돌려줍니다.
-3. CLI가 실제 진단 내용을 `{"node":"diagnose","output":"…"}`로 제출하면 서버는 `sign`의 함수 대상과 인자 준비 지시를 반환합니다. CLI가 `{"node":"sign","arguments":"진단 내용"}`을 제출하면 서버가 Python 함수를 실행합니다.
-4. `status: "done"`이면 `output`이 최종 결과입니다. 실행된 끝 노드가 여럿이면 이름별 결과를 반환합니다. `waiting`이면 응답의 `steps`를 계속 수행하고, `error`이면 실패한 단계와 오류를 확인합니다.
-
-| 노드 | 서버가 반환하는 계획 | CLI의 다음 제출과 서버 동작 |
-| --- | --- | --- |
-| `start` | 시작점. 별도 작업 없이 다음 노드로 진행 | 선택적인 플로 인자 `input`을 그대로 전달하며 생략하면 JSON null |
-| `prompt` | 저장된 지시, 그룹 프롬프트, 이전 단계의 값 | CLI가 지시를 수행해 `output` 제출 |
-| `route`, `mux` | 판단 지시, 입력, 가능한 출구 | CLI가 `route`와 선택적인 `output` 제출. 서버가 해당 분기로 진행 |
-| `database` | SQL 작성 지시와 DB 스키마 | CLI가 `sql`에 SQL 문자열 또는 문장 배열 제출. 서버가 트랜잭션으로 실행 |
-| `function`, Python 기반 `route` | 지정된 함수와 입력 | CLI가 `arguments`에 JSON 값 하나를 제출. 서버가 함수를 실행하고 Python 라우트는 그 반환값으로 분기 |
-| `tool` | 그래프에 지정된 MCP 도구와 인자 선언 | CLI가 `arguments`에 완성된 인자 객체를 제출. 서버가 지정된 도구를 호출 |
-
-한 호출의 응답이 다음 노드의 첫 번째 호출 역할을 겸합니다. 서버는 독립적인 단계들을 함께 반환할 수 있으며, 각 단계의 `example`에 맞춰 결과를 제출하면 됩니다. 여러 입력이 합쳐지면 노드 이름별 객체로 전달합니다. `mode: "plan"`은 실행 전 계획 조회용입니다.
-
-기존 파일에서는 `input 이름 : 종류`를 `start 이름`으로 바꾸고 기본값은 실행 시 `input`에 전달하세요. `web`의 지시는 `prompt`로 옮기고 말단의 `output` 선언과 그 연결을 지우면 직전 노드의 값이 최종 결과가 됩니다. 중간에 있던 출력 노드는 앞뒤 노드를 직접 연결하세요.
-
-**데이터베이스 노드의 전용 DB**는 Compose 서비스 `orchdb`입니다. PostgreSQL 16을 소켓으로만 연결하며 네트워크는 없습니다(`QNB_ORCHDB_DSN`).
-
-- 오케스트레이션마다 스키마 `o<소유자>_<이름>`이 생기고, 그 스키마는 워크스페이스 전용 로그인 역할 `qnb_orch_w<소유자>`가 소유합니다.
-- 에이전트가 제출한 SQL은 관리자 권한이 아니라 이 역할로 접속해 실행합니다. 한 번에 제출한 문장은 하나의 트랜잭션으로 묶이고, 하나라도 실패하면 전체가 취소됩니다.
-- 다른 워크스페이스 스키마 읽기, `SET ROLE`, 역할 생성, `pg_read_file`, `COPY … PROGRAM`, `public` 스키마 쓰기는 모두 권한 오류로 막힙니다.
-
-| 도구 | 용도 |
-| --- | --- |
-| `qnb_orchestrations {path?}` | 등록된 오케스트레이션과 플로 도구·계획 목록. `path`를 주면 그 파일을 지금 검사해 등록을 갱신 |
-| `qnb_orchestration_edit {path, orchestration, operations, dry_run?}` | 그래프 편집: `add_node`/`update_node`/`remove_node`(연결·그룹까지 정리), `add_edge`/`remove_edge`(플로가 없으면 만듦), `add_flow`/`set_flow`/`remove_flow`, `add_group`/`update_group`/`remove_group`, `add_cache`/`remove_cache`, `rename`(쓰이는 곳 모두), `set_layout`. 결과가 올바를 때만 `.orch` 파일에 반영되고 협업 편집기에 바로 보입니다 |
-| `qnb_orchestration_run {path?, orchestration, flow?, input?, mode?}` | 플로 실행 (`orch_…` 도구와 같음). 도구 목록을 새로 받지 않는 클라이언트용이며, `path`를 주면 최신 파일로 실행 |
-| `qnb_orchestration_step {run_id, results}` | 대기 중인 ★ 단계의 결과 제출. `output`(값), `route`(route·mux의 출구), `sql`(database 노드), `arguments`(함수·도구) |
-| `qnb_orchestration_db {orchestration, path?, sql?}` | 오케스트레이션 전용 DB 스키마 보기 / SQL 실행 |
-
-### 그래프 편집기
-
-`.orch` 파일을 열면 시각화 패널의 **⛓ 오케스트레이션** 탭에 그래프가 그려집니다. 그래프에서 고친 내용은 같은 편집 연산으로 서버에서 검사된 뒤 파일 코드에 바로 반영되고, 코드를 고치면 그래프가 따라 바뀝니다.
-
-- 위쪽 탭에서 플로를 고르고 **＋ 플로**로 새 플로를 만듭니다. 현재 플로에 없는 노드는 흐리게 보입니다.
-- **＋ 노드**에서 종류를 골라 추가합니다. 노드를 누르면 오른쪽에서 이름·종류·지시·출구·함수·형식·그룹을 고치거나 지울 수 있습니다.
-- 노드 오른쪽 출구(●)에서 다른 노드로 끌면 연결이 생깁니다. route·mux는 출구마다 점이 따로 있습니다. 연결을 눌러 지울 수 있고, 선택한 것은 Delete 키로도 지워집니다.
-- 노드를 끌어 옮기면 위치가 파일 끝의 `layout` 행에 저장됩니다. 빈 곳을 끌면 화면이 이동하고, 휠로 확대하며, ⤢로 전체를 봅니다.
-- 오른쪽 패널에는 실행 단계(★는 에이전트 수행), MCP 도구 이름, 그룹(점선 상자)과 캐시 프롬프트 편집이 있습니다.
-
 ## 코드 의존성 그래프
 
 상단의 **코드 의존성** 또는 탐색기 하단의 **코드 의존성 그래프**를 누르면 VM 워크스페이스의 Python(`.py`), C++(`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp` 등), Java(`.java`) 소스를 분석해 다음 관계를 그래프로 표시합니다. 분석 경로에 폴더나 파일 하나를 지정할 수 있으며 기본값은 현재 탐색기 폴더입니다.

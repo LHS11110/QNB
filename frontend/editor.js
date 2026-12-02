@@ -190,30 +190,6 @@ const categoryLang = StreamLanguage.define({
   languageData: { commentTokens: { line: "--", block: { open: "/-", close: "-/" } } },
 });
 
-const orchKeywords = new Set(["orchestration", "flow", "group", "cache", "layout", "prompt", "route", "mux", "database",
-  "web", "function", "tool", "input", "output", "python", "file"]);
-
-/* .orch: agent orchestration graphs (`a -> b`, `route.port`, "instructions", # comments). */
-const orchLang = StreamLanguage.define({
-  token(stream) {
-    if (stream.eatSpace()) return null;
-    if (stream.match("#")) { stream.skipToEnd(); return "comment"; }
-    if (stream.match(/^"(?:[^"\\]|\\.)*(?:"|$)/)) return "string";
-    if (stream.match(/^(?:->|→)/)) return "operator";
-    if (stream.match(/^-?\d+(?:\.\d+)?/)) return "number";
-    if (stream.match(/^[\p{L}_][\p{L}\p{N}_]*/u)) {
-      const word = stream.current();
-      if (orchKeywords.has(word)) return "keyword";
-      if (stream.peek() === ".") return "variableName";
-      return /^\p{Lu}/u.test(word) ? "typeName" : "variableName";
-    }
-    if (stream.match(/^[.,:={}()\[\]]/)) return "operator";
-    stream.next();
-    return null;
-  },
-  languageData: { commentTokens: { line: "#" } },
-});
-
 const rustKeywords = new Set(("as async await break const continue crate dyn else enum extern false fn for if impl " +
   "in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while").split(" "));
 const rustTypes = new Set(("i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec " +
@@ -268,7 +244,6 @@ const languages = {
   lean4: lean,
   rust,
   category: categoryLang,
-  orch: orchLang,
   python: python(),
   markdown: markdown(),
   json: json(),

@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, branchcheck, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, orchtools, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import auth, branchcheck, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1832,41 +1832,6 @@ def branch_analysis_route():
         raise RequestError(str(err)) from err
     finally:
         branch_analyses.release()
-
-
-def _orch_source(data):
-    source = data.get("source")
-    if not isinstance(source, str):
-        raise RequestError("`source`가 필요합니다.")
-    if len(source.encode("utf-8")) > 262144:
-        raise RequestError("오케스트레이션 파일이 256 KiB를 넘습니다.", 413)
-    return source
-
-
-@app.post("/api/orchestration/parse")
-def orchestration_parse():
-    """The graph of a .orch source for the editor; with ``register`` its flows become MCP tools."""
-    data = payload()
-    source = _orch_source(data)
-    path = runtime.path(data["path"]) if data.get("path") else None
-    good, errors = orchtools.parse_file(source)
-    out = {"errors": errors}
-    owner = g.workspace["owner_id"]
-    if path and data.get("register"):
-        if not path.endswith(orchtools.EXT):
-            raise RequestError(f"오케스트레이션은 {orchtools.EXT} 파일에 둡니다.")
-        out["tools"] = orchtools.sync_file(owner, path, source, g.account["id"])["tools"]
-    out["orchestrations"] = [orchtools.summary(path or "", o, owner if path else None) for o in good.values()]
-    return jsonify(out)
-
-
-@app.post("/api/orchestration/edit")
-def orchestration_edit():
-    """Apply graph edits to a .orch source (the editor writes the returned text into the file)."""
-    data = payload()
-    source = _orch_source(data)
-    new_source, o, notes = orchtools.edit_source(source, data.get("orchestration"), data.get("operations"))
-    return jsonify({"source": new_source, "changes": notes, "orchestration": orchtools.summary(data.get("path") or "", o)})
 
 
 def _category_database():
