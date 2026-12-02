@@ -2216,6 +2216,7 @@ function renderPlainFile(tab, minimalDiff = false) {
   renderPlainOutput(tab);
   // .plot files draw live in the 좌표계 pane; opening one brings the pane forward.
   if (language === "plot") window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
+  if (language === "category") window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: !minimalDiff });
   mountEditor(tab, $("file-content"), {
     text: tab.text, language, label: "파일 내용", readOnly: busy, minimalDiff, historyKey: tab.path,
     onChange(text) {
@@ -2233,6 +2234,10 @@ function renderPlainFile(tab, minimalDiff = false) {
       if (language === "plot") {
         clearTimeout(tab.plotTimer);
         tab.plotTimer = setTimeout(() => window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: false }), 120);
+      }
+      if (language === "category") {
+        clearTimeout(tab.catTimer);
+        tab.catTimer = setTimeout(() => window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: false }), 120);
       }
     },
     onRun() {
@@ -2905,6 +2910,9 @@ function renderMultiColumns(minimalDiff = false) {
       if (lang === "plot" && idx === activeColumnIdx) {
         window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
       }
+      if (lang === "category" && idx === activeColumnIdx) {
+        window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: !minimalDiff });
+      }
       mountEditor(col, ui.editorHost, {
         historyKey: tab.path,
         text: tab.text,
@@ -2923,6 +2931,10 @@ function renderMultiColumns(minimalDiff = false) {
           if (lang === "plot") {
             clearTimeout(col.plotTimer);
             col.plotTimer = setTimeout(() => window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: false }), 120);
+          }
+          if (lang === "category") {
+            clearTimeout(col.catTimer);
+            col.catTimer = setTimeout(() => window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: false }), 120);
           }
           for (const otherCol of editorColumns) {
             if (otherCol === col || otherCol.path !== tab.path) continue;
@@ -3334,6 +3346,9 @@ function renderNotebook(tab, focusCell) {
       tab.selectedCell = cell;
       container.querySelector(".cell.selected")?.classList.remove("selected");
       cellView.classList.add("selected");
+      if (code && kernelLang === "category") {
+        window.QNBVisualizer?.syncCategorySource?.(sourceOf(cell), { path: tab.path, cell }, { focus: false });
+      }
     };
     cellView.addEventListener("focusin", activate);
     cellView.addEventListener("click", activate);
@@ -3440,6 +3455,10 @@ function renderNotebook(tab, focusCell) {
           cell.source = text;
           markDirty(tab);
           if (preview) renderPreview();
+          if (code && kernelLang === "category") {
+            clearTimeout(cell._catTimer);
+            cell._catTimer = setTimeout(() => window.QNBVisualizer?.syncCategorySource?.(text, { path: tab.path, cell }, { focus: false }), 120);
+          }
         },
         onRun() {
           if (busy) return false;
@@ -4057,6 +4076,61 @@ const studioHost = {
   async pathExists(filePath) {
     try { await vmRequest("workspace", { operation: "stat", path: filePath }); return true; }
     catch (err) { if (err.status === 404) return false; throw err; }
+  },
+  categoryTarget() {
+    const tab = activeTab();
+    if (!tab) return null;
+    if (isNotebook(tab.path) && !tab.jsonMode) {
+      const doc = readNotebook(tab);
+      if (!doc?.cells) return null;
+      const cell = (tab.selectedCell && doc.cells.includes(tab.selectedCell))
+        ? tab.selectedCell
+        : doc.cells.find((c) => c.cell_type === "code" && cellLanguage(doc, c) === "category");
+      if (cell && cell.cell_type === "code" && cellLanguage(doc, cell) === "category") {
+        return { path: tab.path, cell };
+      }
+      return null;
+    }
+    if (fileLanguage(tab.path) === "category") return { path: tab.path, cell: null };
+    return null;
+  },
+  readCategorySource(filePath, cell) {
+    if (cell) return sourceOf(cell);
+    return this.fileText(filePath);
+  },
+  writeCategorySource(filePath, cell, nextText) {
+    if (cell) {
+      const ed = editors.get(cell);
+      if (ed?.view) {
+        ed.view.dispatch({ changes: { from: 0, to: ed.view.state.doc.length, insert: nextText } });
+      } else {
+        cell.source = nextText;
+        const tab = tabs.get(filePath);
+        if (tab) markDirty(tab);
+      }
+      return true;
+    }
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    const view = editorInstanceForPath(norm)?.view;
+    if (view) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: nextText } });
+      return true;
+    }
+    const tab = tabs.get(norm);
+    if (tab) { tab.text = nextText; markDirty(tab); return true; }
+    return false;
+  },
+  async runCategoryTarget(filePath, cell) {
+    const targetPath = filePath || active;
+    if (!targetPath) return;
+    if (cell) {
+      const tab = tabs.get(targetPath);
+      if (!tab) return;
+      const doc = readNotebook(tab);
+      const idx = doc?.cells?.indexOf(cell);
+      return runCell(tab, cell, idx >= 0 ? idx : null);
+    }
+    return runPlainFile(targetPath);
   },
 };
 window.QNBVisualizer?.init(studioHost);

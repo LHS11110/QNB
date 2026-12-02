@@ -206,19 +206,189 @@ class CategoricalDatabaseTests(unittest.TestCase):
         self.assertEqual(consumed, {3, 6})
         self.assertEqual(catdb.strip_comment('A x { s = "a--b" } -- note'), 'A x { s = "a--b" }')
 
+    def test_pi_cartesian_product_and_equijoin(self):
+        # (a) Discrete Cartesian product |A| x |B|, (b) Shared attribute equijoin, (c) Identity mapping preservation
+        src = "\n".join([
+            "schema Pairs",
+            "  entity A, B",
+            "  attr k1 : A -> String",
+            "  attr k2 : B -> String",
+            "schema Joined",
+            "  entity P",
+            "  attr k : P -> String",
+            "mapping Join : Pairs -> Joined",
+            "  entity A -> P",
+            "  entity B -> P",
+            "  attr k1 -> k",
+            "  attr k2 -> k",
+            "schema Prod",
+            "  entity AB",
+            "  attr c1 : AB -> String",
+            "  attr c2 : AB -> String",
+            "mapping Merge : Pairs -> Prod",
+            "  entity A -> AB",
+            "  entity B -> AB",
+            "  attr k1 -> c1",
+            "  attr k2 -> c2",
+            "instance X : Pairs",
+            '  A a1 { k1 = "x" }',
+            '  A a2 { k1 = "y" }',
+            '  B b1 { k2 = "x" }',
+            '  B b2 { k2 = "z" }',
+            "instance J : Joined := pi Join X",
+            "instance C : Prod := pi Merge X",
+            "mapping IdPairs : Pairs -> Pairs",
+            "  entity A -> A",
+            "  entity B -> B",
+            "instance Same : Pairs := pi IdPairs X",
+        ])
+        res = run(src)
+        self.assertEqual(res["exitCode"], 0, errors(res))
+        self.assertEqual(table(res, "J", "P"), {"a1:b1": ["x"]})
+        self.assertEqual(set(table(res, "C", "AB")), {"a1:b1", "a1:b2", "a2:b1", "a2:b2"})
+        self.assertEqual(table(res, "Same", "A"), {"a1": ["x"], "a2": ["y"]})
+
+        # Foreign-key pullback equijoin via Dept-matched pairs:
+        fk_join = SCHEMA + "\n" + ROWS + "\n" + "\n".join([
+            "schema Emp2",
+            "  entity E1, E2, D",
+            "  fk d1 : E1 -> D",
+            "  fk d2 : E2 -> D",
+            "mapping F2 : Emp2 -> Emp",
+            "  entity E1 -> Employee",
+            "  entity E2 -> Employee",
+            "  entity D -> Department",
+            "  fk d1 -> worksIn",
+            "  fk d2 -> worksIn",
+            "instance E2I : Emp2 := delta F2 I",
+            "schema LeftRight",
+            "  entity L, R, D",
+            "  fk ld : L -> D",
+            "  fk rd : R -> D",
+            "mapping ToD : LeftRight -> Emp2",
+            "  entity L -> E1",
+            "  entity R -> E2",
+            "  entity D -> D",
+            "  fk ld -> d1",
+            "  fk rd -> d2",
+            "instance LR : LeftRight := delta ToD E2I",
+            "schema SameD",
+            "  entity Pair, D",
+            "  fk d : Pair -> D",
+            "mapping Collapse : LeftRight -> SameD",
+            "  entity L -> Pair",
+            "  entity R -> Pair",
+            "  entity D -> D",
+            "  fk ld -> d",
+            "  fk rd -> d",
+            "instance Co : SameD := pi Collapse LR",
+        ])
+        res2 = run(fk_join, FakeStore())
+        self.assertEqual(res2["exitCode"], 0, res2["outputs"])
+        # d1 has {e1, e2} -> 2x2=4 pairs; d2 has {e3} -> 1x1=1 pair; total = 5 pairs
+        self.assertEqual(len(table(res2, "Co", "Pair")), 5)
+
+    def test_pi_unclosed_cycle_is_rejected(self):
+        src = "\n".join([
+            "schema Src",
+            "  entity A",
+            "schema Cyc",
+            "  entity X",
+            "  fk step : X -> X",
+            "mapping G : Src -> Cyc",
+            "  entity A -> X",
+            "instance I : Src",
+            "  A a1",
+            "instance Q : Cyc := pi G I",
+        ])
+        res = run(src)
+        self.assertEqual(res["exitCode"], 1)
+        self.assertIn("수렴하지", errors(res)[0][1])
+
+    def test_composite_migration_and_migrate_statement(self):
+        src = SCHEMA + "\n" + ROWS + "\n" + "\n".join([
+            "schema Mid",
+            "  entity Person, Dept",
+            "  fk works : Person -> Dept",
+            "  attr pname : Person -> String",
+            "  attr dtitle : Dept -> String",
+            "mapping F : Mid -> Emp",
+            "  entity Person -> Employee",
+            "  entity Dept -> Department",
+            "  fk works -> worksIn",
+            "  attr pname -> name",
+            "  attr dtitle -> title",
+            "schema Emp_v2",
+            "  entity Person, Dept",
+            "  fk works : Person -> Dept",
+            "  attr pname : Person -> String",
+            "  attr dtitle : Dept -> String",
+            "  attr badge : Person -> String",
+            "mapping Evolve : Mid -> Emp_v2",
+            "  entity Person -> Person",
+            "  entity Dept -> Dept",
+            "  fk works -> works",
+            "  attr pname -> pname",
+            "  attr dtitle -> dtitle",
+            "instance M : Mid := delta F I",
+            "instance Evol1 : Emp_v2 := sigma Evolve (delta F I)",
+            "migrate hr.I to hr.Migrated using sigma Evolve ∘ delta F",
+        ])
+        store = FakeStore()
+        res = run(src, store)
+        self.assertEqual(res["exitCode"], 0, errors(res))
+        self.assertEqual(table(res, "Evol1", "Person")["e2"], ["d1", "Ada", None])
+        self.assertEqual(table(res, "Migrated", "Person")["e2"], ["d1", "Ada", None])
+        mig_step = next(s for s in res["visualization"]["steps"] if s["tactic"] == "migrate")
+        self.assertEqual(mig_step["dbDiagram"]["kind"], "migration")
+        self.assertEqual(mig_step["dbDiagram"]["operator"], "Σ_Evolve ∘ Δ_F")
+        stored_op = next(op for op in store.plans[0] if op["instance"] == "Migrated")
+        self.assertEqual(stored_op["migration"]["operator"], "Σ_Evolve ∘ Δ_F")
+
+        # In-place schema evolution: `migrate hr.I using sigma Evolve`
+        src_inplace = "\n".join([
+            "database hr",
+            "schema V1",
+            "  entity Item",
+            "  attr title : Item -> String",
+            "schema V2",
+            "  entity Item, Tag",
+            "  fk tag : Item -> Tag",
+            "  attr title : Item -> String",
+            "mapping EvolveV : V1 -> V2",
+            "  entity Item -> Item",
+            "  attr title -> title",
+            "migrate hr.V1Inst using sigma EvolveV",
+        ])
+        store2 = FakeStore({("hr", "V1Inst"): {
+            "schema": {"name": "V1", "entities": ["Item"], "fks": {}, "attrs": {"title": ["Item", "String"]}, "equations": []},
+            "rows": {"Item": {"x1": {"title": "Alpha"}}},
+        }})
+        res2 = run(src_inplace, store2)
+        self.assertEqual(res2["exitCode"], 0, errors(res2))
+        self.assertEqual(store2.stored[("hr", "V1Inst")]["schema"]["name"], "V2")
+        self.assertEqual(len(store2.stored[("hr", "V1Inst")]["rows"]["Tag"]), 1)  # Skolem tag generated
+        mig_step2 = next(s for s in res2["visualization"]["steps"] if s["tactic"] == "migrate")
+        self.assertEqual(mig_step2["dbDiagram"]["report"]["adjunction"]["skolemCount"], 1)
+        self.assertFalse(mig_step2["dbDiagram"]["report"]["adjunction"]["lossless"])
+
 
 @unittest.skipUnless(os.environ.get("QNB_TEST_CATDB_DSN"), "QNB_TEST_CATDB_DSN에 테스트용 PostgreSQL이 필요합니다")
 class CategoricalDatabaseStoreTests(unittest.TestCase):
     def setUp(self):
+        import secrets
         os.environ["QNB_CATDB_DSN"] = os.environ["QNB_TEST_CATDB_DSN"]
         from qnb import catdb_store
         self.store = catdb_store
-        self.session = catdb_store.Session(900000 + os.getpid() % 1000)
+        self.session = catdb_store.Session(910000 + secrets.randbelow(80000))
 
     def tearDown(self):
-        for db in self.session.overview():
-            for inst in db["instances"]:
-                self.session.drop(db["name"], inst["name"])
+        import psycopg
+        with psycopg.connect(self.store.dsn(), autocommit=True) as conn:
+            for db in self.session.overview():
+                for inst in db["instances"]:
+                    self.session.drop(db["name"], inst["name"])
+                conn.execute(f'DROP SCHEMA IF EXISTS "{db["namespace"]}" CASCADE')
 
     def test_tables_round_trip_and_in_database_equation_check(self):
         res = run(SCHEMA + "\n" + ROWS, self.session)
@@ -237,6 +407,99 @@ class CategoricalDatabaseStoreTests(unittest.TestCase):
         report = self.session.check("hr", "I")
         self.assertFalse(report["ok"])
         self.assertEqual({v["equation"] for v in report["violations"]}, {"bossDept"})
+
+    def test_pi_and_migrations_catalog_round_trip(self):
+        res = run(SCHEMA + "\n" + ROWS, self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        mig_src = SCHEMA + "\n" + "\n".join([
+            "schema Flat",
+            "  entity Person",
+            "  attr label : Person -> String",
+            "mapping F : Flat -> Emp",
+            "  entity Person -> Employee",
+            "  attr label -> name",
+        ])
+        dry = catdb.run_migration_request(
+            mig_src,
+            [{"op": "delta", "mapping": "F"}],
+            source_database="hr",
+            source_instance="I",
+            target_database="hr",
+            target_instance="PeopleFlat",
+            store=self.session,
+            dry_run=True,
+        )
+        self.assertTrue(dry["dryRun"])
+        self.assertEqual(dry["report"]["targetTotal"], 3)
+        self.assertIsNone(self.session.load("hr", "PeopleFlat"))
+
+        live = catdb.run_migration_request(
+            mig_src,
+            [{"op": "delta", "mapping": "F"}],
+            source_database="hr",
+            source_instance="I",
+            target_database="hr",
+            target_instance="PeopleFlat",
+            store=self.session,
+            dry_run=False,
+        )
+        self.assertFalse(live["dryRun"])
+        self.assertIsNotNone(self.session.load("hr", "PeopleFlat"))
+        migs = self.session.migrations("hr")
+        self.assertEqual(len(migs), 1)
+        self.assertEqual(migs[0]["operator"], "Δ_F")
+        self.assertEqual(migs[0]["targetInstance"], "PeopleFlat")
+        (db,) = self.session.overview()
+        self.assertEqual(len(db["migrations"]), 1)
+
+
+class CategoricalDatabaseApiTests(unittest.TestCase):
+    def test_catdb_migrate_endpoint_dry_run(self):
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        if importlib.util.find_spec("flask") is None:
+            self.skipTest("Flask is required")
+        from qnb import store
+        from qnb.app import app
+
+        src = "\n".join([
+            "schema Src",
+            "  entity Person",
+            "  attr name : Person -> String",
+            "schema Dst",
+            "  entity Person, Org",
+            "  fk org : Person -> Org",
+            "  attr name : Person -> String",
+            "mapping F : Src -> Dst",
+            "  entity Person -> Person",
+            "  attr name -> name",
+            "instance P : Src",
+            '  Person a1 { name = "Alice" }',
+        ])
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "QNB_DATABASE": str(Path(folder) / "qnb.sqlite3"),
+        }):
+            store.initialize()
+            client = app.test_client()
+            self.assertEqual(client.post("/api/signup", json={
+                "email": "catdb@example.test", "password": "password123",
+            }).status_code, 200)
+            with store.database() as db:
+                db.execute("UPDATE accounts SET email_verified = 1")
+            res = client.post("/api/catdb/migrate", json={
+                "source": src,
+                "sourceInstance": "P",
+                "targetInstance": "Q",
+                "steps": [{"op": "sigma", "mapping": "F"}],
+                "dryRun": True,
+            })
+            self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+            body = res.get_json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["report"]["operator"], "Σ_F")
+            self.assertEqual(body["report"]["adjunction"]["skolemCount"], 1)
 
 
 if __name__ == "__main__":

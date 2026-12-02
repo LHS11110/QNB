@@ -25,6 +25,12 @@ window.QNBVisualizer = (() => {
   let catZoom = 1;
   let catPanX = 0;
   let catPanY = 0;
+  let catEditor = null;
+  let catSourceText = "";
+  let catKeepEditOnRun = false;
+  let catMigrateOpen = false;
+  let catStoreCache = null;
+  let catMigrateResult = null;
 
   let projectGraph = null;
   let projectData = null;
@@ -2552,27 +2558,165 @@ window.QNBVisualizer = (() => {
     };
     const setCatMode = (mode) => {
       catMode = mode;
-      for (const key of ["derive", "commute", "context"]) $("viz-cat-mode-" + key).classList.toggle("active", mode === key);
-      drawCategoryCanvas();
+      for (const key of ["derive", "commute", "context", "erd", "edit"]) {
+        $("viz-cat-mode-" + key)?.classList.toggle("active", mode === key);
+      }
+      const isEdit = mode === "edit";
+      if ($("viz-cat-edit-bar")) $("viz-cat-edit-bar").hidden = !isEdit;
+      if ($("viz-cat-selection-bar")) $("viz-cat-selection-bar").hidden = !isEdit;
+      if (catEditor) {
+        catEditor.setActive(isEdit);
+        if (isEdit) {
+          const target = host?.categoryTarget?.();
+          if (target) {
+            const src = host.readCategorySource?.(target.path, target.cell);
+            if (typeof src === "string") catSourceText = src;
+          }
+          catEditor.syncFromText(catSourceText);
+          $("viz-cat-canvas")?.focus();
+        }
+      }
+      if (!isEdit) drawCategoryCanvas();
     };
     $("viz-cat-mode-derive").onclick = () => setCatMode("derive");
     $("viz-cat-mode-commute").onclick = () => setCatMode("commute");
     $("viz-cat-mode-context").onclick = () => setCatMode("context");
-    $("viz-cat-zoom-in").onclick = () => { catZoom = Math.min(2.4, catZoom * 1.18); drawCategoryCanvas(); };
-    $("viz-cat-zoom-out").onclick = () => { catZoom = Math.max(0.55, catZoom / 1.18); drawCategoryCanvas(); };
-    $("viz-cat-fit").onclick = () => { catZoom = 1; catPanX = 0; catPanY = 0; drawCategoryCanvas(); };
+    if ($("viz-cat-mode-erd")) $("viz-cat-mode-erd").onclick = () => setCatMode("erd");
+    if ($("viz-cat-mode-edit")) $("viz-cat-mode-edit").onclick = () => setCatMode("edit");
+
+    if (window.QNBCatEdit && $("viz-cat-canvas")) {
+      catEditor = new window.QNBCatEdit.CanvasEditor($("viz-cat-canvas"), $("viz-cat-inline-overlay"), {
+        getText: () => {
+          const target = host?.categoryTarget?.();
+          if (target) {
+            const txt = host.readCategorySource?.(target.path, target.cell);
+            if (typeof txt === "string") return txt;
+          }
+          return catSourceText;
+        },
+        setText: (nextText) => {
+          catSourceText = nextText;
+          const target = host?.categoryTarget?.();
+          if (target) host.writeCategorySource?.(target.path, target.cell, nextText);
+        },
+        onSelectionChange: (sel, parsed) => renderCatSelectionBar(sel, parsed),
+        onToolChange: (tool) => {
+          document.querySelectorAll("#viz-cat-edit-bar [data-catedit-tool]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.cateditTool === tool);
+          });
+        },
+        onLineFocus: (line) => {
+          const target = host?.categoryTarget?.();
+          if (target && line) host?.highlightLine(target.path, target.cell, line, "lean", false);
+        },
+        onOpenMigrate: () => toggleCatMigratePanel(true),
+      });
+    }
+
+    $("viz-cat-edit-bar")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn || !catEditor) return;
+      if (btn.dataset.cateditTool) {
+        catEditor.setTool(btn.dataset.cateditTool);
+        $("viz-cat-canvas")?.focus();
+        return;
+      }
+      const act = btn.dataset.cateditAction;
+      if (act === "schema") {
+        catEditor.promptAddSchema(500, 260);
+      } else if (act === "entity") {
+        const scName = catEditor.selection?.schema || catEditor.parsed.schemas[0]?.name;
+        if (scName) {
+          const f = catEditor.scene.schemas.find((s) => s.schema.name === scName)?.frame || { x: 400, y: 260, w: 0, h: 0 };
+          catEditor.promptAddEntity(scName, f.x + f.w / 2, f.y + f.h / 2);
+        } else {
+          catEditor.promptAddSchema(500, 260);
+        }
+      } else if (act === "attr") {
+        if (catEditor.selection?.entity && catEditor.selection?.schema) {
+          const node = catEditor.scene.entityNodes.get(`${catEditor.selection.schema}.${catEditor.selection.entity}`);
+          catEditor.promptAddAttr(catEditor.selection.schema, catEditor.selection.entity, node?.x || 400, node?.y || 260);
+        } else {
+          catEditor.showToast("속성을 추가할 대상(entity)을 먼저 클릭하세요.", true);
+        }
+      } else if (act === "mapping") {
+        const schemas = catEditor.parsed.schemas;
+        if (schemas.length < 2) {
+          catEditor.showToast("매핑을 만들려면 최소 2개의 스키마가 필요합니다.", true);
+          return;
+        }
+        const names = schemas.map((s) => s.name);
+        catEditor.openPopover(500, 240, "새 스키마 함자 (Mapping)", [
+          { key: "name", label: "함자 이름", value: "F" },
+          { key: "source", label: "원본 스키마", type: "select", options: names, value: names[0] },
+          { key: "target", label: "대상 스키마", type: "select", options: names, value: names[1] || names[0] },
+        ], (vals) => {
+          const ok = catEditor.applyMutation({ type: "addMapping", name: vals.name, source: vals.source, target: vals.target });
+          if (!ok) return "매핑을 추가할 수 없습니다.";
+        });
+      } else if (act === "evolve") {
+        const scName = catEditor.selection?.schema || catEditor.parsed.schemas[0]?.name;
+        if (!scName) {
+          catEditor.showToast("진화 복제할 스키마가 없습니다.", true);
+          return;
+        }
+        const res = catEditor.applyMutation({ type: "cloneSchemaForEvolution", schema: scName });
+        if (res) {
+          catEditor.showToast(`${scName} → ${res.newSchema} 복제 및 진화 함자 ${res.newMapping} 생성됨`);
+          toggleCatMigratePanel(true, { mapping: res.newMapping });
+        }
+      } else if (act === "migrate") {
+        toggleCatMigratePanel();
+      } else if (act === "run") {
+        catKeepEditOnRun = true;
+        const target = host?.categoryTarget?.();
+        host?.runCategoryTarget?.(target?.path, target?.cell);
+      }
+    });
+
+    if ($("viz-cat-start-editor")) {
+      $("viz-cat-start-editor").onclick = () => startCatEditor();
+    }
+
+    $("viz-cat-zoom-in").onclick = () => {
+      if (catMode === "edit" && catEditor) { catEditor.zoom = Math.min(2.8, catEditor.zoom * 1.18); catEditor.draw(); }
+      else { catZoom = Math.min(2.4, catZoom * 1.18); drawCategoryCanvas(); }
+    };
+    $("viz-cat-zoom-out").onclick = () => {
+      if (catMode === "edit" && catEditor) { catEditor.zoom = Math.max(0.45, catEditor.zoom / 1.18); catEditor.draw(); }
+      else { catZoom = Math.max(0.55, catZoom / 1.18); drawCategoryCanvas(); }
+    };
+    $("viz-cat-fit").onclick = () => {
+      if (catMode === "edit" && catEditor) catEditor.fitView();
+      else { catZoom = 1; catPanX = 0; catPanY = 0; drawCategoryCanvas(); }
+    };
     const catCanvas = $("viz-cat-canvas");
     if (catCanvas) {
       let dragging = false, sx = 0, sy = 0;
-      catCanvas.addEventListener("pointerdown", (e) => { dragging = true; sx = e.clientX; sy = e.clientY; catCanvas.setPointerCapture(e.pointerId); });
+      catCanvas.addEventListener("pointerdown", (e) => {
+        if (catMode === "edit") return;
+        dragging = true; sx = e.clientX; sy = e.clientY; catCanvas.setPointerCapture(e.pointerId);
+      });
       catCanvas.addEventListener("pointermove", (e) => {
-        if (!dragging) return;
+        if (catMode === "edit" || !dragging) return;
         catPanX += e.clientX - sx; catPanY += e.clientY - sy;
         sx = e.clientX; sy = e.clientY;
         drawCategoryCanvas();
       });
       catCanvas.addEventListener("pointerup", () => { dragging = false; });
       catCanvas.addEventListener("pointercancel", () => { dragging = false; });
+      catCanvas.addEventListener("wheel", (e) => {
+        if (catMode === "edit") return;
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0012);
+        catZoom = Math.max(0.55, Math.min(2.4, catZoom * factor));
+        drawCategoryCanvas();
+      }, { passive: false });
+      catCanvas.addEventListener("dblclick", () => {
+        if (catMode === "edit") return;
+        const step = catViz?.steps?.[catStepIdx];
+        if (step?.dbDiagram) setCatMode("edit");
+      });
     }
 
     const openExamples = () => {
@@ -3308,6 +3452,26 @@ window.QNBVisualizer = (() => {
       return drawQuiverFrame(ctx, q, frame, pal);
     });
     const midGap = n > 1 ? 24 + ((952 - gap) * weight[0]) / total + gap / 2 : 500;
+    if (d.kind === "migration") {
+      drawMath(ctx, d.operator || "⟹", midGap, top + (bottom - top) / 2 - 22, 22, pal.twocell);
+      drawMath(ctx, "⟹", midGap, top + (bottom - top) / 2 + 6, 30, pal.twocell);
+      const B = { x: 24, y: 396, w: 952, h: 182 };
+      panelFrame(ctx, B, pal);
+      panelCaption(ctx, "함자적 데이터 마이그레이션 진단 (Σ ⊣ Δ ⊣ Π)", B.x + 14, B.y + 18, pal.muted);
+      (d.notes || []).slice(0, 5).forEach((note, i) => {
+        panelCaption(ctx, note, B.x + 22, B.y + 44 + i * 24, i === 0 ? pal.ink : pal.muted, "left", 13, i === 0 ? 600 : 500);
+      });
+      if (cells.length) {
+        const cx = B.x + 520;
+        const cw = (B.w - 536) / cells.length;
+        cells.forEach((c, i) => {
+          const x = cx + i * cw;
+          panelCaption(ctx, `${c.name} ✓`, x + 6, B.y + 18, pal.ok, "left", 12);
+          drawPathPanel(ctx, c.diagram, { x: x + 4, y: B.y + 30, w: cw - 8, h: B.h - 38 }, pal, { marker: "=", markerColor: pal.ok });
+        });
+      }
+      return;
+    }
     if (d.kind === "mapping") {
       // The functor on objects: each source entity goes to its image.
       for (const [s, t] of d.objectMap || []) {
@@ -3340,6 +3504,178 @@ window.QNBVisualizer = (() => {
       panelCaption(ctx, `${c.name}${c.holds ? " ✓ 모든 행에서 성립" : " · 경로 등식"}`, x + 6, B.y + 16, c.holds ? pal.ok : pal.muted, "left", 12);
       drawPathPanel(ctx, c.diagram, { x: x + 4, y: B.y + 28, w: w - 8, h: B.h - 34 }, pal, { marker: "=", markerColor: pal.ok });
     });
+  }
+
+  /* ---------- ERD: the tables a schema becomes in PostgreSQL (see qnb/catdb_store.py) ---------- */
+
+  const ERD_SQL_TYPES = { String: "text", Int: "bigint", Float: "double precision", Bool: "boolean" };
+  const ERD_HEAD = 28;
+  const ERD_ROW = 19;
+
+  /** One table per entity: `id` primary key, one NOT NULL text column per foreign key, one column per attribute. */
+  function erdTables(ctx, schema) {
+    ctx.save();
+    const tables = schema.entities.map((entity) => {
+      const cols = [{ key: "PK", name: "id", type: "text" }];
+      for (const [fk, [src, dst]] of Object.entries(schema.fks || {})) {
+        if (src === entity) cols.push({ key: "FK", name: fk, type: "text", target: dst });
+      }
+      for (const [attr, [src, ty]] of Object.entries(schema.attrs || {})) {
+        if (src === entity) cols.push({ key: "", name: attr, type: ERD_SQL_TYPES[ty] || ty });
+      }
+      ctx.font = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const nameW = Math.max(...cols.map((c) => ctx.measureText(c.name).width));
+      const typeW = Math.max(...cols.map((c) => ctx.measureText(c.type).width));
+      ctx.font = "700 13px system-ui, sans-serif";
+      const titleW = ctx.measureText(entity).width + 24;
+      const w = Math.max(150, titleW, 30 + nameW + 18 + typeW + 12);
+      return { meta: { id: entity }, entity, cols, nameW, w, h: ERD_HEAD + cols.length * ERD_ROW + 6, x: 0, y: 0 };
+    });
+    ctx.restore();
+    return tables;
+  }
+
+  function erdRowY(t, i) {
+    return t.y - t.h / 2 + ERD_HEAD + i * ERD_ROW + ERD_ROW / 2 + 2;
+  }
+
+  function drawErdTable(ctx, t, pal) {
+    const left = t.x - t.w / 2;
+    const top = t.y - t.h / 2;
+    ctx.save();
+    ctx.fillStyle = pal.bg;
+    ctx.strokeStyle = pal.line;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(left, top, t.w, t.h, 8);
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = pal.frame;
+    ctx.fillRect(left, top, t.w, ERD_HEAD);
+    ctx.restore();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(left, top + ERD_HEAD);
+    ctx.lineTo(left + t.w, top + ERD_HEAD);
+    ctx.stroke();
+    ctx.restore();
+    panelCaption(ctx, t.entity, t.x, top + ERD_HEAD / 2, pal.ink, "center", 13, 700);
+    t.cols.forEach((c, i) => {
+      const y = erdRowY(t, i);
+      if (c.key) panelCaption(ctx, c.key, left + 8, y, c.key === "PK" ? pal.open : pal.twocell, "left", 10, 700);
+      ctx.save();
+      ctx.font = `${c.key === "PK" ? 700 : 500} 12px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillStyle = pal.ink;
+      ctx.textBaseline = "middle";
+      ctx.fillText(c.name, left + 30, y);
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = "right";
+      ctx.fillText(c.type, left + t.w - 10, y);
+      ctx.restore();
+    });
+  }
+
+  /** Crow's-foot end marks; `dir` is the direction the line leaves the table edge at (x, y). */
+  function erdEndMark(ctx, x, y, dir, many) {
+    ctx.beginPath();
+    if (many) {
+      ctx.moveTo(x, y - 7); ctx.lineTo(x + dir * 12, y);
+      ctx.moveTo(x, y + 7); ctx.lineTo(x + dir * 12, y);
+      ctx.moveTo(x + dir * 17, y - 6); ctx.lineTo(x + dir * 17, y + 6);
+    } else {
+      ctx.moveTo(x + dir * 8, y - 6); ctx.lineTo(x + dir * 8, y + 6);
+      ctx.moveTo(x + dir * 13, y - 6); ctx.lineTo(x + dir * 13, y + 6);
+    }
+    ctx.stroke();
+  }
+
+  /** Foreign key column `row` of `a` (many rows) → `id` of `b` (exactly one row). */
+  function drawErdRelation(ctx, a, row, b, pal) {
+    const ya = erdRowY(a, row);
+    const yb = erdRowY(b, 0);
+    let sa, sb;
+    if (a === b) { sa = 1; sb = 1; }
+    else if (Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 24) { sa = 1; sb = 1; }   // stacked: route around the right
+    else { sa = b.x > a.x ? 1 : -1; sb = -sa; }
+    const xa = a.x + sa * a.w / 2;
+    const xb = b.x + sb * b.w / 2;
+    const reach = a === b ? 46 : sa === sb ? 46 + Math.abs(xa - xb) / 2 : Math.max(40, Math.abs(xb - xa) / 2.4);
+    const c1x = sa === sb ? Math.max(xa, xb) + reach : xa + sa * reach;
+    const c2x = sa === sb ? Math.max(xa, xb) + reach : xb + sb * reach;
+    ctx.save();
+    ctx.strokeStyle = pal.twocell;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(xa + sa * 12, ya);
+    ctx.bezierCurveTo(c1x, ya, c2x, yb, xb + sb * 13, yb);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(xa, ya); ctx.lineTo(xa + sa * 12, ya);
+    ctx.moveTo(xb, yb); ctx.lineTo(xb + sb * 13, yb);
+    ctx.stroke();
+    erdEndMark(ctx, xa, ya, sa, true);
+    erdEndMark(ctx, xb, yb, sb, false);
+    ctx.restore();
+  }
+
+  /** Every declared schema as an entity–relationship diagram, side by side, scaled to fit. */
+  function drawErdDiagram(ctx, pal) {
+    const db = catViz?.database;
+    const schemas = db?.schemas || [];
+    panelCaption(ctx, "ERD · 스키마가 PostgreSQL에 저장되는 테이블 구조", 40, 26, pal.ink, "left", 16, 700);
+    panelCaption(ctx, "PK = id (text) · FK = 외래 키 열 (NOT NULL, 여러 행 → 대상 1행) · 나머지 = 속성 열", 40, 48, pal.muted, "left", 12, 500);
+    if (!schemas.length) {
+      panelCaption(ctx, "이 소스에는 schema 선언이 없습니다. 스키마를 선언하고 실행하면 ERD가 그려집니다.", 500, 300, pal.muted, "center", 14, 500);
+      return;
+    }
+    const instancesOf = new Map();
+    for (const inst of db.instances || []) {
+      if (!instancesOf.has(inst.schema)) instancesOf.set(inst.schema, []);
+      instancesOf.get(inst.schema).push(inst.database ? `${inst.name} → DB ${inst.database}` : inst.name);
+    }
+    // Size each frame from its tables, lay the frames out in a row, then scale the row into view.
+    const gap = 60;
+    const frames = schemas.map((schema) => {
+      const tables = erdTables(ctx, schema);
+      const area = tables.reduce((sum, t) => sum + (t.w + 120) * (t.h + 80), 0);
+      const widest = Math.max(...tables.map((t) => t.w));
+      const tallest = Math.max(...tables.map((t) => t.h));
+      // A few tables end up side by side, so leave room for all of them in one row.
+      const row = tables.length <= 3 ? tables.reduce((sum, t) => sum + t.w + 120, 40) : 0;
+      const w = Math.max(340, widest + 160, row, Math.sqrt(area * 2));
+      const h = Math.max(260, tallest + 90, area / w * 1.25);
+      return { schema, tables, w, h };
+    });
+    const totalW = frames.reduce((sum, f) => sum + f.w, 0) + gap * (frames.length - 1);
+    const totalH = Math.max(...frames.map((f) => f.h)) + 30;
+    const scale = Math.min(1, 952 / totalW, 512 / totalH);
+    ctx.save();
+    ctx.translate(500 - (totalW * scale) / 2, 72);
+    ctx.scale(scale, scale);
+    let fx = 0;
+    for (const fr of frames) {
+      const box = { x: fx, y: 30, w: fr.w, h: fr.h };
+      fx += fr.w + gap;
+      panelFrame(ctx, box, pal);
+      panelCaption(ctx, fr.schema.name, box.x + 12, box.y - 14, pal.ink, "left", 15, 700);
+      const insts = instancesOf.get(fr.schema.name);
+      if (insts?.length) panelCaption(ctx, "인스턴스: " + insts.join(", "), box.x + box.w - 12, box.y - 14, pal.muted, "right", 11, 500);
+      const edges = Object.entries(fr.schema.fks || {}).map(([name, [source, target]]) => ({ name, source, target }));
+      // Lay out with padded boxes so crow's feet and curves have room between tables.
+      for (const t of fr.tables) { t.w += 80; t.h += 40; }
+      layoutSchemaGraph(fr.tables, edges, box);
+      for (const t of fr.tables) { t.w -= 80; t.h -= 40; }
+      const byName = new Map(fr.tables.map((t) => [t.entity, t]));
+      for (const t of fr.tables) {
+        t.cols.forEach((c, i) => {
+          const target = c.key === "FK" && byName.get(c.target);
+          if (target) drawErdRelation(ctx, t, i, target, pal);
+        });
+      }
+      for (const t of fr.tables) drawErdTable(ctx, t, pal);
+    }
+    ctx.restore();
   }
 
   /** Simple layered layout of one category's quiver (longest-path ranks). */
@@ -3534,6 +3870,10 @@ window.QNBVisualizer = (() => {
   }
 
   function drawCategoryCanvas() {
+    if (catMode === "edit" && catEditor) {
+      catEditor.draw();
+      return;
+    }
     const canvas = $("viz-cat-canvas");
     if (!canvas || !catViz?.diagram) return;
     const dpr = window.devicePixelRatio || 1;
@@ -3555,7 +3895,8 @@ window.QNBVisualizer = (() => {
     ctx.translate(w / 2 + catPanX, h / 2 + catPanY);
     ctx.scale(baseScale * catZoom, baseScale * catZoom);
     ctx.translate(-500, -300);
-    if (catMode === "derive" && step?.inference) drawDeriveDiagram(ctx, step, pal);
+    if (catMode === "erd") drawErdDiagram(ctx, pal);
+    else if (catMode === "derive" && step?.inference) drawDeriveDiagram(ctx, step, pal);
     else if (catMode !== "context" && step?.dbDiagram) drawDbDiagram(ctx, step, pal);
     else if (catMode !== "context" && step?.diagram) drawCommuteDiagram(ctx, step, pal);
     else drawContextDiagram(ctx, step, pal);
@@ -3622,11 +3963,31 @@ window.QNBVisualizer = (() => {
     stopCatPlay();
     catViz = viz;
     catContext = context;
+    const target = host?.categoryTarget?.();
+    if (target) {
+      const txt = host.readCategorySource?.(target.path, target.cell);
+      if (typeof txt === "string") catSourceText = txt;
+    }
+    if (catEditor) {
+      catEditor.setStorageKey((context.path || "cat") + (context.cell ? "#cell" : ""));
+      catEditor.syncFromText(catSourceText);
+    }
     switchPane("category");
 
     $("viz-cat-empty").hidden = Boolean(viz);
     $("viz-cat-content").hidden = !viz;
     if (!viz) return;
+
+    if (catMode === "edit" && !catKeepEditOnRun) {
+      catMode = "derive";
+      for (const key of ["derive", "commute", "context", "erd", "edit"]) {
+        $("viz-cat-mode-" + key)?.classList.toggle("active", key === "derive");
+      }
+      if ($("viz-cat-edit-bar")) $("viz-cat-edit-bar").hidden = true;
+      if ($("viz-cat-selection-bar")) $("viz-cat-selection-bar").hidden = true;
+      catEditor?.setActive(false);
+    }
+    catKeepEditOnRun = false;
 
     const pipeBox = $("viz-cat-pipeline");
     if (pipeBox) {
@@ -3671,6 +4032,381 @@ window.QNBVisualizer = (() => {
       summaryBox.replaceChildren(...(items.length ? [el("h4", "범주론 정리 검증 목록"), ...items] : []));
     }
     renderCatDatabase(viz.database);
+    if (catMigrateOpen) renderCatMigratePanel();
+  }
+
+  async function startCatEditor() {
+    const starter = [
+      "database main",
+      "",
+      "schema Domain",
+      "  entity Item",
+      "  attr title : Item -> String",
+      "",
+    ].join("\n");
+    let target = host?.categoryTarget?.();
+    if (!target && host?.writeOrUpdateFile) {
+      const path = "/schemas/new_schema.cat";
+      await host.runTask(async () => {
+        await host.ensureDir("/schemas");
+        await host.writeOrUpdateFile(path, starter);
+        await host.refreshExplorer();
+        await host.openFile(path);
+      });
+      target = host?.categoryTarget?.();
+      catSourceText = starter;
+    } else if (target) {
+      catSourceText = host.readCategorySource?.(target.path, target.cell) ?? catSourceText;
+    }
+    switchPane("category");
+    $("viz-cat-empty").hidden = true;
+    $("viz-cat-content").hidden = false;
+    $("viz-cat-mode-edit")?.click();
+  }
+
+  function syncCategorySource(text, context = {}, options = {}) {
+    catContext = context;
+    if (typeof text === "string") catSourceText = text;
+    if (catEditor) {
+      catEditor.setStorageKey((context.path || "cat") + (context.cell ? "#cell" : ""));
+      if (!catEditor.popoverOpen) {
+        catEditor.syncFromText(catSourceText);
+      }
+    }
+    if (options.focus) {
+      switchPane("category");
+      $("viz-cat-empty").hidden = true;
+      $("viz-cat-content").hidden = false;
+      if (options.editMode || !catViz) $("viz-cat-mode-edit")?.click();
+    } else if (catMode === "edit") {
+      $("viz-cat-empty").hidden = true;
+      $("viz-cat-content").hidden = false;
+      catEditor?.draw();
+    }
+    if (catMigrateOpen) renderCatMigratePanel();
+  }
+
+  function renderCatSelectionBar(sel, parsed) {
+    const bar = $("viz-cat-selection-bar");
+    if (!bar) return;
+    if (catMode !== "edit") { bar.hidden = true; return; }
+    bar.hidden = false;
+    if (!sel) {
+      bar.replaceChildren(el("small", "단축키: V 선택 · S 스키마 · E 대상 · F 외래키 · A 속성 · Q 등식 · M 매핑 · 더블클릭 편집/생성 · Tab 순회 · Del 삭제", "catdb-note"));
+      return;
+    }
+    const row = el("div", undefined, "catedit-sel-head");
+    let label = "";
+    if (sel.kind === "schema") label = `스키마 ${sel.schema}`;
+    else if (sel.kind === "entity") label = `대상 ${sel.schema}.${sel.entity}`;
+    else if (sel.kind === "fk") label = `외래 키 ${sel.schema}.${sel.name}`;
+    else if (sel.kind === "attr") label = `속성 ${sel.schema}.${sel.name}`;
+    else if (sel.kind === "equation") label = `경로 등식 ${sel.schema}.${sel.name}`;
+    else if (sel.kind === "mapping") label = `함자 매핑 ${sel.mapping}`;
+
+    row.append(el("strong", label));
+    if (sel.kind !== "mapping") {
+      const editBtn = el("button", "편집 (↵)", "catdb-btn");
+      editBtn.type = "button";
+      editBtn.onclick = () => catEditor?.editSelectionPopover();
+      row.append(editBtn);
+    }
+    if (sel.kind === "entity") {
+      const fkBtn = el("button", "+ 외래키 (F)", "catdb-btn");
+      fkBtn.type = "button";
+      fkBtn.onclick = () => {
+        if (!catEditor) return;
+        catEditor.fkPendingSrc = { schema: sel.schema, entity: sel.entity };
+        catEditor.setTool("fk");
+        catEditor.showToast(`외래 키 출발: ${sel.entity} · 도착 대상을 선택하세요.`);
+      };
+      const attrBtn = el("button", "+ 속성 (A)", "catdb-btn");
+      attrBtn.type = "button";
+      attrBtn.onclick = () => {
+        const node = catEditor?.scene.entityNodes.get(`${sel.schema}.${sel.entity}`);
+        catEditor?.promptAddAttr(sel.schema, sel.entity, node?.x || 400, node?.y || 260);
+      };
+      const eqBtn = el("button", "= 등식 (Q)", "catdb-btn");
+      eqBtn.type = "button";
+      eqBtn.onclick = () => catEditor?.startEqBuilder(sel.schema, sel.entity);
+      row.append(fkBtn, attrBtn, eqBtn);
+    }
+    const delBtn = el("button", "삭제 (Del)", "catdb-btn danger");
+    delBtn.type = "button";
+    delBtn.onclick = () => catEditor?.deleteSelection();
+    row.append(delBtn);
+
+    const children = [row];
+    if (sel.kind === "mapping" && parsed) {
+      const mp = parsed.mappings.find((m) => m.name === sel.mapping);
+      const srcSc = mp && parsed.schemas.find((s) => s.name === mp.source);
+      const tgtSc = mp && parsed.schemas.find((s) => s.name === mp.target);
+      if (mp && srcSc && tgtSc) {
+        const grid = el("div", undefined, "catedit-map-grid");
+        const entMap = new Map(mp.entities.map((e) => [e.src, e.dst]));
+        for (const ent of srcSc.entities) {
+          const r = el("div", undefined, "catedit-map-row");
+          const selEl = document.createElement("select");
+          for (const te of tgtSc.entities) {
+            const o = document.createElement("option");
+            o.value = te; o.textContent = te;
+            if ((entMap.get(ent) || (tgtSc.entities.includes(ent) ? ent : "")) === te) o.selected = true;
+            selEl.append(o);
+          }
+          selEl.onchange = () => catEditor?.applyMutation({
+            type: "setMappingEntity", mapping: mp.name, source: mp.source, target: mp.target, srcEntity: ent, dstEntity: selEl.value,
+          });
+          r.append(el("code", `entity ${ent} →`), selEl);
+          grid.append(r);
+        }
+        for (const [kind, items, existing] of [
+          ["fk", srcSc.fks, new Map(mp.fks.map((f) => [f.name, f.expr]))],
+          ["attr", srcSc.attrs, new Map(mp.attrs.map((a) => [a.name, a.expr]))],
+        ]) {
+          for (const it of items) {
+            const r = el("div", undefined, "catedit-map-row");
+            const inp = document.createElement("input");
+            inp.type = "text";
+            inp.spellcheck = false;
+            inp.value = existing.get(it.name) ?? it.name;
+            inp.placeholder = "경로 (예: title ∘ worksIn)";
+            const save = el("button", "적용", "catdb-btn");
+            save.type = "button";
+            save.onclick = () => catEditor?.applyMutation({
+              type: "setMappingArrow", mapping: mp.name, kind, key: it.name, pathText: inp.value,
+            });
+            const pick = el("button", "2D 클릭 지정", "catdb-btn");
+            pick.type = "button";
+            pick.onclick = () => catEditor?.startMapPathBuilder(mp.name, kind, it.name);
+            r.append(el("code", `${kind} ${it.name} →`), inp, save, pick);
+            grid.append(r);
+          }
+        }
+        children.push(grid);
+      }
+    }
+    bar.replaceChildren(...children);
+  }
+
+  function toggleCatMigratePanel(forceOpen = null, preset = {}) {
+    catMigrateOpen = forceOpen === null ? !catMigrateOpen : Boolean(forceOpen);
+    const panel = $("viz-cat-migrate-panel");
+    if (!panel) return;
+    panel.hidden = !catMigrateOpen;
+    if (catMigrateOpen) renderCatMigratePanel(preset);
+  }
+
+  async function refreshCatStoreCache() {
+    try {
+      const data = await host.api("catdb");
+      catStoreCache = data;
+    } catch {
+      catStoreCache = null;
+    }
+  }
+
+  async function renderCatMigratePanel(preset = {}) {
+    const panel = $("viz-cat-migrate-panel");
+    if (!panel || !catMigrateOpen) return;
+    if (!catStoreCache) await refreshCatStoreCache();
+
+    const parsed = window.QNBCatEdit ? window.QNBCatEdit.parseSource(catEditor?.getText?.() ?? catSourceText) : { databases: [], schemas: [], mappings: [], instances: [] };
+    panel.replaceChildren();
+    const head = el("div", undefined, "catdb-mig-head");
+    head.append(el("h4", "함자적 데이터 마이그레이션 (Σ ⊣ Δ ⊣ Π)"));
+    const closeBtn = el("button", "닫기", "catdb-btn");
+    closeBtn.type = "button";
+    closeBtn.onclick = () => toggleCatMigratePanel(false);
+    head.append(closeBtn);
+    panel.append(head);
+
+    const form = el("div", undefined, "catdb-mig-form");
+    const srcSelect = document.createElement("select");
+    const srcChoices = [];
+    for (const inst of parsed.instances || []) {
+      srcChoices.push({ value: `mem:${inst.name}`, label: `${inst.name} : ${inst.schema} (현재 코드)`, db: "", name: inst.name, schema: inst.schema });
+    }
+    for (const db of catStoreCache?.databases || []) {
+      for (const inst of db.instances || []) {
+        srcChoices.push({ value: `db:${db.name}:${inst.name}`, label: `${db.name}.${inst.name} : ${inst.schema} (PostgreSQL)`, db: db.name, name: inst.name, schema: inst.schema });
+      }
+    }
+    for (const ch of srcChoices) {
+      const o = document.createElement("option");
+      o.value = ch.value; o.textContent = ch.label;
+      srcSelect.append(o);
+    }
+    if (!srcChoices.length) {
+      const o = document.createElement("option");
+      o.value = ""; o.textContent = "(원본 인스턴스 없음 — instance를 선언하거나 DB에 저장하세요)";
+      srcSelect.append(o);
+    }
+
+    const opSelect = document.createElement("select");
+    for (const [val, lbl] of [
+      ["delta", "Δ_F · 당김 (투영 · 경로 합성)"],
+      ["sigma", "Σ_F · 왼쪽 칸 확장 (Chase · Skolem 채움)"],
+      ["pi", "Π_F · 오른쪽 칸 확장 (곱 · 동등 조인)"],
+      ["sigma_delta", "Σ_G ∘ Δ_F · 스팬 이주 (당긴 뒤 확장)"],
+      ["pi_delta", "Π_G ∘ Δ_F · 스팬 조인 이주 (당긴 뒤 곱)"],
+    ]) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = lbl;
+      opSelect.append(o);
+    }
+
+    const mp1Select = document.createElement("select");
+    const mp2Select = document.createElement("select");
+    for (const mp of parsed.mappings || []) {
+      const txt = `${mp.name} : ${mp.source} → ${mp.target}`;
+      const o1 = document.createElement("option");
+      o1.value = mp.name; o1.textContent = txt;
+      if (preset.mapping && preset.mapping === mp.name) o1.selected = true;
+      mp1Select.append(o1);
+      const o2 = document.createElement("option");
+      o2.value = mp.name; o2.textContent = txt;
+      mp2Select.append(o2);
+    }
+    if (!(parsed.mappings || []).length) {
+      for (const sel of [mp1Select, mp2Select]) {
+        const o = document.createElement("option");
+        o.value = ""; o.textContent = "(먼저 mapping을 선언하세요)";
+        sel.append(o);
+      }
+    }
+    if (preset.mapping) opSelect.value = "sigma";
+
+    const tgtDbInput = document.createElement("input");
+    tgtDbInput.type = "text";
+    tgtDbInput.placeholder = "저장할 DB (예: hr)";
+    tgtDbInput.value = parsed.databases?.[0]?.name || catStoreCache?.databases?.[0]?.name || "";
+
+    const tgtInstInput = document.createElement("input");
+    tgtInstInput.type = "text";
+    tgtInstInput.placeholder = "대상 인스턴스 이름 (비우면 제자리 갱신)";
+
+    const mp2Wrap = el("label", "두 번째 함자 G ");
+    mp2Wrap.append(mp2Select);
+    const syncComposite = () => { mp2Wrap.hidden = !["sigma_delta", "pi_delta"].includes(opSelect.value); };
+    opSelect.onchange = syncComposite;
+    syncComposite();
+
+    const field = (lbl, ctrl) => {
+      const l = el("label", lbl);
+      l.append(ctrl);
+      return l;
+    };
+    form.append(
+      field("원본 인스턴스 I", srcSelect),
+      field("함자 연산자", opSelect),
+      field("매핑 함자 F", mp1Select),
+      mp2Wrap,
+      field("대상 데이터베이스", tgtDbInput),
+      field("대상 인스턴스 이름", tgtInstInput),
+    );
+    panel.append(form);
+
+    const buildPayload = (dryRun) => {
+      const choice = srcChoices.find((c) => c.value === srcSelect.value);
+      if (!choice) return { error: "원본 인스턴스를 선택하세요." };
+      if (!mp1Select.value) return { error: "매핑 함자 F를 선택하세요." };
+      const steps = opSelect.value === "sigma_delta"
+        ? [{ op: "delta", mapping: mp1Select.value }, { op: "sigma", mapping: mp2Select.value }]
+        : opSelect.value === "pi_delta"
+          ? [{ op: "delta", mapping: mp1Select.value }, { op: "pi", mapping: mp2Select.value }]
+          : [{ op: opSelect.value, mapping: mp1Select.value }];
+      return {
+        source: catEditor?.getText?.() ?? catSourceText,
+        sourceDatabase: choice.db,
+        sourceInstance: choice.name,
+        targetDatabase: tgtDbInput.value.trim(),
+        targetInstance: tgtInstInput.value.trim() || choice.name,
+        steps,
+        dryRun,
+      };
+    };
+
+    const btnRow = el("div", undefined, "catdb-mig-actions");
+    const dryBtn = el("button", "🔍 미리 보기 (Dry-Run)", "catdb-btn");
+    dryBtn.type = "button";
+    const applyBtn = el("button", "⚡ DB에 마이그레이션 적용", "catdb-btn primary");
+    applyBtn.type = "button";
+    const emitBtn = el("button", "📝 .cat 코드에 추가", "catdb-btn");
+    emitBtn.type = "button";
+
+    const outBox = el("div", undefined, "catdb-mig-result");
+
+    const runApi = async (dryRun) => {
+      const body = buildPayload(dryRun);
+      if (body.error) { outBox.replaceChildren(el("small", body.error, "catdb-note error")); return; }
+      if (!dryRun && !body.targetDatabase) {
+        outBox.replaceChildren(el("small", "DB에 반영하려면 대상 데이터베이스 이름을 입력하세요.", "catdb-note error"));
+        return;
+      }
+      outBox.replaceChildren(el("small", dryRun ? "함자 계산 및 검증 중…" : "PostgreSQL에 원자적 반영 중…", "catdb-note"));
+      try {
+        const res = await host.api("catdb/migrate", body);
+        catMigrateResult = res;
+        renderMigrateResult(outBox, res);
+        if (!dryRun) {
+          await refreshCatStoreCache();
+          const storeBox = $("viz-cat-db")?.querySelector(".catdb-store");
+          if (storeBox) loadCatdbStore(storeBox);
+        }
+      } catch (err) {
+        outBox.replaceChildren(el("small", err.message, "catdb-note error"));
+      }
+    };
+
+    dryBtn.onclick = () => runApi(true);
+    applyBtn.onclick = () => runApi(false);
+    emitBtn.onclick = () => {
+      const choice = srcChoices.find((c) => c.value === srcSelect.value);
+      if (!choice || !mp1Select.value) {
+        outBox.replaceChildren(el("small", "원본 인스턴스와 매핑을 먼저 선택하세요.", "catdb-note error"));
+        return;
+      }
+      const srcRef = choice.db ? `${choice.db}.${choice.name}` : choice.name;
+      const dstName = tgtInstInput.value.trim();
+      const opExpr = opSelect.value === "sigma_delta"
+        ? `sigma ${mp2Select.value} ∘ delta ${mp1Select.value}`
+        : opSelect.value === "pi_delta"
+          ? `pi ${mp2Select.value} ∘ delta ${mp1Select.value}`
+          : `${opSelect.value} ${mp1Select.value}`;
+      const dbName = tgtDbInput.value.trim();
+      const stmt = `migrate ${srcRef}${dstName && dstName !== choice.name ? " to " + dstName : ""} using ${opExpr}${dbName ? " in " + dbName : ""}`;
+      catEditor?.applyMutation({ type: "addMigrationStatement", statement: stmt, database: dbName });
+      outBox.replaceChildren(el("small", `추가됨: ${stmt}`, "catdb-note"));
+    };
+
+    btnRow.append(dryBtn, applyBtn, emitBtn);
+    panel.append(btnRow, outBox);
+    if (catMigrateResult) renderMigrateResult(outBox, catMigrateResult);
+  }
+
+  function renderMigrateResult(box, res) {
+    const rep = res.report || {};
+    const adj = rep.adjunction || {};
+    const items = [];
+    const summary = el("div", undefined, "catdb-mig-summary");
+    summary.append(
+      el("strong", `${rep.operator} : ${rep.sourceSchema} → ${rep.targetSchema}`),
+      el("span", res.dryRun ? "미리 보기(Dry-Run)" : `✓ ${res.targetDatabase}.${res.targetInstance} 반영됨`, "catdb-badge" + (res.dryRun ? "" : " saved")),
+    );
+    items.push(summary);
+    const meta = [];
+    meta.push(`행 수: ${rep.sourceTotal} → ${rep.targetTotal}`);
+    if (adj.law) meta.push(adj.law);
+    if (adj.lossless) meta.push("✓ 무손실 왕복 동형");
+    if (adj.skolemCount) meta.push(`Skolem 생성 ${adj.skolemCount}개`);
+    if (adj.mergedRows) meta.push(`동치 병합 ${adj.mergedRows}행`);
+    if (adj.filteredCount) meta.push(`조인/제약 필터 ${adj.filteredCount}행`);
+    if (adj.multipliedCount) meta.push(`곱 확장 +${adj.multipliedCount}행`);
+    if (!rep.functoriality?.preserved) meta.push("⚠ 일부 원시 경로 등식은 행 검사로 검증");
+    items.push(el("div", meta.join(" · "), "catdb-note"));
+    for (const w of rep.functoriality?.warnings || []) items.push(el("div", w, "viz-decl-deps"));
+    for (const t of res.tables || []) items.push(catdbTable(t));
+    box.replaceChildren(...items);
   }
 
   // ---------- categorical databases (schema = category, instance = functor to Set) ----------
@@ -3745,10 +4481,15 @@ window.QNBVisualizer = (() => {
     const drops = (db.persisted || []).filter((p) => p.op === "drop");
     for (const d of drops) children.push(el("div", `${d.database}.${d.instance} ${d.existed ? "삭제됨" : "(저장된 테이블 없음)"}`, "catdb-note"));
     const storeBox = el("div", undefined, "catdb-store");
+    const btnBar = el("div", undefined, "catdb-store-actions");
     const browse = el("button", "저장소 보기", "catdb-btn");
     browse.type = "button";
     browse.onclick = () => loadCatdbStore(storeBox);
-    children.push(browse, storeBox);
+    const migBtn = el("button", "⇄ 함자적 마이그레이션 스튜디오", "catdb-btn");
+    migBtn.type = "button";
+    migBtn.onclick = () => toggleCatMigratePanel(true);
+    btnBar.append(browse, migBtn);
+    children.push(btnBar, storeBox);
     box.replaceChildren(...children);
   }
 
@@ -3757,6 +4498,7 @@ window.QNBVisualizer = (() => {
     let data;
     try {
       data = await host.api("catdb");
+      catStoreCache = data;
     } catch (error) {
       box.replaceChildren(el("small", error.message, "catdb-note error"));
       return;
@@ -3787,6 +4529,15 @@ window.QNBVisualizer = (() => {
           } catch (error) { status.textContent = error.message; }
         };
         row.append(check);
+        const pull = el("button", "스키마 가져오기", "catdb-btn");
+        pull.type = "button";
+        pull.onclick = () => {
+          if (inst.definition && catEditor) {
+            catEditor.applyMutation({ type: "importSchemaJson", definition: inst.definition });
+            $("viz-cat-mode-edit")?.click();
+          }
+        };
+        row.append(pull);
         if (data.canManage) {
           const drop = el("button", "삭제", "catdb-btn danger");
           drop.type = "button";
@@ -3799,6 +4550,18 @@ window.QNBVisualizer = (() => {
         }
         row.append(status);
         items.push(row);
+      }
+      if (db.migrations?.length) {
+        items.push(el("small", `마이그레이션 이력 (${db.migrations.length}건)`, "catdb-note"));
+        for (const m of db.migrations.slice(0, 8)) {
+          const mr = el("div", undefined, "catdb-store-row catdb-mig-history");
+          mr.append(
+            el("code", m.operator),
+            el("span", `${m.sourceDatabase ? m.sourceDatabase + "." : ""}${m.sourceInstance} (${m.sourceSchema}) → ${m.targetInstance} (${m.targetSchema})`),
+            el("small", (m.createdAt || "").slice(0, 19).replace("T", " "), "catdb-note"),
+          );
+          items.push(mr);
+        }
       }
     }
     box.replaceChildren(...items);
@@ -3909,6 +4672,7 @@ window.QNBVisualizer = (() => {
     showPlot,
     syncPlotCursor,
     showExecutionResult,
+    syncCategorySource,
     syncLeanCursor,
     syncCategoryCursor,
     syncCodeCursor,

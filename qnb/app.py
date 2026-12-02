@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, branchcheck, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import auth, branchcheck, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1895,6 +1895,45 @@ def catdb_drop():
     session = _catdb_session(manage=True)
     data = payload()
     return jsonify(_catdb_call(session.drop, _catdb_text(data, "database"), _catdb_text(data, "instance")))
+
+
+@app.post("/api/catdb/migrate")
+def catdb_migrate():
+    data = payload()
+    dry_run = bool(data.get("dryRun", True))
+    src_db = (data.get("sourceDatabase") or "").strip() or None
+    src_inst = (data.get("sourceInstance") or "").strip() or None
+    tgt_db = (data.get("targetDatabase") or "").strip() or None
+    tgt_inst = (data.get("targetInstance") or "").strip() or None
+    source = data.get("source") or ""
+    if not isinstance(source, str):
+        raise RequestError("`source` 문자열이 필요합니다.")
+    session = _catdb_session(manage=True) if not dry_run else (_catdb_session() if src_db else _category_database())
+    try:
+        res = catdb.run_migration_request(
+            source,
+            data.get("steps") or [],
+            source_database=src_db,
+            source_instance=src_inst,
+            target_database=tgt_db,
+            target_instance=tgt_inst,
+            store=session,
+            dry_run=dry_run,
+        )
+    except (catdb.CatDBError, catdb_store.StoreError) as error:
+        raise RequestError(str(error), 400) from error
+    return jsonify(res)
+
+
+@app.get("/api/catdb/migrations")
+def catdb_migrations():
+    session = _catdb_session()
+    args = request.args
+    try:
+        limit = min(200, max(1, int(args.get("limit", 50))))
+    except ValueError:
+        raise RequestError("limit 값이 올바르지 않습니다.") from None
+    return jsonify(migrations=_catdb_call(session.migrations, _catdb_text(args, "database"), limit))
 
 
 @app.get("/api/axioms")

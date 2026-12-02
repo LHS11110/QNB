@@ -18,6 +18,7 @@
   <script src="/static/plotlang.js" defer></script>
   <script src="/static/plotview.js" defer></script>
   <script src="/static/structviz.js" defer></script>
+  <script src="/static/catedit.js" defer></script>
   <script src="/static/visualizer.js" defer></script>
   <script src="/static/rustfn.js" defer></script>
   <script src="/static/branchview.js" defer></script>
@@ -1441,7 +1442,10 @@
               <div class="viz-empty-icon">𝒞</div>
               <h3>가환 도식과 사상 치환을 눈으로 증명하세요</h3>
               <p><code>.cat</code> 파일이나 노트북의 <strong>Category Theory</strong> 셀을 실행하면 대상·사상·함자·자연변환·수반함자의 <strong>Quiver / String 다이어그램</strong>과 등식 계산 단계를 실시간으로 탐색할 수 있습니다.</p>
-              <button type="button" class="primary viz-open-examples">✦ 범주론 학습 예제로 체험하기</button>
+              <div class="viz-plot-empty-actions">
+                <button id="viz-cat-start-editor" type="button" class="primary">✎ 2D 범주형 DB 편집기로 시작</button>
+                <button type="button" class="viz-open-examples">✦ 범주론 학습 예제로 체험하기</button>
+              </div>
             </div>
             <div id="viz-cat-content" class="viz-scroll" hidden>
               <div id="viz-cat-pipeline" class="viz-pipeline"></div>
@@ -1456,19 +1460,36 @@
                     <button id="viz-cat-mode-derive" type="button" class="viz-mode-btn active" title="이전 도식에서 어떤 가환 칸을 써서 다음 도식을 얻었는지">추론 과정</button>
                     <button id="viz-cat-mode-commute" type="button" class="viz-mode-btn" title="현재 목표 등식을 가환 도식으로 · 스키마·인스턴스는 범주 도식으로">가환 도식</button>
                     <button id="viz-cat-mode-context" type="button" class="viz-mode-btn" title="범주 · 함자 · 자연변환 선언 전체">범주 · 함자 도식</button>
+                    <button id="viz-cat-mode-erd" type="button" class="viz-mode-btn" title="스키마가 DB에 저장되는 테이블·열·외래 키를 ERD로">ERD</button>
+                    <button id="viz-cat-mode-edit" type="button" class="viz-mode-btn" title="마우스·키보드로 스키마·외래키·경로등식·함자 매핑을 2D로 직접 편집">✎ 2D 편집</button>
                   </div>
                   <span id="viz-cat-counter" class="viz-counter">0 / 0</span>
                 </div>
                 <input id="viz-cat-slider" type="range" min="0" max="0" value="0" aria-label="범주론 증명 단계 이동">
               </div>
+              <div id="viz-cat-edit-bar" class="catedit-toolbar" hidden>
+                <button type="button" data-catedit-tool="select" class="active" title="선택 · 드래그 이동 (V)">↖ 선택 (V)</button>
+                <button type="button" data-catedit-action="schema" title="새 스키마 범주 추가 (S)">+ 스키마 (S)</button>
+                <button type="button" data-catedit-action="entity" title="선택 스키마에 대상(Entity) 추가 (E)">+ 대상 (E)</button>
+                <button type="button" data-catedit-tool="fk" title="외래 키(사상) 연결 (F 또는 포트 드래그)">→ 외래키 (F)</button>
+                <button type="button" data-catedit-action="attr" title="선택 대상에 속성 추가 (A)">+ 속성 (A)</button>
+                <button type="button" data-catedit-tool="eq" title="가환 경로 등식 작성 (Q)">= 등식 (Q)</button>
+                <button type="button" data-catedit-action="mapping" title="스키마 간 함자 매핑 추가 (M)">⥤ 매핑 (M)</button>
+                <button type="button" data-catedit-action="evolve" title="선택 스키마를 v2로 복제하고 진화 함자 생성">⎇ 스키마 진화</button>
+                <button type="button" data-catedit-action="migrate" title="함자적 데이터 마이그레이션 (Δ · Σ · Π) 열기">⇄ 마이그레이션</button>
+                <button type="button" data-catedit-action="run" class="primary" title="현재 .cat 코드 검증 및 DB 반영">▶ 검증 · 반영</button>
+              </div>
               <div class="viz-cat-canvas-wrap">
-                <canvas id="viz-cat-canvas" aria-label="범주론 가환 도식 및 스트링 다이어그램"></canvas>
+                <canvas id="viz-cat-canvas" tabindex="0" aria-label="범주론 가환 도식 및 2D 범주 편집기"></canvas>
+                <div id="viz-cat-inline-overlay" class="catedit-overlay"></div>
                 <div class="graph-navigation">
                   <button id="viz-cat-zoom-out" type="button" aria-label="축소">−</button>
                   <button id="viz-cat-zoom-in" type="button" aria-label="확대">＋</button>
                   <button id="viz-cat-fit" type="button">초기화</button>
                 </div>
               </div>
+              <div id="viz-cat-selection-bar" class="catedit-selection-bar" hidden></div>
+              <div id="viz-cat-migrate-panel" class="catdb-migrate-panel" hidden></div>
               <div id="viz-cat-step-box" class="viz-explain-card"></div>
               <div id="viz-cat-calc" class="viz-prop-calc" hidden></div>
               <div id="viz-cat-summary" class="viz-decls"></div>

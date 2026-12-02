@@ -27,6 +27,7 @@ from .catdb import DB_NAME_RE, TYPES
 
 SQL_TYPES = {"String": "text", "Int": "bigint", "Float": "double precision", "Bool": "boolean"}
 CATALOG = "_qnb_instances"
+MIGRATIONS = "_qnb_migrations"
 LOCK_CLASS = 48105002
 MAX_IDENTIFIER = 63
 assert set(SQL_TYPES) == set(TYPES)
@@ -135,9 +136,27 @@ class Session:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
         """).format(sql.Identifier(ns, CATALOG)))
+        cursor.execute(sql.SQL("""
+            CREATE TABLE IF NOT EXISTS {} (
+                id BIGSERIAL PRIMARY KEY,
+                source_db TEXT NOT NULL,
+                source_instance TEXT NOT NULL,
+                source_schema TEXT NOT NULL,
+                target_instance TEXT NOT NULL,
+                target_schema TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                mapping_def JSONB NOT NULL,
+                summary JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """).format(sql.Identifier(ns, MIGRATIONS)))
 
     def _exists(self, cursor, ns):
         cursor.execute("SELECT to_regclass(%s)", (f'"{ns}"."{CATALOG}"',))
+        return cursor.fetchone()[0] is not None
+
+    def _migrations_exists(self, cursor, ns):
+        cursor.execute("SELECT to_regclass(%s)", (f'"{ns}"."{MIGRATIONS}"',))
         return cursor.fetchone()[0] is not None
 
     def _lock(self, cursor):
@@ -220,8 +239,33 @@ class Session:
                         self._ensure(cursor, ns)
                         if op["op"] == "store":
                             tables = self._store(cursor, ns, op)
-                            report.append({"op": "store", "database": op["database"], "instance": op["instance"],
-                                           "namespace": ns, "tables": tables})
+                            mig = op.get("migration")
+                            if mig:
+                                cursor.execute(sql.SQL("""
+                                    INSERT INTO {} (
+                                        source_db, source_instance, source_schema,
+                                        target_instance, target_schema, operator,
+                                        mapping_def, summary
+                                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                """).format(sql.Identifier(ns, MIGRATIONS)), (
+                                    mig.get("sourceDatabase", ""),
+                                    mig.get("sourceInstance", ""),
+                                    mig.get("sourceSchema", ""),
+                                    mig.get("targetInstance", op["instance"]),
+                                    mig.get("targetSchema", op["schema"]["name"]),
+                                    mig.get("operator", ""),
+                                    Jsonb(mig.get("mapping") or {}),
+                                    Jsonb(mig.get("report") or {}),
+                                ))
+                            entry = {"op": "store", "database": op["database"], "instance": op["instance"],
+                                     "namespace": ns, "tables": tables}
+                            if mig:
+                                entry["migration"] = {
+                                    "operator": mig.get("operator"),
+                                    "sourceSchema": mig.get("sourceSchema"),
+                                    "targetSchema": mig.get("targetSchema"),
+                                }
+                            report.append(entry)
                         else:
                             existed = self._drop(cursor, ns, op["instance"])
                             report.append({"op": "drop", "database": op["database"], "instance": op["instance"],
@@ -271,8 +315,37 @@ class Session:
                     "rowCounts": counts, "updatedAt": updated.isoformat(),
                     "tables": [table_name(inst, e) for e in definition["entities"]],
                 } for inst, schema_name, definition, origin, counts, updated in cursor.fetchall()]
-                databases.append({"name": name, "namespace": ns, "instances": instances})
+                mig_rows = self._read_migrations(cursor, ns, 20)
+                databases.append({"name": name, "namespace": ns, "instances": instances, "migrations": mig_rows})
         return databases
+
+    def _read_migrations(self, cursor, ns, limit=50):
+        if not self._migrations_exists(cursor, ns):
+            return []
+        cursor.execute(sql.SQL("""
+            SELECT id, source_db, source_instance, source_schema,
+                   target_instance, target_schema, operator, mapping_def, summary, created_at
+            FROM {} ORDER BY id DESC LIMIT %s
+        """).format(sql.Identifier(ns, MIGRATIONS)), (int(limit),))
+        return [{
+            "id": mid,
+            "sourceDatabase": sdb,
+            "sourceInstance": sinst,
+            "sourceSchema": sschema,
+            "targetInstance": tinst,
+            "targetSchema": tschema,
+            "operator": operator,
+            "mapping": mdef,
+            "summary": summary,
+            "createdAt": created.isoformat(),
+        } for mid, sdb, sinst, sschema, tinst, tschema, operator, mdef, summary, created in cursor.fetchall()]
+
+    def migrations(self, database, limit=50):
+        ns = namespace(self.owner, database)
+        with connect() as connection, connection.cursor() as cursor:
+            if not self._exists(cursor, ns):
+                raise StoreError("해당 데이터베이스가 없습니다.")
+            return self._read_migrations(cursor, ns, max(1, min(200, int(limit))))
 
     def rows(self, database, instance, entity, offset=0, limit=100):
         ns = namespace(self.owner, database)

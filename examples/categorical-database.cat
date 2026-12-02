@@ -41,4 +41,29 @@ mapping F : Directory -> Emp
 
 instance People : Directory := delta F I in hr
 
+-- Π (오른쪽 칸 확장 · 동등 조인) + 스팬 합성 마이그레이션 (Π ∘ Δ):
+-- 부서 이름이 같은 (Employee, Department) 쌍만 남기는 동등 조인을 계산합니다.
+schema EmpAndDept
+  entity E, D
+  attr d1 : E -> String
+  attr d2 : D -> String
+
+mapping Extract : EmpAndDept -> Emp
+  entity E -> Employee
+  entity D -> Department
+  attr d1 -> title ∘ worksIn
+  attr d2 -> title
+
+schema Joined
+  entity Match
+  attr deptTitle : Match -> String
+
+mapping EquiJoin : EmpAndDept -> Joined
+  entity E -> Match
+  entity D -> Match
+  attr d1 -> deptTitle
+  attr d2 -> deptTitle
+
+migrate I to Matches using pi EquiJoin ∘ delta Extract in hr
+
 -- 저장된 인스턴스는 다른 노트북에서 `instance J : Emp from hr.I` 로 다시 불러옵니다.

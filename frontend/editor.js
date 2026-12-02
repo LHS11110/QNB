@@ -151,6 +151,9 @@ const lean = StreamLanguage.define({
 const categoryKeywords = new Set([
   "category", "object", "objects", "morphism", "hom", "iso", "terminal", "initial",
   "product", "coproduct", "functor", "nat", "adjunction", "unit", "counit", "of", "in",
+  "database", "schema", "entity", "entities", "fk", "foreign_key", "attr", "attribute",
+  "eq", "path_eq", "equation", "mapping", "instance", "migrate", "drop", "from", "to",
+  "using", "where", "delta", "sigma", "pi", "String", "Int", "Float", "Bool", "true", "false", "null",
   "axiom", "theorem", "lemma", "example", "by", "id", "inv",
   "id_left", "id_right", "simp_id", "assoc", "assoc_left", "assoc_right",
   "functor_id", "functor_comp", "functor_merge", "naturality",
@@ -175,7 +178,7 @@ const categoryLang = StreamLanguage.define({
     if (stream.eatSpace()) return null;
     if (stream.match("--")) { stream.skipToEnd(); return "comment"; }
     if (stream.match("/-")) { state.comment = 1; return "comment"; }
-    if (stream.match(/[⟨⟩\[\]()∘→↔≅⇒⊣]/u)) return "operator";
+    if (stream.match(/[⟨⟩\[\]()∘→↔≅⇒⊣ΔΣΠ↦]/u)) return "operator";
     if (stream.match(/[\p{L}_][\p{L}\p{N}_'₀-₉]*/u)) {
       const word = stream.current();
       return categoryKeywords.has(word) ? "keyword" : /^\p{Lu}/.test(word) ? "typeName" : "variableName";

@@ -131,18 +131,22 @@ instance I : Emp in hr
 - 블록 본문은 머리 줄보다 들여씁니다. 경로는 범주론 문법과 같이 `g ∘ f`(f 다음 g)와 `id(A)`로 씁니다.
 - 인스턴스는 모든 외래 키가 존재하는 행을 가리키는지, 속성 타입이 맞는지, 모든 행이 경로 등식을 만족하는지 검사합니다. 실패하면 해당 행 줄에 오류를 표시합니다.
 - 스키마는 범주로 등록되어 도식에 표시되며, 경로 등식은 `rw [Emp.bossDept]`처럼 증명에 쓸 수 있습니다.
-- `mapping F : S -> T` 본문에 `entity A -> X`, `fk f -> 경로`, `attr a -> 경로`를 씁니다. 이름과 타입이 같은 항목은 생략할 수 있습니다. `instance J : S := delta F I`는 Δ(당김)를, `:= sigma F I`는 Σ(왼쪽 칸 확장, chase로 계산)를 만듭니다. Σ는 원소가 5000개를 넘으면 수렴하지 않는 것으로 보고 거부합니다.
+- `mapping F : S -> T` 본문에 `entity A -> X`, `fk f -> 경로`, `attr a -> 경로`를 씁니다. 이름과 타입이 같은 항목은 생략할 수 있습니다. 수반 삼중쌍 $\Sigma_F \dashv \Delta_F \dashv \Pi_F$ 에 따라 `delta F I`는 Δ(당김 · 투영), `sigma F I`는 Σ(왼쪽 칸 확장 · Chase), `pi F I`는 Π(오른쪽 칸 확장 · 곱 및 동등 조인)를 계산합니다. Σ와 Π의 표현 가능 대상 체이스가 5000개 원소 안에서 닫히지 않으면 거부합니다.
+- 중첩 식 `sigma G (delta F I)` 또는 일급 문장 `migrate hr.I [to hr.J] using sigma G ∘ delta F [in hr]`로 스팬 합성 이주와 제자리 스키마 진화를 실행할 수 있습니다.
+- 범주론 시각화 패널의 **✎ 2D 편집** 모드에서 마우스(대상/프레임 드래그, 연결 포트 드래그로 외래 키·함자 매핑 생성, 더블클릭 인라인 편집·추가, 휠 확대/축소)와 키보드(`V` 선택, `S` 스키마, `E` 대상, `F` 외래키, `A` 속성, `Q` 경로 등식 조립, `M` 매핑, `Tab` 순회, 방향키 이동, `Enter` 편집, `Del` 삭제)로 스키마와 함자를 시각적으로 편집하며 `.cat` 코드와 양방향 동기화합니다.
 - `instance J : S from hr.I`는 저장된 인스턴스를 불러오며, 저장된 스키마와 선언한 스키마가 다르면 거부합니다. `drop I from hr`는 저장된 테이블을 삭제합니다.
 
-`in <데이터베이스>` 인스턴스는 파일 전체의 검증과 증명이 통과한 경우에만 반영하며, 한 실행의 모든 저장·삭제를 하나의 트랜잭션으로 커밋합니다. 계정과 데이터베이스마다 PostgreSQL 스키마 `qnb_<계정 ID>_<이름>`을 만들고, 인스턴스 `I`의 entity마다 `"I.<Entity>"` 테이블을 둡니다. `id`가 기본 키이고 외래 키 열은 대상 테이블을 참조하는 지연 제약이며 속성은 타입 열입니다. `"I$violations"` 뷰는 경로 등식을 어기는 행을 DB 안에서 다시 계산하므로 외부에서 테이블을 수정한 뒤에도 확인할 수 있습니다. `_qnb_instances` 카탈로그에 스키마 정의와 행 수가 기록됩니다. 같은 인스턴스를 다시 저장하면 테이블을 새로 만듭니다.
+`in <데이터베이스>` 인스턴스는 파일 전체의 검증과 증명이 통과한 경우에만 반영하며, 한 실행의 모든 저장·삭제를 하나의 트랜잭션으로 커밋합니다. 계정과 데이터베이스마다 PostgreSQL 스키마 `qnb_<계정 ID>_<이름>`을 만들고, 인스턴스 `I`의 entity마다 `"I.<Entity>"` 테이블을 둡니다. `id`가 기본 키이고 외래 키 열은 대상 테이블을 참조하는 지연 제약이며 속성은 타입 열입니다. `"I$violations"` 뷰는 경로 등식을 어기는 행을 DB 안에서 다시 계산하므로 외부에서 테이블을 수정한 뒤에도 확인할 수 있습니다. `_qnb_instances` 카탈로그에 스키마 정의와 행 수가 기록되며, `migrate` 및 API 마이그레이션 이력은 `_qnb_migrations` 카탈로그에 함께 기록됩니다. 같은 인스턴스를 다시 저장하면 테이블을 새로 만듭니다.
 
-범주론 시각화의 **저장소 보기**와 아래 API로 저장된 인스턴스를 조회·검사·삭제할 수 있습니다. 삭제는 워크스페이스 소유자만 할 수 있습니다.
+범주론 시각화의 **저장소 보기**, **⇄ 마이그레이션 스튜디오**, 그리고 아래 API로 저장된 인스턴스와 마이그레이션 이력을 조회·검사·Dry-Run 검증·적용·삭제할 수 있습니다. 반영과 삭제는 워크스페이스 소유자만 할 수 있습니다.
 
 | API | 용도 |
 | --- | --- |
-| `GET /api/catdb` | 데이터베이스와 인스턴스, 테이블별 행 수 |
+| `GET /api/catdb` | 데이터베이스와 인스턴스, 테이블별 행 수 및 최근 마이그레이션 이력 |
 | `GET /api/catdb/rows?database=&instance=&entity=&offset=&limit=` | 테이블 행 조회(최대 500행) |
 | `GET /api/catdb/check?database=&instance=` | DB 안에서 경로 등식 재검사 |
+| `POST /api/catdb/migrate` `{source, sourceDatabase?, sourceInstance, targetDatabase?, targetInstance?, steps, dryRun}` | $\Delta/\Sigma/\Pi$ 및 합성 마이그레이션 Dry-Run 검증(단위 $\eta$/쌍대단위 $\varepsilon$ 진단) 또는 PostgreSQL 반영 |
+| `GET /api/catdb/migrations?database=&limit=` | `_qnb_migrations` 마이그레이션 이력 조회 |
 | `POST /api/catdb/drop` `{database, instance}` | 인스턴스 테이블 삭제 |
 
 다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.

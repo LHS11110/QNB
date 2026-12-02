@@ -22,7 +22,7 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_']*"
 _IDENT_RE = re.compile(rf"^{IDENT}$")
 TYPES = ("String", "Int", "Float", "Bool")
 DB_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
-BLOCK_KEYWORDS = ("schema", "instance", "mapping", "database", "drop")
+BLOCK_KEYWORDS = ("schema", "instance", "mapping", "database", "drop", "migrate")
 RESERVED_COLUMNS = ("id",)
 MAX_ROWS = 20000
 MAX_CHASE = 5000
@@ -381,7 +381,7 @@ class _UnionFind:
         return True
 
 
-def sigma(mapping: Mapping, inst: Instance, name, line):
+def _sigma_core(mapping: Mapping, inst: Instance, name, line):
     """Σ_F : S-Inst → T-Inst, the left adjoint of Δ_F, computed by a congruence-closure chase."""
     if inst.schema is not mapping.source:
         raise CatDBError(
@@ -510,7 +510,496 @@ def sigma(mapping: Mapping, inst: Instance, name, line):
             if a_src == entity:
                 row[attr] = values.get((attr, r))
         rows[entity][element_name(r)] = row
-    return Instance(name, tgt, rows, line, origin=f"Σ_{mapping.name}({inst.name})")
+
+    unit_map = {key: element_name(uf.find(elem)) for key, elem in base.items()}
+    row_reps = {uf.find(elem) for elem in base.values()}
+    skolem_rows = [(entity_of[r], element_name(r)) for r in reps if r not in row_reps]
+    result = Instance(name, tgt, rows, line, origin=f"Σ_{mapping.name}({inst.name})")
+    return result, unit_map, skolem_rows
+
+
+def sigma(mapping: Mapping, inst: Instance, name, line):
+    """Σ_F : S-Inst → T-Inst, the left adjoint of Δ_F, computed by a congruence-closure chase."""
+    return _sigma_core(mapping, inst, name, line)[0]
+
+
+def _representable(schema: Schema, root_entity: str, line: int, mapping_name: str):
+    """Compute the representable schema-instance Y_t = T(t, -) quotiented by FK equations."""
+    uf = _UnionFind()
+    entity_of = []
+    fkval = {}
+
+    def new(entity):
+        if len(entity_of) >= MAX_CHASE:
+            raise CatDBError(
+                f"Π_{mapping_name} 체이스가 {MAX_CHASE}개 원소 안에서 수렴하지 않습니다. 대상 스키마에 순환 외래 키를 닫는 경로 등식이 필요합니다.", line)
+        entity_of.append(entity)
+        return uf.add()
+
+    def step(e, fk):
+        r = uf.find(e)
+        key = (fk, r)
+        if key not in fkval:
+            fkval[key] = new(schema.fks[fk][1])
+        return uf.find(fkval[key])
+
+    def walk(e, path):
+        cur = uf.find(e)
+        for fk in path:
+            cur = step(cur, fk)
+        return uf.find(cur)
+
+    root = new(root_entity)
+    fk_equations = [eq for eq in schema.equations if all(s in schema.fks for s in eq.lhs + eq.rhs)]
+    while True:
+        before = (len(entity_of), sum(1 for i in range(len(entity_of)) if uf.find(i) == i))
+        changed = False
+        for eq in fk_equations:
+            for e in range(len(entity_of)):
+                if uf.find(e) == e and entity_of[e] == eq.entity:
+                    changed |= uf.union(walk(e, eq.lhs), walk(e, eq.rhs))
+        for e in range(len(entity_of)):
+            if uf.find(e) == e:
+                for fk in schema.outgoing(entity_of[e]):
+                    step(e, fk)
+        rebuilt = {}
+        for (fk, r), v in fkval.items():
+            key = (fk, uf.find(r))
+            if key in rebuilt:
+                changed |= uf.union(rebuilt[key], v)
+            else:
+                rebuilt[key] = v
+        fkval = rebuilt
+        after = (len(entity_of), sum(1 for i in range(len(entity_of)) if uf.find(i) == i))
+        if not changed and before == after:
+            break
+
+    reps = [i for i in range(len(entity_of)) if uf.find(i) == i]
+    root_rep = uf.find(root)
+    rep_path = {root_rep: []}
+    queue = [root_rep]
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        for fk in schema.outgoing(entity_of[cur]):
+            nxt = uf.find(fkval[(fk, cur)])
+            if nxt not in rep_path:
+                rep_path[nxt] = rep_path[cur] + [fk]
+                queue.append(nxt)
+
+    # Merge attribute slots equated by target attribute equations.
+    slot_uf = _UnionFind()
+    slot_ids = {}
+
+    def slot_id(attr, elem):
+        key = (attr, uf.find(elem))
+        if key not in slot_ids:
+            slot_ids[key] = slot_uf.add()
+        return slot_ids[key]
+
+    for attr, (a_src, _) in schema.attrs.items():
+        for r in reps:
+            if entity_of[r] == a_src:
+                slot_id(attr, r)
+    attr_equations = [eq for eq in schema.equations if eq.lhs and eq.lhs[-1] in schema.attrs]
+    for eq in attr_equations:
+        for r in reps:
+            if entity_of[r] == eq.entity:
+                a = slot_id(eq.lhs[-1], walk(r, eq.lhs[:-1]))
+                b = slot_id(eq.rhs[-1], walk(r, eq.rhs[:-1]))
+                slot_uf.union(a, b)
+    slot_canon = {key: slot_uf.find(sid) for key, sid in slot_ids.items()}
+
+    return {
+        "root": root_rep,
+        "reps": reps,
+        "entity_of": entity_of,
+        "rep_path": rep_path,
+        "step": step,
+        "walk": walk,
+        "slot_canon": slot_canon,
+    }
+
+
+def _generator_subset(n_vars: int, adj: list[list[tuple[int, str]]]):
+    """Pick one lowest-index representative from every source SCC of the variable dependency graph."""
+    if n_vars == 0:
+        return []
+    index_counter = 0
+    indices = [-1] * n_vars
+    lowlink = [0] * n_vars
+    on_stack = [False] * n_vars
+    stack = []
+    sccs = []
+
+    def strongconnect(v):
+        nonlocal index_counter
+        indices[v] = lowlink[v] = index_counter
+        index_counter += 1
+        stack.append(v)
+        on_stack[v] = True
+        for w, _ in adj[v]:
+            if indices[w] == -1:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif on_stack[w]:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack[w] = False
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for v in range(n_vars):
+        if indices[v] == -1:
+            strongconnect(v)
+
+    comp_of = [0] * n_vars
+    for cid, comp in enumerate(sccs):
+        for v in comp:
+            comp_of[v] = cid
+    has_incoming = [False] * len(sccs)
+    for u in range(n_vars):
+        cu = comp_of[u]
+        for w, _ in adj[u]:
+            cw = comp_of[w]
+            if cu != cw:
+                has_incoming[cw] = True
+    return sorted(min(sccs[cid]) for cid in range(len(sccs)) if not has_incoming[cid])
+
+
+def _pi_core(mapping: Mapping, inst: Instance, name, line):
+    """Π_F : S-Inst → T-Inst, the right adjoint of Δ_F via (Π_F I)(t) ≅ Hom(Δ_F(T(t, -)), I)."""
+    if inst.schema is not mapping.source:
+        raise CatDBError(
+            f"Π_{mapping.name}에는 `{mapping.source.name}` 인스턴스가 필요하지만 `{inst.name} : {inst.schema.name}`가 주어졌습니다.", line)
+    src, tgt = mapping.source, mapping.target
+    src_idx = {ent: i for i, ent in enumerate(src.entities)}
+    src_attrs_of = {ent: [] for ent in src.entities}
+    for attr, (a_src, _) in src.attrs.items():
+        src_attrs_of[a_src].append(attr)
+
+    rep_functors = {t: _representable(tgt, t, line, mapping.name) for t in tgt.entities}
+    vars_of = {}
+    var_index_of = {}
+    gens_of = {}
+    hom_list = {}
+    sol_slots_of = {}
+    sol_to_id = {}
+    rows = {entity: {} for entity in tgt.entities}
+    total_rows = 0
+
+    for t in tgt.entities:
+        yt = rep_functors[t]
+        reps = yt["reps"]
+        entity_of = yt["entity_of"]
+        rep_path = yt["rep_path"]
+        walk = yt["walk"]
+        slot_canon = yt["slot_canon"]
+
+        vars_t = [
+            (s, c)
+            for c in reps
+            for s in src.entities
+            if entity_of[c] == mapping.entities[s]
+        ]
+        vars_t.sort(key=lambda sc: (len(rep_path[sc[1]]), src_idx[sc[0]], sc[1]))
+        vars_of[t] = vars_t
+        v_idx = {sc: i for i, sc in enumerate(vars_t)}
+        var_index_of[t] = v_idx
+
+        if not vars_t:
+            total_rows += 1
+            if total_rows > MAX_ROWS:
+                raise CatDBError(f"Π_{mapping.name} 결과가 {MAX_ROWS}행을 초과했습니다.", line)
+            gens_of[t] = []
+            hom_list[t] = [()]
+            sol_slots_of[t] = [{}]
+            sol_to_id[t] = {(): "*"}
+            rows[t]["*"] = {}
+            continue
+
+        adj = [[] for _ in range(len(vars_t))]
+        var_attr_slots = []
+        for i, (s1, c1) in enumerate(vars_t):
+            for fk in src.outgoing(s1):
+                s2 = src.fks[fk][1]
+                c2 = walk(c1, mapping.fks[fk])
+                adj[i].append((v_idx[(s2, c2)], fk))
+            slots = []
+            for attr in src_attrs_of[s1]:
+                img = mapping.attrs[attr]
+                slots.append((attr, slot_canon[(img[-1], walk(c1, img[:-1]))]))
+            var_attr_slots.append(slots)
+
+        gens = _generator_subset(len(vars_t), adj)
+        gens_of[t] = gens
+
+        assign = [None] * len(vars_t)
+        slot_vals = {}
+        solutions = []
+        solution_slots = []
+
+        def try_bind_and_propagate(start_var, start_rid):
+            assigned_here = []
+            slots_here = []
+            queue = [(start_var, start_rid)]
+            head = 0
+            while head < len(queue):
+                u, rid = queue[head]
+                head += 1
+                if assign[u] is not None:
+                    if assign[u] != rid:
+                        for idx in assigned_here:
+                            assign[idx] = None
+                        for sk in slots_here:
+                            del slot_vals[sk]
+                        return None
+                    continue
+                s_u = vars_t[u][0]
+                row_u = inst.rows[s_u][rid]
+                for attr, slot_key in var_attr_slots[u]:
+                    val = row_u.get(attr)
+                    if val is None:
+                        continue
+                    prev = slot_vals.get(slot_key)
+                    if prev is not None:
+                        if prev != val:
+                            for idx in assigned_here:
+                                assign[idx] = None
+                            for sk in slots_here:
+                                del slot_vals[sk]
+                            return None
+                    else:
+                        slot_vals[slot_key] = val
+                        slots_here.append(slot_key)
+                assign[u] = rid
+                assigned_here.append(u)
+                for v, fk in adj[u]:
+                    next_rid = row_u[fk]
+                    if assign[v] is not None:
+                        if assign[v] != next_rid:
+                            for idx in assigned_here:
+                                assign[idx] = None
+                            for sk in slots_here:
+                                del slot_vals[sk]
+                            return None
+                    else:
+                        queue.append((v, next_rid))
+            return assigned_here, slots_here
+
+        def backtrack(g_pos):
+            nonlocal total_rows
+            if g_pos == len(gens):
+                total_rows += 1
+                if total_rows > MAX_ROWS:
+                    raise CatDBError(f"Π_{mapping.name} 결과가 {MAX_ROWS}행을 초과했습니다.", line)
+                solutions.append(tuple(assign))
+                solution_slots.append(dict(slot_vals))
+                return
+            gv = gens[g_pos]
+            if assign[gv] is not None:
+                backtrack(g_pos + 1)
+                return
+            s_g = vars_t[gv][0]
+            g_slots = var_attr_slots[gv]
+            for rid, row in inst.rows.get(s_g, {}).items():
+                # Fast equijoin pre-filter on already determined attribute slots.
+                ok = True
+                for attr, slot_key in g_slots:
+                    prev = slot_vals.get(slot_key)
+                    val = row.get(attr)
+                    if prev is not None and val is not None and prev != val:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                bound = try_bind_and_propagate(gv, rid)
+                if bound is not None:
+                    assigned_here, slots_here = bound
+                    backtrack(g_pos + 1)
+                    for idx in assigned_here:
+                        assign[idx] = None
+                    for sk in slots_here:
+                        del slot_vals[sk]
+
+        backtrack(0)
+        hom_list[t] = solutions
+        sol_slots_of[t] = solution_slots
+
+        taken = set()
+        id_map = {}
+        for sol in solutions:
+            base_id = sol[gens[0]] if len(gens) == 1 else ":".join(sol[g] for g in gens)
+            unique, n = base_id, 2
+            while unique in taken:
+                unique, n = f"{base_id}#{n}", n + 1
+            taken.add(unique)
+            id_map[sol] = unique
+            rows[t][unique] = {}
+        sol_to_id[t] = id_map
+
+    # Populate foreign keys using Yoneda precomposition T(g, -) : Y_{t2} -> Y_{t1}.
+    for fk, (t1, t2) in tgt.fks.items():
+        yt1, yt2 = rep_functors[t1], rep_functors[t2]
+        e_fk = yt1["step"](yt1["root"], fk)
+        v1_idx = var_index_of[t1]
+        pullback = [
+            v1_idx[(s, yt1["walk"](e_fk, yt2["rep_path"][c]))]
+            for (s, c) in vars_of[t2]
+        ]
+        for sol1 in hom_list[t1]:
+            rid1 = sol_to_id[t1][sol1]
+            sol2 = tuple(sol1[p] for p in pullback)
+            rows[t1][rid1][fk] = sol_to_id[t2][sol2]
+
+    # Populate attributes and propagate target attribute equations across entities.
+    values = {}
+
+    def assign_attr(attr, t, rid, value, where):
+        if value is None:
+            return False
+        key = (attr, t, rid)
+        if key in values and values[key] != value:
+            raise CatDBError(
+                f"Π_{mapping.name} 결과에서 `{attr}` 값이 충돌합니다 ({values[key]!r} ≠ {value!r}, {where}).", line)
+        if key in values:
+            return False
+        values[key] = value
+        return True
+
+    for t in tgt.entities:
+        yt = rep_functors[t]
+        slot_canon = yt["slot_canon"]
+        t_attrs = [a for a, (a_src, _) in tgt.attrs.items() if a_src == t]
+        for sol, svals in zip(hom_list[t], sol_slots_of[t]):
+            rid = sol_to_id[t][sol]
+            for attr in t_attrs:
+                val = svals.get(slot_canon[(attr, yt["root"])])
+                assign_attr(attr, t, rid, val, f"{t} {rid}")
+
+    attr_equations = [eq for eq in tgt.equations if eq.lhs and eq.lhs[-1] in tgt.attrs]
+    changed = True
+    while changed:
+        changed = False
+        for eq in attr_equations:
+            for rid in rows.get(eq.entity, {}):
+                cur_a, ent_a = rid, eq.entity
+                for step in eq.lhs[:-1]:
+                    cur_a = rows[ent_a][cur_a][step]
+                    ent_a = tgt.fks[step][1]
+                cur_b, ent_b = rid, eq.entity
+                for step in eq.rhs[:-1]:
+                    cur_b = rows[ent_b][cur_b][step]
+                    ent_b = tgt.fks[step][1]
+                va = values.get((eq.lhs[-1], ent_a, cur_a))
+                vb = values.get((eq.rhs[-1], ent_b, cur_b))
+                changed |= assign_attr(eq.lhs[-1], ent_a, cur_a, vb, eq.name)
+                changed |= assign_attr(eq.rhs[-1], ent_b, cur_b, va, eq.name)
+
+    for attr, (a_src, _) in tgt.attrs.items():
+        for rid, row in rows[a_src].items():
+            row[attr] = values.get((attr, a_src, rid))
+
+    # Counit ε_I : Δ_F(Π_F(I)) => I maps each row at F(s) to its root_t component in I(s).
+    counit_map = {}
+    for s in src.entities:
+        t = mapping.entities[s]
+        root_var = var_index_of[t][(s, rep_functors[t]["root"])]
+        for sol in hom_list[t]:
+            counit_map[(s, sol_to_id[t][sol])] = sol[root_var]
+
+    result = Instance(name, tgt, rows, line, origin=f"Π_{mapping.name}({inst.name})")
+    return result, counit_map
+
+
+def pi(mapping: Mapping, inst: Instance, name, line):
+    """Π_F : S-Inst → T-Inst, the right adjoint of Δ_F (limit / Cartesian product / equijoin)."""
+    return _pi_core(mapping, inst, name, line)[0]
+
+
+def migration_diagnostics(applied_steps, src_inst: Instance, dst_inst: Instance, extras=None):
+    """Summarize categorical functoriality and adjunction (η / ε) diagnostics for a migration."""
+    op_sym = {"delta": "Δ", "sigma": "Σ", "pi": "Π"}
+    operator = " ∘ ".join(f"{op_sym[op]}_{mp.name}" for op, mp in reversed(applied_steps))
+    warnings = []
+    checked_eqs = 0
+    for _, mp in applied_steps:
+        warnings.extend(mp.warnings)
+        checked_eqs += len(mp.source.equations)
+
+    src_counts = {e: len(src_inst.rows.get(e, {})) for e in src_inst.schema.entities}
+    dst_counts = {e: len(dst_inst.rows.get(e, {})) for e in dst_inst.schema.entities}
+
+    adjunction = {"kind": "composite" if len(applied_steps) > 1 else applied_steps[0][0]}
+    if len(applied_steps) == 1:
+        op, mp = applied_steps[0]
+        extras = extras or {}
+        if op == "sigma":
+            unit_map = extras.get("unit_map") or {}
+            skolem_rows = extras.get("skolem_rows") or []
+            merged = 0
+            for s in mp.source.entities:
+                imgs = [unit_map[(s, rid)] for rid in src_inst.rows.get(s, {}) if (s, rid) in unit_map]
+                merged += len(imgs) - len(set(imgs))
+            adjunction.update({
+                "law": "Σ_F ⊣ Δ_F · 단위 사상 η : I ⇒ Δ_F(Σ_F(I))",
+                "injective": merged == 0,
+                "surjective": len(skolem_rows) == 0,
+                "mergedRows": merged,
+                "skolemCount": len(skolem_rows),
+                "skolemSamples": [f"{ent}.{rid}" for ent, rid in skolem_rows[:8]],
+                "lossless": merged == 0 and len(skolem_rows) == 0 and not warnings,
+            })
+        elif op == "pi":
+            counit_map = extras.get("counit_map") or {}
+            filtered = 0
+            multiplied = 0
+            for s in mp.source.entities:
+                t = mp.entities[s]
+                dst_rids = list(dst_inst.rows.get(t, {}))
+                hit = {counit_map[(s, d)] for d in dst_rids if (s, d) in counit_map}
+                filtered += max(0, len(src_inst.rows.get(s, {})) - len(hit))
+                multiplied += max(0, len(dst_rids) - len(hit))
+            adjunction.update({
+                "law": "Δ_F ⊣ Π_F · 쌍대단위 사상 ε : Δ_F(Π_F(I)) ⇒ I",
+                "surjective": filtered == 0,
+                "injective": multiplied == 0,
+                "filteredCount": filtered,
+                "multipliedCount": multiplied,
+                "lossless": filtered == 0 and multiplied == 0 and not warnings,
+            })
+        else:
+            mapped_targets = set(mp.entities.values())
+            adjunction.update({
+                "law": "Δ_F : T-Inst → S-Inst (함자 합성 당김)",
+                "projectedEntities": [e for e in mp.target.entities if e not in mapped_targets],
+                "computedPaths": [
+                    k for k, p in list(mp.fks.items()) + list(mp.attrs.items()) if len(p) > 1
+                ],
+                "lossless": len(mapped_targets) == len(mp.target.entities) and not warnings,
+            })
+
+    return {
+        "operator": operator,
+        "sourceSchema": src_inst.schema.name,
+        "targetSchema": dst_inst.schema.name,
+        "sourceCounts": src_counts,
+        "targetCounts": dst_counts,
+        "sourceTotal": src_inst.count(),
+        "targetTotal": dst_inst.count(),
+        "functoriality": {
+            "preserved": not warnings,
+            "warnings": warnings,
+            "checkedEquations": checked_eqs,
+        },
+        "adjunction": adjunction,
+    }
 
 
 # --------------------------------------------------------------------------- statements
@@ -535,7 +1024,7 @@ class DatabaseState:
         word = header.split(None, 1)[0]
         handler = {
             "schema": self._schema, "instance": self._instance, "mapping": self._mapping,
-            "database": self._database, "drop": self._drop,
+            "database": self._database, "drop": self._drop, "migrate": self._migrate,
         }[word]
         return handler(line, header, body)
 
@@ -733,10 +1222,212 @@ class DatabaseState:
         self.mappings[name] = mp
         if name not in self.env["functors"]:
             self.env["functors"][name] = {"src": src.name, "dst": tgt.name}
-        hint = f"스키마 함자 `{name} : {src.name} → {tgt.name}` (Δ/Σ 데이터 이전)"
+        hint = f"스키마 함자 `{name} : {src.name} → {tgt.name}` (Δ/Σ/Π 데이터 이전)"
         if mp.warnings:
             hint += " · 주의: " + " ".join(mp.warnings)
         return {"tactic": "mapping", "hint": hint, "highlightEdges": [name], "dbDiagram": mapping_diagram(mp)}
+
+    # -- migration expressions & migrate ---------------------------------------
+
+    def _normalize_op(self, token, line):
+        op_map = {"delta": "delta", "Δ": "delta", "sigma": "sigma", "Σ": "sigma", "pi": "pi", "Π": "pi"}
+        if token not in op_map:
+            raise CatDBError(f"알 수 없는 마이그레이션 연산자 `{token}`입니다 (delta/Δ, sigma/Σ, pi/Π 중 선택).", line)
+        return op_map[token]
+
+    def _mapping_named(self, name, line):
+        if name not in self.mappings:
+            raise CatDBError(f"선언되지 않은 매핑: `{name}`", line)
+        return self.mappings[name]
+
+    def _apply_step(self, op, mp, inst, out_name, line):
+        extras = {}
+        if op == "delta":
+            res = delta(mp, inst, out_name, line)
+        elif op == "sigma":
+            res, unit_map, skolem_rows = _sigma_core(mp, inst, out_name, line)
+            extras = {"unit_map": unit_map, "skolem_rows": skolem_rows}
+        else:
+            res, counit_map = _pi_core(mp, inst, out_name, line)
+            extras = {"counit_map": counit_map}
+        check_instance(res)
+        return res, extras
+
+    def _eval_migration_expr(self, text, line, out_name):
+        """Parse `delta F I` or nested `sigma G (delta F I)` and return (inst, applied_steps, src_inst, extras)."""
+        s = text.strip()
+        while s.startswith("(") and s.endswith(")"):
+            depth, balanced = 0, True
+            for i, ch in enumerate(s):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i < len(s) - 1:
+                        balanced = False
+                        break
+            if not balanced or depth != 0:
+                break
+            s = s[1:-1].strip()
+        m = re.match(rf"^(delta|sigma|pi|Δ|Σ|Π)\s+({IDENT})\s+(.+)$", s)
+        if not m:
+            raise CatDBError(
+                "`delta F I` · `sigma F I` · `pi F I` 또는 중첩 식 `sigma G (delta F I)` 형식으로 쓰세요.", line)
+        op = self._normalize_op(m.group(1), line)
+        mp = self._mapping_named(m.group(2), line)
+        rest = m.group(3).strip()
+        if _IDENT_RE.match(rest):
+            if rest not in self.instances:
+                raise CatDBError(f"선언되지 않은 인스턴스: `{rest}`", line)
+            src_inst = self.instances[rest]
+            res, extras = self._apply_step(op, mp, src_inst, out_name, line)
+            return res, [(op, mp)], src_inst, extras
+        inner_inst, inner_steps, orig_src, _ = self._eval_migration_expr(rest, line, f"{out_name}__step")
+        res, extras = self._apply_step(op, mp, inner_inst, out_name, line)
+        res.origin = f"{ {'delta':'Δ','sigma':'Σ','pi':'Π'}[op] }_{mp.name}({inner_inst.origin})"
+        return res, inner_steps + [(op, mp)], orig_src, extras
+
+    def _parse_op_chain(self, text, line):
+        """Parse `sigma F`, `sigma G (delta F)`, or `sigma G ∘ delta F` into execution-order [(op, Mapping), ...]."""
+        s = text.strip()
+        while s.startswith("(") and s.endswith(")"):
+            depth, balanced = 0, True
+            for i, ch in enumerate(s):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i < len(s) - 1:
+                        balanced = False
+                        break
+            if not balanced or depth != 0:
+                break
+            s = s[1:-1].strip()
+        # Split top-level `∘` or `.` composition: right side executes first.
+        parts = []
+        depth = 0
+        start = 0
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0 and ch in ("∘", "."):
+                parts.append(s[start:i].strip())
+                start = i + 1
+        parts.append(s[start:].strip())
+        if len(parts) > 1:
+            steps = []
+            for p in reversed(parts):
+                if not p:
+                    raise CatDBError("합성 마이그레이션 연산자 `∘` 앞뒤가 비어 있습니다.", line)
+                steps.extend(self._parse_op_chain(p, line))
+            return steps
+        m_single = re.match(rf"^(delta|sigma|pi|Δ|Σ|Π)\s+({IDENT})$", s)
+        if m_single:
+            return [(self._normalize_op(m_single.group(1), line), self._mapping_named(m_single.group(2), line))]
+        m_nested = re.match(rf"^(delta|sigma|pi|Δ|Σ|Π)\s+({IDENT})\s*\((.+)\)$", s)
+        if m_nested:
+            op = self._normalize_op(m_nested.group(1), line)
+            mp = self._mapping_named(m_nested.group(2), line)
+            return self._parse_op_chain(m_nested.group(3), line) + [(op, mp)]
+        raise CatDBError(
+            "`using delta F`, `using sigma F`, `using pi F` 또는 `using sigma G ∘ delta F` 형식으로 쓰세요.", line)
+
+    def _expected_input_schema(self, op, mp: Mapping):
+        return mp.target if op == "delta" else mp.source
+
+    def _migrate(self, line, header, body):
+        if body:
+            raise CatDBError("`migrate` 문장에는 본문이 없습니다.", body[0][0])
+        rest = header[len("migrate"):].strip()
+        target_db = None
+        tm = re.search(rf"(?:^|\s)in\s+({IDENT})$", rest)
+        if tm:
+            target_db = tm.group(1)
+            rest = rest[:tm.start()].strip()
+            self._require_database(target_db, line)
+        m = re.match(rf"^({IDENT}(?:\.{IDENT})?)(?:\s+(?:to|->|→)\s+({IDENT}(?:\.{IDENT})?))?\s+using\s+(.+)$", rest)
+        if not m:
+            raise CatDBError("`migrate 원본 [to 대상] using 연산 [in 데이터베이스]` 형식으로 쓰세요.", line)
+        src_ref, dst_ref, chain_text = m.group(1), m.group(2), m.group(3).strip()
+        dst_name = dst_ref
+        if dst_ref and "." in dst_ref:
+            dst_db, dst_name = dst_ref.split(".", 1)
+            self._require_database(dst_db, line)
+            if target_db and target_db != dst_db:
+                raise CatDBError(f"대상 데이터베이스 `{dst_db}`와 `in {target_db}`가 일치하지 않습니다.", line)
+            target_db = dst_db
+        steps = self._parse_op_chain(chain_text, line)
+        first_schema = self._expected_input_schema(steps[0][0], steps[0][1])
+
+        src_db = None
+        if "." in src_ref:
+            src_db, src_inst_name = src_ref.split(".", 1)
+            self._require_database(src_db, line)
+            existing = self.instances.get(src_inst_name)
+            if existing is not None and existing.database == src_db and existing.schema is first_schema:
+                src_inst = existing
+            else:
+                src_inst = self._load(src_inst_name, first_schema, src_db, src_inst_name, line)
+            target_name = dst_name or src_inst_name
+            if target_db is None and dst_ref is None:
+                target_db = src_db
+        else:
+            src_inst_name = src_ref
+            if src_inst_name not in self.instances:
+                raise CatDBError(f"선언되지 않은 인스턴스: `{src_inst_name}`", line)
+            src_inst = self.instances[src_inst_name]
+            target_name = dst_name or src_inst_name
+
+        if dst_name and dst_name != src_inst_name and dst_name in self.instances:
+            raise CatDBError(f"인스턴스 `{dst_name}`이(가) 이미 선언되었습니다.", line)
+
+        cur = src_inst
+        extras = {}
+        for i, (op, mp) in enumerate(steps):
+            step_name = target_name if i == len(steps) - 1 else f"{target_name}__step{i}"
+            cur, extras = self._apply_step(op, mp, cur, step_name, line)
+        if len(steps) > 1:
+            op_sym = {"delta": "Δ", "sigma": "Σ", "pi": "Π"}
+            chain_lbl = " ∘ ".join(f"{op_sym[op]}_{mp.name}" for op, mp in reversed(steps))
+            cur.origin = f"{chain_lbl}({src_inst.name})"
+        cur.database = target_db
+        self.instances[target_name] = cur
+
+        report = migration_diagnostics(steps, src_inst, cur, extras)
+        if target_db:
+            last_mp = steps[-1][1]
+            self.plan.append({
+                "op": "store",
+                "database": target_db,
+                "instance": target_name,
+                "schema": cur.schema.to_json(),
+                "rows": cur.rows,
+                "origin": cur.origin,
+                "migration": {
+                    "sourceDatabase": src_db or src_inst.database or "",
+                    "sourceInstance": src_inst_name,
+                    "sourceSchema": src_inst.schema.name,
+                    "targetInstance": target_name,
+                    "targetSchema": cur.schema.name,
+                    "operator": report["operator"],
+                    "mapping": last_mp.to_json(),
+                    "report": report,
+                },
+            })
+
+        where = f" → `{target_db}.{target_name}` 반영" if target_db else ""
+        hint = (
+            f"데이터 마이그레이션 `{report['operator']}({src_ref})` → `{target_name} : {cur.schema.name}` "
+            f"(행 {src_inst.count()} → {cur.count()}개){where}"
+        )
+        return {
+            "tactic": "migrate",
+            "hint": hint,
+            "highlightEdges": [mp.name for _, mp in steps],
+            "dbDiagram": migration_diagram(src_inst, cur, report),
+        }
 
     # -- instance ----------------------------------------------------------------
 
@@ -758,19 +1449,11 @@ class DatabaseState:
             inst = self._literal_instance(name, schema, line, body)
         elif rest.startswith(":="):
             if body:
-                raise CatDBError("Δ/Σ로 계산한 인스턴스에는 본문을 쓸 수 없습니다.", body[0][0])
-            mm = re.match(rf"^:=\s*(delta|sigma|Δ|Σ)\s+({IDENT})\s+({IDENT})$", rest)
-            if not mm:
-                raise CatDBError("`instance J : S := delta F I` 또는 `:= sigma F I` 형식으로 쓰세요.", line)
-            op, fname, iname = mm.groups()
-            if fname not in self.mappings:
-                raise CatDBError(f"선언되지 않은 매핑: `{fname}`", line)
-            if iname not in self.instances:
-                raise CatDBError(f"선언되지 않은 인스턴스: `{iname}`", line)
-            mp, source = self.mappings[fname], self.instances[iname]
-            inst = (delta if op in ("delta", "Δ") else sigma)(mp, source, name, line)
+                raise CatDBError("Δ/Σ/Π로 계산한 인스턴스에는 본문을 쓸 수 없습니다.", body[0][0])
+            expr = rest[2:].strip()
+            inst, _, _, _ = self._eval_migration_expr(expr, line, name)
             if inst.schema is not schema:
-                raise CatDBError(f"`{op} {fname} {iname}`의 결과는 `{inst.schema.name}` 인스턴스입니다 (`{schema_name}` 아님).", line)
+                raise CatDBError(f"`{expr}`의 결과는 `{inst.schema.name}` 인스턴스입니다 (`{schema_name}` 아님).", line)
         elif rest.startswith("from "):
             if body:
                 raise CatDBError("`from`으로 불러오는 인스턴스에는 본문을 쓸 수 없습니다.", body[0][0])
@@ -859,15 +1542,9 @@ class DatabaseState:
     def to_json(self):
         instances = []
         for inst in self.instances.values():
-            tables = []
-            for ent in inst.schema.entities:
-                cols = inst.schema.columns(ent)
-                table = inst.rows.get(ent, {})
-                preview = [[rid] + [row.get(c["name"]) for c in cols] for rid, row in list(table.items())[:MAX_PREVIEW_ROWS]]
-                tables.append({"entity": ent, "columns": cols, "rows": preview, "total": len(table)})
             instances.append({
                 "name": inst.name, "schema": inst.schema.name, "origin": inst.origin,
-                "database": inst.database, "line": inst.line, "tables": tables,
+                "database": inst.database, "line": inst.line, "tables": instance_tables_json(inst),
             })
         return {
             "databases": list(self.databases),
@@ -876,6 +1553,187 @@ class DatabaseState:
             "instances": instances,
             "plan": [{k: v for k, v in op.items() if k in ("op", "database", "instance")} for op in self.plan],
         }
+
+
+def instance_tables_json(inst: Instance):
+    tables = []
+    for ent in inst.schema.entities:
+        cols = inst.schema.columns(ent)
+        table = inst.rows.get(ent, {})
+        preview = [[rid] + [row.get(c["name"]) for c in cols] for rid, row in list(table.items())[:MAX_PREVIEW_ROWS]]
+        tables.append({"entity": ent, "columns": cols, "rows": preview, "total": len(table)})
+    return tables
+
+
+def schema_from_json(defn: dict, line=1) -> Schema:
+    """Reconstruct a Schema object from a catalog JSON definition."""
+    name = defn["name"]
+    schema = Schema(name, line)
+    senv = schema.env
+    senv["categories"].append(name)
+    for ty in TYPES:
+        senv["objects"][ty] = {"category": name}
+    for ent in defn.get("entities", []):
+        schema.entities.append(ent)
+        senv["objects"][ent] = {"category": name}
+    for fk, pair in defn.get("fks", {}).items():
+        src, dst = pair[0], pair[1]
+        schema.fks[fk] = (src, dst)
+        senv["morphisms"][fk] = {"dom": cat.ObjName(src), "cod": cat.ObjName(dst), "category": name, "kind": "morphism"}
+    for attr, pair in defn.get("attrs", {}).items():
+        src, ty = pair[0], pair[1]
+        schema.attrs[attr] = (src, ty)
+        senv["morphisms"][attr] = {"dom": cat.ObjName(src), "cod": cat.ObjName(ty), "category": name, "kind": "morphism"}
+    for eq in defn.get("equations", []):
+        schema.equations.append(Equation(eq["name"], eq["entity"], list(eq["lhs"]), list(eq["rhs"]), eq.get("text", "")))
+    return schema
+
+
+def run_migration_request(
+    source: str,
+    steps_spec: list,
+    *,
+    source_database: str | None = None,
+    source_instance: str | None = None,
+    target_database: str | None = None,
+    target_instance: str | None = None,
+    store=None,
+    dry_run: bool = True,
+):
+    """Execute a migration dry-run or live apply from `.cat` schemas/mappings and an optional DB instance."""
+    if not isinstance(steps_spec, list) or not steps_spec:
+        raise CatDBError("최소 1개의 마이그레이션 단계(연산자·매핑)가 필요합니다.")
+    lines = source.replace("\r\n", "\n").split("\n") if source else []
+    env = cat.new_env()
+    db_state = DatabaseState(env, store)
+    db_blocks, _ = split_blocks(lines)
+    for ln in sorted(db_blocks):
+        header, body = db_blocks[ln]
+        word = header.split(None, 1)[0]
+        if word == "drop":
+            continue
+        if word == "migrate":
+            continue
+        db_state.handle(ln, header, body)
+
+    parsed_steps = []
+    for idx, spec in enumerate(steps_spec):
+        if not isinstance(spec, dict):
+            raise CatDBError(f"{idx + 1}번째 마이그레이션 단계 형식이 올바르지 않습니다.")
+        op = db_state._normalize_op(str(spec.get("op", "")).strip(), 1)
+        mp = db_state._mapping_named(str(spec.get("mapping", "")).strip(), 1)
+        parsed_steps.append((op, mp))
+
+    expected_src = db_state._expected_input_schema(parsed_steps[0][0], parsed_steps[0][1])
+
+    src_inst = None
+    src_name = source_instance or ""
+    if source_database:
+        if not source_instance:
+            raise CatDBError("원본 데이터베이스 인스턴스 이름이 필요합니다.")
+        if store is None:
+            raise CatDBError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.")
+        record = store.load(source_database, source_instance)
+        if record is None:
+            raise CatDBError(f"데이터베이스 `{source_database}`에 저장된 인스턴스 `{source_instance}`가 없습니다.")
+        stored_sig = {k: record["schema"][k] for k in ("entities", "fks", "attrs")}
+        if stored_sig != expected_src.signature():
+            raise CatDBError(
+                f"저장된 `{source_database}.{source_instance}`의 스키마 `{record['schema'].get('name')}`가 "
+                f"연산에 필요한 `{expected_src.name}`과 다릅니다.")
+        rows = {ent: dict(record["rows"].get(ent, {})) for ent in expected_src.entities}
+        src_inst = Instance(source_instance, expected_src, rows, 1, origin=f"{source_database}.{source_instance}", database=source_database)
+    else:
+        if not src_name:
+            raise CatDBError("원본 인스턴스를 선택하세요.")
+        if src_name not in db_state.instances:
+            raise CatDBError(f"선언되지 않은 인스턴스: `{src_name}`")
+        src_inst = db_state.instances[src_name]
+        if src_inst.schema is not expected_src:
+            raise CatDBError(
+                f"인스턴스 `{src_name}`의 스키마 `{src_inst.schema.name}`가 첫 연산에 필요한 `{expected_src.name}`과 다릅니다.")
+
+    out_name = target_instance or src_name
+    cur = src_inst
+    extras = {}
+    for i, (op, mp) in enumerate(parsed_steps):
+        step_name = out_name if i == len(parsed_steps) - 1 else f"{out_name}__step{i}"
+        cur, extras = db_state._apply_step(op, mp, cur, step_name, 1)
+    if len(parsed_steps) > 1:
+        op_sym = {"delta": "Δ", "sigma": "Σ", "pi": "Π"}
+        chain_lbl = " ∘ ".join(f"{op_sym[op]}_{mp.name}" for op, mp in reversed(parsed_steps))
+        cur.origin = f"{chain_lbl}({src_inst.name})"
+
+    report = migration_diagnostics(parsed_steps, src_inst, cur, extras)
+    persisted = []
+    if not dry_run:
+        if not target_database:
+            raise CatDBError("실제 반영하려면 대상 데이터베이스 이름을 지정하세요.")
+        if not DB_NAME_RE.match(target_database):
+            raise CatDBError("데이터베이스 이름은 영문 소문자로 시작하는 24자 이하의 소문자·숫자·`_`여야 합니다.")
+        if store is None:
+            raise CatDBError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.")
+        last_mp = parsed_steps[-1][1]
+        persisted = store.apply([{
+            "op": "store",
+            "database": target_database,
+            "instance": out_name,
+            "schema": cur.schema.to_json(),
+            "rows": cur.rows,
+            "origin": cur.origin,
+            "migration": {
+                "sourceDatabase": source_database or src_inst.database or "",
+                "sourceInstance": src_name,
+                "sourceSchema": src_inst.schema.name,
+                "targetInstance": out_name,
+                "targetSchema": cur.schema.name,
+                "operator": report["operator"],
+                "mapping": last_mp.to_json(),
+                "report": report,
+            },
+        }])
+
+    return {
+        "ok": True,
+        "dryRun": bool(dry_run),
+        "targetDatabase": target_database,
+        "targetInstance": out_name,
+        "targetSchema": cur.schema.name,
+        "origin": cur.origin,
+        "tables": instance_tables_json(cur),
+        "report": report,
+        "diagram": migration_diagram(src_inst, cur, report),
+        "persisted": persisted,
+    }
+
+
+def migration_diagram(src_inst: Instance, dst_inst: Instance, report: dict):
+    adj = report.get("adjunction") or {}
+    notes = [f"연산: {report['operator']}"]
+    if adj.get("law"):
+        notes.append(adj["law"])
+    if adj.get("lossless"):
+        notes.append("✓ 무손실 왕복 동형")
+    if adj.get("skolemCount"):
+        notes.append(f"Skolem 새 원소 {adj['skolemCount']}개 생성")
+    if adj.get("mergedRows"):
+        notes.append(f"등식에 의해 {adj['mergedRows']}행 병합")
+    if adj.get("filteredCount"):
+        notes.append(f"조인/제약으로 {adj['filteredCount']}행 걸러짐")
+    if adj.get("multipliedCount"):
+        notes.append(f"곱/조인 확장 +{adj['multipliedCount']}행")
+    if not report.get("functoriality", {}).get("preserved", True):
+        notes.append("⚠ 일부 원시 경로 등식은 행 검사로 검증")
+    return {
+        "kind": "migration",
+        "title": f"함자적 마이그레이션 {report['operator']} : {src_inst.schema.name}-Inst → {dst_inst.schema.name}-Inst",
+        "subtitle": f"{src_inst.name} ({src_inst.count()}행) ⟹ {dst_inst.name} ({dst_inst.count()}행)",
+        "operator": report["operator"],
+        "frames": [quiver(src_inst.schema, src_inst), quiver(dst_inst.schema, dst_inst)],
+        "equations": [dict(cell, holds=True) for cell in equation_cells(dst_inst.schema)],
+        "notes": notes,
+        "report": report,
+    }
 
 
 # --------------------------------------------------------------------------- diagrams
