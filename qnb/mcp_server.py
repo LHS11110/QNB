@@ -25,7 +25,7 @@ SERVER_INSTRUCTIONS = (
     "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
     "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다. "
     "\n\n에이전트 오케스트레이션: `orch_<오케스트레이션>_<플로>` 도구는 .orch 파일에 그린 노드 그래프의 플로입니다. "
-    "QNB는 모델을 부르지 않습니다. 서버는 function·tool·input·output 노드와 진행 상태를 맡고, prompt·route·mux·database·web "
+    "QNB는 모델을 부르지 않습니다. 서버는 시작 노드와 진행 상태를 맡고, prompt·route·mux·database·function·tool "
     "노드(★)는 지시와 함께 당신에게 넘어옵니다. 사용자가 오케스트레이션 실행을 요청하면 계획을 직접 흉내 내지 말고 "
     "다음 규칙을 따르세요.\n" + orchtools.PROTOCOL + "\n"
     "오케스트레이션을 만들거나 고칠 때는 qnb_orchestration_edit를 쓰고, 파일을 직접 고쳤다면 qnb_orchestrations {path}로 다시 "
@@ -758,7 +758,7 @@ def _post_remote(url, token, session_id, workspace_owner, payload):
             "id": payload.get("id") if isinstance(payload, dict) else None,
             "error": {"code": -32000, "message": f"HTTP {err.code}: {detail}"},
         }
-    except (urllib.error.URLError, ValueError) as err:
+    except (OSError, ValueError) as err:
         return {
             "jsonrpc": "2.0",
             "id": payload.get("id") if isinstance(payload, dict) else None,

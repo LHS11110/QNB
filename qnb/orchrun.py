@@ -1,17 +1,4 @@
-"""Agent-driven runs: the CLI agent carries out an orchestration graph one step at a time.
-
-Nothing here calls a model. The server walks the flow's graph: input, output, function and tool nodes
-are done here; when a prompt / route / mux / database / web node becomes ready (all of its incoming
-connections resolved) the run pauses and hands the CLI agent a *step* — the node's instruction with its
-group pre-prompts, the input value (files attached as MCP image / audio / resource content) and how to
-answer. The agent does the work with its own abilities and sends the result with
-``qnb_orchestration_step``; the walk continues from there. Nodes that become ready together (parallel
-branches) are handed out together.
-
-Cache prompts are delivered to an MCP session once: the first step carries their full text, later steps
-only name them, and they are forgotten when the session ends. A ``cache_prompt`` given when starting a
-run is the same kind of prompt that is never written to the file.
-"""
+"""MCP graph execution. Each submission resolves ready nodes and returns the next instructions."""
 from __future__ import annotations
 
 import base64
@@ -34,18 +21,16 @@ _lock = threading.Lock()
 
 
 class Run:
-    def __init__(self, owner_id, path, line, source, orch_name, flow, value, inputs, session_id):
+    def __init__(self, owner_id, path, line, source, orch_name, flow, value, session_id):
         self.id = "run_" + uuid.uuid4().hex[:12]
         self.owner_id = owner_id
         self.path, self.line, self.source = path, line, source
         self.orch_name, self.flow, self.value = orch_name, flow, value
-        self.inputs = inputs or {}
         self.session_id = session_id
         self.values = {}       # node -> output value
         self.chosen = {}       # route / mux node -> chosen output port
         self.skipped = set()   # nodes none of whose inputs arrived
         self.waiting = {}      # node -> {"input": value}, handed to the agent
-        self.shown = set()
         self.trace = []
         self.steps = 0
         self.created = time.time()
@@ -86,107 +71,56 @@ def load(run):
     return orchtools.check_block(run.source, run.line)
 
 
-def start(workspace, actor, session_id, *, path, line, source, orch_name, flow, value, inputs=None,
-          cache_prompt=None, executor=None):
-    run = Run(workspace["owner_id"], path, line, source, orch_name, flow, value, inputs, session_id)
+def start(workspace, actor, session_id, *, path, line, source, orch_name, flow, value,
+          cache_prompt=None):
+    run = Run(workspace["owner_id"], path, line, source, orch_name, flow, value, session_id)
     if isinstance(cache_prompt, str) and cache_prompt.strip():
         s = _session(session_id)
         with _lock:
             s["prompts"].append(cache_prompt.strip())
     with _lock:
         _runs[run.id] = run
-    return advance(run, workspace, actor, executor)
+    return advance(run, workspace)
 
 
-def _input_value(run, node):
-    if node.name in run.inputs:
-        return run.inputs[node.name]
-    if node.default is None:
-        raise orch.OrchestrationError(f"입력 노드 `{node.name}`의 값이 필요합니다 (inputs.{node.name}).")
-    if "value" in node.default:
-        return node.default["value"]
-    return orch.media_ref(node.default["file"], node.media)
-
-
-def walk(run, o, executor):
-    """Resolve every node that can be resolved; returns the display entries produced."""
+def walk(run, o):
+    """Resolve starts and skipped branches, then queue every ready agent step."""
     f = o.flows[run.flow]
     order = orch.topo(f)
     cond = orch.conditional(f)
-    displays = []
-    changed = True
-    while changed:
-        changed = False
-        for n in order:
-            if n in run.values or n in run.skipped or n in run.waiting:
-                continue
-            inc = f.incoming(n)
-            if any(a not in run.values and a not in run.skipped for a, _, _ in inc):
-                continue
-            active = [a for a, p, _ in inc if a in run.values and (p is None or run.chosen.get(a) == p)]
-            changed = True
-            branch = [(a, p) for a, p, _ in inc if p is not None or a in cond]
-            live = [a for a, p in branch if a in run.values and (p is None or run.chosen.get(a) == p)]
-            if (inc and not active) or (branch and not live):   # behind an exit that was not chosen
-                run.skipped.add(n)
-                continue
-            if not inc:
-                value = run.value
-            elif len(active) == 1:
-                value = run.values[active[0]]
-            else:
-                value = {a: run.values[a] for a in active}
-            node = o.nodes[n]
-            if node.kind == "input":
-                run.values[n] = _input_value(run, node)
-            elif node.kind == "output":
-                run.values[n] = value
-                displays.append({"node": n, "name": n, "format": node.format, "value": value})
-            elif node.by_agent:
-                run.waiting[n] = {"input": value}
-            else:
-                t0 = time.monotonic()
-                entry = {"node": n, "kind": node.kind, "executor": node.executor_text(), "input": orch.preview(value)}
-                run.trace.append(entry)
-                try:
-                    out = executor.run(node, value)
-                    if node.kind == "route":
-                        run.chosen[n], out = orch.route_choice(node, value, out)
-                        entry["port"] = run.chosen[n]
-                except Exception as exc:  # reported on the node
-                    entry.update(status="error", error=str(exc), ms=round((time.monotonic() - t0) * 1000))
-                    raise orch.OrchestrationError(f"`{n}` 실패: {exc}") from None
-                entry.update(status="ok", output=orch.preview(out), ms=round((time.monotonic() - t0) * 1000))
-                run.values[n] = out
-    return displays
+    for n in order:
+        if n in run.values or n in run.skipped or n in run.waiting:
+            continue
+        inc = f.incoming(n)
+        if any(a not in run.values and a not in run.skipped for a, _, _ in inc):
+            continue
+        active = [a for a, p, _ in inc if a in run.values and (p is None or run.chosen.get(a) == p)]
+        branch = [(a, p) for a, p, _ in inc if p is not None or a in cond]
+        live = [a for a, p in branch if a in run.values and (p is None or run.chosen.get(a) == p)]
+        if (inc and not active) or (branch and not live):   # behind an exit that was not chosen
+            run.skipped.add(n)
+            continue
+        if not inc:
+            value = run.value
+        elif len(active) == 1:
+            value = run.values[active[0]]
+        else:
+            value = {a: run.values[a] for a in active}
+        node = o.nodes[n]
+        if node.kind == "start":
+            run.values[n] = run.value
+        else:
+            run.waiting[n] = {"input": value}
 
 
-def advance(run, workspace, actor, executor=None):
+def advance(run, workspace):
     o = load(run)
-    own = executor is None
-    executor = executor or orch.qnb_executor(workspace, actor)
     t0 = time.monotonic()
     out = {"run_id": run.id, "orchestration": o.name, "flow": run.flow, "path": run.path}
-    try:
-        displays = walk(run, o, executor)
-        error = None
-    except orch.OrchestrationError as exc:
-        displays, error = [], str(exc)
-    finally:
-        if own:
-            executor.close()
+    walk(run, o)
     out["ms"] = round((time.monotonic() - t0) * 1000)
     content = []
-    displays = [d for d in displays if d["node"] not in run.shown]
-    if displays:
-        out["display"] = []
-        for d in displays:
-            run.shown.add(d["node"])
-            item, blocks = _display(workspace, d)
-            out["display"].append(item)
-            content += blocks
-        out["displayNote"] = "display 항목은 출력 노드입니다. 사용자에게 그대로 보여 주세요 (첨부된 이미지·오디오·파일 포함)."
-    if error is None and run.waiting:
+    if run.waiting:
         out["status"] = "waiting"
         out["steps"] = []
         for n, w in run.waiting.items():
@@ -201,15 +135,11 @@ def advance(run, workspace, actor, executor=None):
     else:
         with _lock:
             _runs.pop(run.id, None)
-        if error is not None:
-            out.update(status="error", error=error)
-        else:
-            f = o.flows[run.flow]
-            sinks = [n for n in f.nodes() if not f.outgoing(n) and n in run.values]
-            out.update(status="done", output=run.values[sinks[0]] if len(sinks) == 1 else {n: run.values[n] for n in sinks},
-                       skipped=sorted(run.skipped))
-            out["next"] = ("실행이 끝났습니다. " + ("display 항목을 사용자에게 그대로 보여 주세요. " if out.get("display") else "")
-                           + "output이 최종 결과입니다.")
+        f = o.flows[run.flow]
+        sinks = [n for n in f.nodes() if not f.outgoing(n) and n in run.values]
+        out.update(status="done", output=run.values[sinks[0]] if len(sinks) == 1 else {n: run.values[n] for n in sinks},
+                   skipped=sorted(run.skipped))
+        out["next"] = "실행이 끝났습니다. output을 사용자에게 보여 주세요."
     out["trace"] = [{k: e[k] for k in ("node", "status", "port", "ms", "output", "error") if k in e} for e in run.trace]
     if content:
         out["_content"] = content
@@ -221,7 +151,7 @@ def _normalize_results(results):
     if isinstance(results, dict):
         if "node" in results:
             return [results]
-        return [{"node": k, **(v if isinstance(v, dict) and ({"output", "route", "sql", "port"} & set(v)) else {"output": v})}
+        return [{"node": k, **(v if isinstance(v, dict) and ({"output", "route", "sql", "port", "arguments"} & set(v)) else {"output": v})}
                 for k, v in results.items()]
     return results
 
@@ -238,22 +168,50 @@ def submit(workspace, actor, run_id, results, executor=None):
     run = get(workspace["owner_id"], run_id)
     results = _normalize_results(results)
     with run.lock:
+        get(workspace["owner_id"], run_id)  # A concurrent submission may have finished the run.
         o = load(run)
         if not isinstance(results, list) or not results:
             raise RequestError(f"`results`에 결과 목록이 필요합니다. 지금 보낼 형식: {_expected(o, run)}")
-        decided = []
+        if run.steps + len(results) > MAX_STEPS:
+            raise RequestError(f"한 실행의 에이전트 단계는 {MAX_STEPS}개까지입니다.", 429)
+        names = set()
         for r in results:
             name = r.get("node") if isinstance(r, dict) else None
+            if not isinstance(name, str):
+                raise RequestError(f"결과의 node에 단계 이름이 필요합니다. 보낼 형식: {_expected(o, run)}")
+            if name in names:
+                raise RequestError(f"`{name}` 단계의 결과를 한 번만 보내세요.")
+            names.add(name)
             if name not in run.waiting:
                 done = " (이미 제출된 단계)" if name in run.values else ""
                 raise RequestError(f"`{name if name is not None else r}`은 지금 기다리는 단계가 아닙니다{done}. "
                                    f"기다리는 단계와 보낼 형식: {_expected(o, run)}", 409)
+        decided = []
+        for r in results:
+            name = r["node"]
             node = o.nodes[name]
             try:
-                decided.append((node, _result_value(workspace, o, node, run.waiting[name], r)))
+                decided.append((node, _result_value(node, run.waiting[name], r)))
             except RequestError as exc:
                 raise RequestError(f"{exc} 형식 예: {json.dumps(_example(node), ensure_ascii=False)}", exc.status) from None
         for node, value in decided:
+            try:
+                if node.python or node.kind == "tool":
+                    ex = executor or orch.qnb_executor(workspace, actor)
+                    try:
+                        result = ex.run(node, value, bound=True) if node.kind == "tool" else ex.run(node, value)
+                    finally:
+                        if executor is None:
+                            ex.close()
+                    value = orch.route_choice(node, value, result) if node.kind == "route" else result
+                elif node.kind == "database":
+                    from . import orchdb
+                    result = orchdb.execute(workspace["owner_id"], o.name, value)
+                    value = result.get("rows", result.get("statements", []))
+            except Exception as exc:
+                with _lock:
+                    _runs.pop(run.id, None)
+                return {"run_id": run.id, "status": "error", "node": node.name, "error": str(exc)}
             if node.kind in ("route", "mux"):
                 run.chosen[node.name], value = value
             run.values[node.name] = value
@@ -261,12 +219,22 @@ def submit(workspace, actor, run_id, results, executor=None):
                               **({"port": run.chosen[node.name]} if node.name in run.chosen else {})})
             del run.waiting[node.name]
             run.steps += 1
-        if run.steps > MAX_STEPS:
-            raise RequestError(f"한 실행의 에이전트 단계는 {MAX_STEPS}개까지입니다.", 429)
-        return advance(run, workspace, actor, executor)
+        return advance(run, workspace)
 
 
-def _result_value(workspace, o, node, w, r):
+def _result_value(node, w, r):
+    if node.python or node.kind == "tool":
+        if "arguments" not in r or (node.kind == "tool" and not isinstance(r["arguments"], dict)):
+            raise RequestError(f"`{node.name}`에 호출할 arguments가 필요합니다.")
+        arguments = r["arguments"]
+        if node.tool and node.tool["args"] is not None:
+            declared = node.tool["args"]
+            if set(arguments) != set(declared):
+                raise RequestError(f"도구 인자 이름은 {list(declared)}이어야 합니다.")
+            for key, spec in declared.items():
+                if "value" in spec and json.dumps(arguments[key], sort_keys=True) != json.dumps(spec["value"], sort_keys=True):
+                    raise RequestError(f"도구 인자 `{key}`는 그래프에서 지정한 고정값입니다.")
+        return arguments
     if node.kind in ("route", "mux"):
         port = r.get("route", r.get("port"))
         out = {k: r[k] for k in ("output",) if k in r}
@@ -278,10 +246,12 @@ def _result_value(workspace, o, node, w, r):
             return orch.route_choice(node, w["input"], {"port": port, **({"value": out["output"]} if out else {})})
         except orch.OrchestrationError as exc:
             raise RequestError(str(exc), 422) from None
-    if node.kind == "database" and "sql" in r and "output" not in r:
-        from . import orchdb
-        res = orchdb.execute(workspace["owner_id"], o.name, r["sql"])
-        return json.loads(json.dumps(res.get("rows", res["statements"]), ensure_ascii=False, default=str))
+    if node.kind == "database":
+        sql = r.get("sql")
+        statements = [sql] if isinstance(sql, str) else sql
+        if not isinstance(statements, list) or not statements or not all(isinstance(stmt, str) and stmt.strip() for stmt in statements):
+            raise RequestError(f"`{node.name}`의 sql에 SQL 문장이 필요합니다.")
+        return statements
     if "output" not in r:
         raise RequestError(f"`{node.name}`의 결과를 output에 담아 보내세요.")
     value = r["output"]
@@ -294,27 +264,26 @@ def _result_value(workspace, o, node, w, r):
 
 def _example(node):
     """One result item for this node, ready to fill in and send."""
+    if node.python or node.kind == "tool":
+        return {"node": node.name, "arguments": {} if node.kind == "tool" else "<함수에 전달할 JSON 값>"}
     if node.kind == "route":
         return {"node": node.name, "route": f"<{' | '.join(node.ports)} 중 하나>"}
     if node.kind == "mux":
         return {"node": node.name, "route": f"<{' | '.join(node.ports)} 중 하나>", "output": "<다음 노드에 넘길 값>"}
     if node.kind == "database":
         return {"node": node.name, "sql": ["CREATE TABLE IF NOT EXISTS …", "INSERT …", "SELECT …"]}
-    if node.kind == "web":
-        return {"node": node.name, "output": "<조사 결과와 출처 URL>"}
     return {"node": node.name, "output": "<지시를 수행한 결과>"}
 
 
 RESPOND = {
     "prompt": "지시를 수행해 결과를 {{node, output}}으로 보내세요.",
-    "web": "당신의 웹 검색·웹 가져오기 도구로 조사해 결과를 {{node, output}}으로 보내세요. 출처 URL을 포함하세요.",
     "route": "입력을 보고 출구 하나를 고르세요: {ports}. {{node, route}}로 보내면 입력이 그 출구로 그대로 넘어가고, "
              "넘길 값을 바꾸려면 output도 함께 보내세요.",
     "mux": "모든 입력이 모였습니다(입력은 {{보낸 노드: 값}}). 출구 하나를 고르세요: {ports}. "
            "{{node, route, output}}으로 보내고, output을 생략하면 입력 전체가 넘어갑니다.",
     "database": "이 오케스트레이션 전용 DB(스키마 `{schema}`)에서 일하세요. {{node, sql: [\"…\", …]}}을 보내면 서버가 한 "
                 "트랜잭션으로 실행하고 마지막 SELECT 결과(행 목록)가 이 노드의 출력이 됩니다. 먼저 살펴보려면 "
-                "qnb_orchestration_db를 쓰고, 결과를 직접 만들려면 {{node, output}}을 보내세요.",
+                "qnb_orchestration_db를 쓰세요.",
 }
 
 
@@ -356,10 +325,23 @@ def _step(workspace, run, o, name, w):
             schema = step["database"].get("schema", "")
         except RequestError as exc:
             step["database"] = {"error": str(exc)}
+    if node.python or node.kind == "tool":
+        step["target"] = node.executor_text()
+        step["instruction"] = f"{step['target']}에 전달할 인자를 결정하세요."
     if node.ports:
         step["ports"] = node.ports
     step["respond"] = RESPOND.get(node.kind, RESPOND["prompt"]).format(ports=", ".join(node.ports), schema=schema)
+    if node.python or node.kind == "tool":
+        step["respond"] = "완성된 호출 인자를 {node, arguments}로 제출하면 서버가 지정된 대상을 실행합니다."
     step["example"] = _example(node)
+    if node.tool and node.tool["args"] is not None:
+        arguments = {}
+        for key, spec in node.tool["args"].items():
+            try:
+                arguments[key] = orch.select(w["input"], spec["input"]) if "input" in spec else spec["value"]
+            except orch.OrchestrationError:
+                arguments[key] = f"<{key} 값>"
+        step["example"]["arguments"] = arguments
     step["input"], blocks = _attach(workspace, w["input"], f"{name} 입력")
     return step, blocks
 
@@ -427,21 +409,3 @@ def _attach(workspace, value, label, limit=6):
     if blocks:
         blocks.insert(0, {"type": "text", "text": f"[{label}에 첨부된 파일 {len(blocks)}개]"})
     return out, blocks
-
-
-def _display(workspace, d):
-    """An output node's value as a display item and MCP content."""
-    value, fmt = d["value"], d["format"]
-    item = {"node": d["node"], "name": d["name"], "format": fmt}
-    if isinstance(value, str) and fmt in ("image", "audio", "pdf", "csv", "file") and value.startswith("/"):
-        value = orch.media_ref(value, fmt)
-    if isinstance(value, dict) and "$media" in value:
-        block, err = _media_block(workspace, value)
-        item["value"] = value if block else dict(value, note=err)
-        return item, [{"type": "text", "text": f"[출력 {d['name']}]"}] + ([block] if block else [])
-    if fmt in ("text", "markdown") and isinstance(value, str):
-        item["value"] = value
-        return item, [{"type": "text", "text": f"[출력 {d['name']}]\n{value}"}]
-    text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
-    item["value"] = value
-    return item, [{"type": "text", "text": f"[출력 {d['name']}]\n{text}"}]

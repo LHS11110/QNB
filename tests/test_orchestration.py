@@ -7,14 +7,14 @@ SUPPORT = "\n".join([
     "# 고객 문의",
     "orchestration Support",
     '  cache tone = "세 문장 이내"',
-    "  input ticket : text",
+    "  start ticket",
     '  route triage = "버그인지 제안인지" -> bug, idea',
     '  prompt diagnose = "원인"',
-    '  web research = "사례"',
+    '  prompt research = "사례"',
     '  database log = "저장"',
     '  prompt pitch = "답"',
     "  function sign = python agents/s.py:sign",
-    "  output show : markdown",
+    '  prompt show = "최종 답변을 정리한다"',
     "  # 그룹",
     '  group Careful { diagnose, pitch } = "단정 금지"',
     "",
@@ -42,7 +42,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(list(o.nodes), ["ticket", "triage", "diagnose", "research", "log", "pitch", "sign", "show"])
         self.assertEqual(o.nodes["triage"].ports, ["bug", "idea"])
         self.assertTrue(o.nodes["triage"].by_agent)
-        self.assertFalse(o.nodes["sign"].by_agent)
+        self.assertTrue(o.nodes["sign"].by_agent)
         self.assertEqual(o.nodes["sign"].python, {"path": "/agents/s.py", "function": "sign"})
         self.assertEqual(o.groups["Careful"].members, ["diagnose", "pitch"])
         self.assertEqual(o.groups["Careful"].preprompt, "단정 금지")
@@ -60,10 +60,10 @@ class ParseTests(unittest.TestCase):
     def test_route_python_and_tool_nodes(self):
         src = "\n".join([
             "orchestration T",
-            "  input path : text",
+            "  start path",
             "  route big = python agents/r.py:size -> small, large",
             "  tool ls = qnb_list_files(path = input)",
-            "  output out : json",
+            '  prompt out = "최종 답변을 정리한다"',
             "  flow go",
             "    path -> ls -> big",
             "    big.small, big.large -> out",
@@ -71,7 +71,7 @@ class ParseTests(unittest.TestCase):
         good, errors = parse(src)
         self.assertEqual(errors, [])
         o = good["T"]
-        self.assertFalse(o.nodes["big"].by_agent)
+        self.assertTrue(o.nodes["big"].by_agent)
         self.assertEqual(o.nodes["ls"].tool["tool"], "qnb_list_files")
         self.assertIn(("big", "large", "out"), o.flows["go"].edges)
 
@@ -80,7 +80,7 @@ class ParseTests(unittest.TestCase):
             ("  prompt a = \"x\"\n  flow f\n    a -> nope", "nope"),
             ('  route r = "x" -> only', "출구"),
             ('  prompt a = "x"\n  prompt b = "y"\n  flow f\n    a -> b\n    b -> a', "순환"),
-            ('  prompt a = "x"\n  input i : text\n  flow f\n    a -> i', "입력"),
+            ('  prompt a = "x"\n  start i\n  flow f\n    a -> i', "시작"),
             ('  prompt a = "x"\n  prompt b = "y"\n  flow f\n    a.yes -> b', "출구"),
             ('  prompt a = "x"\n  prompt a = "y"', "이미 쓰인"),
             ('  group G { ghost }', "ghost"),
@@ -115,7 +115,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(steps["research"]["stage"], steps["log"]["stage"])
         self.assertEqual(steps["pitch"]["after"], ["research", "log"])
         self.assertEqual(steps["pitch"]["preprompts"], ["단정 금지"])
-        self.assertEqual(steps["sign"]["performer"], "server")
+        self.assertEqual(steps["sign"]["performer"], "agent")
         self.assertEqual(steps["show"]["stage"], max(s["stage"] for s in steps.values()))
         lines = orchtools.plan_lines(o, o.flows["handle"])
         self.assertTrue(any("★route triage" in l and "bug: diagnose" in l for l in lines))

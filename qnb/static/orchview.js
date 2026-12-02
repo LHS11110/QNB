@@ -9,26 +9,22 @@ window.QNBOrch = (() => {
   const NS = "http://www.w3.org/2000/svg";
   const W = 172;
   const KIND_LABEL = {
-    prompt: "프롬프트 ★", route: "라우트 ★", mux: "멀티플렉서 ★", database: "데이터베이스 ★", web: "웹 ★",
-    function: "함수 (Python)", tool: "MCP 도구", input: "입력", output: "출력",
+    prompt: "프롬프트 ★", route: "라우트 ★", mux: "멀티플렉서 ★", database: "데이터베이스 ★",
+    function: "함수 (Python)", tool: "MCP 도구", start: "시작",
   };
-  const GLYPH = { prompt: "✎", route: "⎇", mux: "⋈", database: "⛁", web: "🌐", function: "ƒ", tool: "⚙", input: "⇥", output: "⇤" };
+  const GLYPH = { prompt: "✎", route: "⎇", mux: "⋈", database: "⛁", function: "ƒ", tool: "⚙", start: "⇥" };
   const COLOR = {
-    prompt: "#d97706", route: "#d97706", mux: "#d97706", database: "#d97706", web: "#d97706",
-    function: "#4338ca", tool: "#4338ca", input: "#059669", output: "#0e7490",
+    prompt: "#d97706", route: "#d97706", mux: "#d97706", database: "#d97706",
+    function: "#4338ca", tool: "#4338ca", start: "#059669",
   };
-  const MEDIA = ["text", "image", "audio", "pdf", "csv", "file", "json"];
-  const FORMATS = ["markdown", "text", "json", "image", "audio", "pdf", "csv", "file"];
   const STARTER = [
     "# 에이전트 오케스트레이션: 노드를 선언하고 flow 아래에 연결(a -> b)을 적습니다.",
-    "# ★ prompt · route · mux · database · web 노드는 CLI 에이전트가 수행하고, 나머지는 서버가 합니다.",
     "orchestration Main",
-    "  input question : text",
+    "  start question",
     '  prompt answer = "질문에 근거를 들어 답한다"',
-    "  output show : markdown",
     "",
     "  flow ask",
-    "    question -> answer -> show",
+    "    question -> answer",
     "",
   ].join("\n");
 
@@ -219,17 +215,16 @@ window.QNBOrch = (() => {
 
   function addNode(kind) {
     const o = current();
-    const name = freshName(o, { prompt: "step", route: "pick", mux: "merge", database: "db", web: "search",
-      function: "fn", tool: "call", input: "in", output: "out" }[kind] || "node");
+    const name = freshName(o, { prompt: "step", route: "pick", mux: "merge", database: "db",
+      function: "fn", tool: "call", start: "entry" }[kind] || "node");
     const r = els.svg.getBoundingClientRect();
     const v = st.view;
     const position = [(r.width / 2 - v.x) / v.k - W / 2, (r.height / 2 - v.y) / v.k - 27];
     const op = { op: "add_node", kind, name, position };
-    if (["prompt", "database", "web"].includes(kind)) op.prompt = "무엇을 할지 적으세요";
+    if (["prompt", "database"].includes(kind)) op.prompt = "무엇을 할지 적으세요";
     if (kind === "route" || kind === "mux") { op.prompt = "어느 쪽인지 고른다"; op.ports = ["yes", "no"]; }
     if (kind === "function") op.python = "agents/main.py:run";
     if (kind === "tool") op.tool = "qnb_list_files(path = input)";
-    if (kind === "input") op.media = "text";
     // keep the positions the user sees so adding a node does not shuffle the others
     edit([{ op: "set_layout", positions: livePositions(o) }, op], { type: "node", name });
   }
@@ -346,7 +341,7 @@ window.QNBOrch = (() => {
       b.type = "button";
       b.onclick = () => {
         st.orch = "Main";
-        edit([{ op: "add_node", kind: "input", name: "question", media: "text" }]);
+        edit([{ op: "add_node", kind: "start", name: "question" }]);
       };
       els.errors.append(b);
     }
@@ -424,8 +419,8 @@ window.QNBOrch = (() => {
         star.textContent = "★";
       }
       const sub = svgEl("text", { x: 14, y: 39, class: "sub" }, ng);
-      sub.textContent = clipW(n.kind === "input" || n.kind === "output" ? `${n.kind} · ${n.executor}` : n.prompt || n.executor, 22);
-      if (n.kind !== "input") svgEl("circle", { cx: 0, cy: h / 2, r: 5, class: "port in" }, ng);
+      sub.textContent = clipW(n.prompt || n.executor, 22);
+      if (n.kind !== "start") svgEl("circle", { cx: 0, cy: h / 2, r: 5, class: "port in" }, ng);
       const ports = n.ports?.length ? n.ports : [null];
       ports.forEach((p, i) => {
         const cy = p ? (h * (i + 1)) / (ports.length + 1) : h / 2;
@@ -517,7 +512,7 @@ window.QNBOrch = (() => {
     const fill = () => {
       box.replaceChildren();
       const k = kind.value;
-      if (["prompt", "route", "mux", "database", "web"].includes(k)) {
+      if (["prompt", "route", "mux", "database"].includes(k)) {
         inputs.prompt = el("textarea");
         inputs.prompt.rows = 5;
         inputs.prompt.value = n.prompt ?? "";
@@ -538,16 +533,6 @@ window.QNBOrch = (() => {
       if (k === "tool") {
         inputs.tool = textInput(n.tool || "", "qnb_list_files(path = input)");
         box.append(field("MCP 도구 호출", inputs.tool));
-      }
-      if (k === "input") {
-        inputs.media = select(MEDIA.map((m) => [m, m]), n.media || "text");
-        inputs.file = textInput(n.default?.file || "", "/docs/a.pdf (선택)");
-        inputs.value = textInput(n.default && "value" in n.default ? JSON.stringify(n.default.value) : "", "JSON 기본값 (선택)");
-        box.append(field("종류", inputs.media), field("기본 파일", inputs.file), field("기본값", inputs.value));
-      }
-      if (k === "output") {
-        inputs.format = select(FORMATS.map((f) => [f, f]), n.format || "markdown");
-        box.append(field("사용자에게 보일 형식", inputs.format));
       }
     };
     kind.onchange = fill;
@@ -574,15 +559,6 @@ window.QNBOrch = (() => {
       if (inputs.ports) op.ports = inputs.ports.value.split(",").map((s) => s.trim()).filter(Boolean);
       if (inputs.python) op.python = inputs.python.value.trim();
       if (inputs.tool) op.tool = inputs.tool.value.trim();
-      if (inputs.media) op.media = inputs.media.value;
-      if (inputs.file) op.file = inputs.file.value.trim();
-      if (inputs.value) {
-        const raw = inputs.value.value.trim();
-        if (raw) {
-          try { op.value = JSON.parse(raw); } catch { op.value = raw; }
-        } else op.value = null;
-      }
-      if (inputs.format) op.format = inputs.format.value;
       const finalName = op.new_name || n.name;
       const ops = [op];
       for (const c of groupsBox ? groupsBox.querySelectorAll("input") : []) {

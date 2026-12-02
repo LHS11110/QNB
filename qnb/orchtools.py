@@ -144,18 +144,6 @@ def find(owner_id, name):
     return next((t for t in tools_for_owner(owner_id) if t["name"] == name), None)
 
 
-MEDIA_SCHEMA = {
-    "text": {"type": "string"},
-    "json": {},
-}
-
-
-def _input_schema(node):
-    if node.media in MEDIA_SCHEMA:
-        return dict(MEDIA_SCHEMA[node.media], description=f"입력 노드 {node.name} ({node.media})")
-    return {"description": f"입력 노드 {node.name} ({node.media}): 워크스페이스 파일 경로 또는 {{\"$media\", \"path\"}}"}
-
-
 def plan_lines(o, f):
     lines = []
     for s in orch.plan(o, f):
@@ -171,12 +159,12 @@ def plan_lines(o, f):
 
 PROTOCOL = (
     "실행 규칙:\n"
-    "1) 계획을 읽고 혼자 흉내 내지 말고, 반드시 도구를 mode=\"run\"으로 불러 실행을 시작하세요. 진행 상태는 서버가 관리합니다.\n"
+    "1) 실행할 플로의 도구를 mode=\"run\"으로 불러 실행을 시작하세요. 첫 응답의 plan에서 전체 순서와 담당자를 확인하세요. 실제로 수행할 단계는 서버가 steps로 전달합니다.\n"
     "2) 응답의 status가 \"waiting\"이면 steps의 각 단계를 instruction대로 직접 수행하고(입력은 step.input), 각 step의 "
     "example 형식에 결과를 채워 qnb_orchestration_step {run_id, results}로 보내세요. steps에 없는 노드는 수행하지 마세요: "
-    "function·tool·input·output 노드는 서버가 실행하고, 고르지 않은 출구 뒤의 노드는 건너뜁니다.\n"
+    "함수·도구의 arguments와 데이터베이스의 sql을 제출하면 서버가 실행하고, 고르지 않은 출구 뒤의 노드는 건너뜁니다.\n"
     "3) status가 \"done\"이 될 때까지 2)를 반복하세요. 단계 사이에 사용자에게 묻거나 멈추지 마세요(지시가 요구할 때만 예외).\n"
-    "4) 끝나면 display 항목을 사용자에게 그대로 보여 주세요. output이 최종 결과입니다. status가 \"error\"면 error를 알리세요.\n"
+    "4) 끝나면 output을 사용자에게 보여 주세요. status가 \"error\"면 error를 알리세요.\n"
     "도구 목록이 오래되어 이 도구가 없거나 계획이 파일과 다르면 qnb_orchestration_run {path, orchestration, flow, …}으로 "
     "최신 파일을 바로 실행하세요."
 )
@@ -190,11 +178,10 @@ def _definition(t):
             "name": t["name"], "title": f"{o.name}.{n.name}",
             "description": (f"오케스트레이션 {o.name}의 함수 노드 {n.name} = {n.executor_text()} ({t['path']}:{n.line}). "
                             "워크스페이스 VM에서 Python 함수를 실행하는 내장 도구입니다. 오케스트레이션을 실행하는 중에는 "
-                            "부르지 마세요: function 노드는 서버가 알아서 실행합니다. 함수만 따로 시험할 때 쓰세요."),
+                            "함수 인자를 qnb_orchestration_step의 arguments로 제출하세요. 함수만 따로 시험할 때 쓰세요."),
             "inputSchema": {"type": "object", "properties": {"input": {"description": "함수에 넘길 JSON 값"}}},
         }
     f = o.flows[t["flow"]]
-    nodes = [o.nodes[n] for n in f.nodes()]
     lines = [
         f"에이전트 오케스트레이션 {o.name}의 플로 {f.name}을 실행합니다 ({t['path']}:{f.line}).",
         "참고용 계획 (단계 번호가 같은 노드는 병렬, ★는 당신이 수행할 노드, ⎇는 고른 출구로만 이어짐):",
@@ -206,19 +193,11 @@ def _definition(t):
         "mode": {"type": "string", "enum": ["run", "plan"], "default": "run", "description": "run: 실행 · plan: 계획만"},
         "cache_prompt": {"type": "string", "description": "이 세션에서만 쓰고 버리는 프롬프트 (파일에 저장되지 않음)"},
     }
-    entries = [n for n in f.nodes() if not f.incoming(n) and o.nodes[n].kind != "input"]
+    entries = [n for n in f.nodes() if not f.incoming(n)]
     if entries:
         props["input"] = {"description": f"시작 노드({', '.join(entries)})에 들어갈 값"}
-    inputs = [n for n in nodes if n.kind == "input"]
-    required = []
-    if inputs:
-        props["inputs"] = {"type": "object", "description": "입력 노드 값 (기본값이 있는 노드는 생략 가능)",
-                           "properties": {n.name: _input_schema(n) for n in inputs},
-                           "required": [n.name for n in inputs if n.default is None]}
-        if any(n.default is None for n in inputs):
-            required.append("inputs")
     return {"name": t["name"], "title": f"{o.name}.{f.name}", "description": "\n".join(lines),
-            "inputSchema": {"type": "object", "properties": props, "required": required}}
+            "inputSchema": {"type": "object", "properties": props, "required": []}}
 
 
 # --------------------------------------------------------------------------- running
@@ -259,11 +238,12 @@ def call_flow_tool(workspace, actor, name, args, mcp_session_id, executor=None):
                         instructions={n: o.nodes[n].prompt for n in f.nodes() if o.nodes[n].prompt},
                         groups=[{"name": g.name, "members": g.members, "preprompt": g.preprompt} for g in o.groups.values()],
                         caches=[c.name for c in o.caches.values()]), False
-        inputs = dict(args.get("inputs") or {})
+        if "inputs" in args:
+            raise RequestError("시작 노드에 전달할 값은 input에 담으세요.")
         res = orchrun.start(workspace, actor, mcp_session_id, path=t["path"], line=t["line"], source=t["source"],
-                            orch_name=o.name, flow=f.name, value=args.get("input"), inputs=inputs,
-                            cache_prompt=args.get("cache_prompt"), executor=executor)
-        return dict(head, **res), res.get("status") == "error"
+                            orch_name=o.name, flow=f.name, value=args.get("input"),
+                            cache_prompt=args.get("cache_prompt"))
+        return dict(head, plan=orch.plan(o, f, detail=True), **res), res.get("status") == "error"
     finally:
         _STACK.reset(token)
 
@@ -295,20 +275,8 @@ def _node_from_op(o, op, name, base=None):
     if kind not in orch.NODE_KINDS:
         raise RequestError(f"노드 종류는 {', '.join(orch.NODE_KINDS)} 중 하나입니다.")
     get = lambda key, default=None: op[key] if key in op else default
-    if kind == "input":
-        media = get("media", base.media if base and base.kind == "input" else "text")
-        if "file" in op and op["file"]:
-            default = f' = file {json.dumps(op["file"], ensure_ascii=False)}'
-        elif "value" in op and op["value"] is not None:
-            default = f" = {json.dumps(op['value'], ensure_ascii=False)}"
-        elif ("file" in op or "value" in op) or not base or base.kind != "input" or not base.default:
-            default = ""
-        else:
-            d = base.default
-            default = f' = file {json.dumps(d["file"], ensure_ascii=False)}' if "file" in d else f" = {json.dumps(d['value'], ensure_ascii=False)}"
-        text = f"input {name} : {media}{default}"
-    elif kind == "output":
-        text = f"output {name} : {get('format', base.format if base and base.kind == 'output' else 'markdown')}"
+    if kind == "start":
+        text = f"start {name}"
     elif kind == "function":
         py = get("python", base.executor_text()[len("python "):] if base and base.python else None)
         if not py:
@@ -423,7 +391,7 @@ def apply_op(o, op):
                         continue
                 if a == new_name and not node.ports and p is not None:
                     p = None
-                if b == new_name and node.kind == "input":
+                if b == new_name and node.kind == "start":
                     dropped += 1
                     continue
                 if (a, p, b) not in kept:
@@ -582,16 +550,13 @@ OP_SCHEMA = {
         "name": {"type": "string", "description": "노드·플로·그룹·캐시 이름"},
         "new_name": {"type": "string"},
         "kind": {"type": "string", "enum": list(orch.NODE_KINDS),
-                 "description": "add_node/update_node: prompt·route·mux·database·web(당신이 수행), function(Python), "
-                                "tool(QNB MCP 도구), input, output"},
-        "prompt": {"type": "string", "description": "prompt·route·mux·database·web 노드의 지시"},
+                 "description": "add_node/update_node: prompt·route·mux·database(당신이 수행), function(Python), "
+                                "tool(QNB MCP 도구), start"},
+        "prompt": {"type": "string", "description": "prompt·route·mux·database 노드의 지시"},
         "ports": {"type": "array", "items": {"type": "string"}, "description": "route·mux의 출구 이름 (둘 이상)"},
         "python": {"type": "string", "description": "function 노드 또는 함수로 고르는 route: `파일.py:함수`"},
         "tool": {"type": "string", "description": "tool 노드: `qnb_도구(인자 = input, 인자2 = \"값\")`"},
-        "media": {"type": "string", "enum": list(orch.MEDIA), "description": "input 노드의 종류"},
-        "file": {"type": "string", "description": "input 노드 기본값·캐시 프롬프트의 워크스페이스 파일"},
-        "value": {"description": "input 노드의 기본값 (JSON)"},
-        "format": {"type": "string", "enum": list(orch.OUTPUT_FORMATS), "description": "output 노드 형식"},
+        "file": {"type": "string", "description": "캐시 프롬프트의 워크스페이스 파일"},
         "flow": {"type": "string", "description": "add_edge/remove_edge: 플로 이름 (없으면 add_edge가 만듦)"},
         "from": {"type": "string"}, "port": {"type": "string"}, "to": {"type": "string"},
         "edge": {"type": "string", "description": "연결을 한 줄로: `a -> b`, `triage.bug -> diagnose`"},
@@ -610,7 +575,7 @@ AUTHORING_TOOLS = [
         "name": "qnb_orchestrations",
         "description": (
             "에이전트 오케스트레이션 목록. 오케스트레이션은 .orch 파일의 노드 그래프이고, 각 플로가 MCP 도구 "
-            "`orch_<오케스트레이션>_<플로>`입니다. prompt·route·mux·database·web 노드는 당신이 수행하고 function·tool·"
+            "`orch_<오케스트레이션>_<플로>`입니다. prompt·route·mux·database 노드는 당신이 수행하고 function·tool·"
             "input·output은 서버가 합니다. path를 주면 그 .orch 파일을 지금 읽어 등록을 갱신하고 오류까지 돌려줍니다. "
             "실행은 orch_ 도구나 qnb_orchestration_run으로 합니다."),
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": ".orch 파일 경로"}}},
@@ -646,7 +611,6 @@ AUTHORING_TOOLS = [
                 "path": {"type": "string", "description": ".orch 파일 경로 (주면 최신 내용으로 다시 등록한 뒤 실행)"},
                 "orchestration": {"type": "string", "description": "오케스트레이션 이름"},
                 "flow": {"type": "string", "description": "플로 이름 (오케스트레이션에 플로가 하나면 생략 가능)"},
-                "inputs": {"type": "object", "description": "입력 노드 값 {노드 이름: 값}"},
                 "input": {"description": "들어오는 연결이 없는 시작 노드에 들어갈 값"},
                 "mode": {"type": "string", "enum": ["run", "plan"], "default": "run"},
                 "cache_prompt": {"type": "string", "description": "이 세션에서만 쓰고 버리는 프롬프트"},
@@ -658,17 +622,17 @@ AUTHORING_TOOLS = [
         "name": "qnb_orchestration_step",
         "description": (
             "진행 중인 오케스트레이션 실행에 당신이 수행한 단계의 결과를 보냅니다. 각 step의 example을 채워 보내면 됩니다: "
-            "{node, output} (prompt·web), {node, route} 또는 {node, route, output} (route·mux: 고른 출구), "
-            "{node, sql: [...]} (database: 전용 DB에서 한 트랜잭션으로 실행해 마지막 SELECT 결과가 출력). "
-            "응답은 다음 steps(status=waiting) 또는 display와 최종 output(status=done)입니다. waiting이면 계속 반복하세요. "
+            "{node, output} (prompt), {node, route} 또는 {node, route, output} (route·mux: 고른 출구), "
+            "{node, arguments} (함수·도구 호출 인자), {node, sql: [...]} (database: 전용 DB에서 한 트랜잭션으로 실행해 마지막 SELECT 결과가 출력). "
+            "응답은 다음 steps(status=waiting) 또는 최종 output(status=done)입니다. waiting이면 계속 반복하세요. "
             "결과 하나라도 형식이 틀리면 아무것도 반영되지 않고, 오류에 기다리는 단계와 보낼 형식이 나옵니다."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "results": {"type": "array", "items": {"type": "object", "properties": {
-                    "node": {"type": "string"}, "output": {}, "route": {"type": "string"},
-                    "sql": {"type": "array", "items": {"type": "string"}}}, "required": ["node"]}},
+                    "node": {"type": "string"}, "arguments": {}, "output": {}, "route": {"type": "string"},
+                    "sql": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}, "required": ["node"]}},
             },
             "required": ["run_id", "results"],
         },

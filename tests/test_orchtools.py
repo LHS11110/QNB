@@ -22,10 +22,10 @@ except ImportError:
 BRIEF = "\n".join([
     "# 헤더 주석은 그대로 남습니다",
     "orchestration Brief",
-    "  input dir : text",
+    "  start dir",
     "  tool ls = qnb_list_files(path = input)",
     '  prompt sum = "목록을 요약한다"',
-    "  output out : markdown",
+    '  prompt out = "최종 답변을 정리한다"',
     "",
     "  flow brief",
     "    dir -> ls -> sum -> out",
@@ -61,14 +61,14 @@ class EditSourceTests(unittest.TestCase):
 
     def test_a_new_block_and_a_new_flow_are_created_on_demand(self):
         src, o, _ = edit("", "Fresh",
-                         {"op": "add_node", "kind": "input", "name": "q", "media": "text"},
+                         {"op": "add_node", "kind": "start", "name": "q", "media": "text"},
                          {"op": "add_node", "kind": "prompt", "name": "a", "prompt": "답"},
                          {"op": "add_edge", "flow": "ask", "edge": "q -> a"})
-        self.assertEqual(src, 'orchestration Fresh\n  input q : text\n  prompt a = "답"\n\n  flow ask\n    q -> a\n')
+        self.assertEqual(src, 'orchestration Fresh\n  start q\n  prompt a = "답"\n\n  flow ask\n    q -> a\n')
 
     def test_invalid_results_change_nothing(self):
         for ops, needle in [
-            ([{"op": "add_edge", "flow": "brief", "edge": "out -> dir"}], "입력"),
+            ([{"op": "add_edge", "flow": "brief", "edge": "out -> dir"}], "시작"),
             ([{"op": "add_edge", "flow": "brief", "edge": "sum -> ls"}], "순환"),
             ([{"op": "add_edge", "flow": "brief", "edge": "ls.yes -> sum"}], "출구"),
             ([{"op": "add_node", "kind": "prompt", "name": "ls", "prompt": "x"}], "이미 쓰인"),
@@ -113,8 +113,6 @@ class EditSourceTests(unittest.TestCase):
         self.assertIn("  route triage = python agents/t.py:pick -> bug, idea", src)
         src, o, _ = edit(SUPPORT, "Support", {"op": "update_node", "name": "triage", "ports": ["bug", "idea", "spam"]})
         self.assertEqual(o.nodes["triage"].ports, ["bug", "idea", "spam"])
-        src, o, _ = edit(SUPPORT, "Support", {"op": "update_node", "name": "ticket", "media": "image", "file": "/a.png"})
-        self.assertIn('  input ticket : image = file "/a.png"', src)
 
     def test_groups_and_caches(self):
         src, o, _ = edit(SUPPORT, "Support",
@@ -182,7 +180,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual({t["tool"] for t in out["tools"]}, {"orch_Brief_brief"})
         tool = self.tools()["orch_Brief_brief"]
         self.assertIn("★prompt sum", tool["description"])
-        self.assertEqual(tool["inputSchema"]["required"], ["inputs"])
+        self.assertEqual(tool["inputSchema"]["required"], [])
 
         out, err = self.call("qnb_orchestration_edit", {"path": "/brief.orch", "orchestration": "Brief", "operations": [
             {"op": "add_node", "kind": "function", "name": "fmt", "python": "agents/f.py:fmt"},

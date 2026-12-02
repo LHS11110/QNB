@@ -1,15 +1,13 @@
 # 고객 문의 처리: CLI 에이전트가 MCP 도구 orch_Support_handle을 불러 이 그래프대로 수행합니다.
-# ★ prompt · route · mux · database · web 노드는 에이전트가 직접 하고, function · tool · input · output은 서버가 합니다.
 orchestration Support
   cache tone = "답은 존댓말로, 세 문장 이내로 쓴다"
-  input ticket : text
+  start ticket
   route triage = "문의가 버그 신고인지 기능 제안인지 고른다" -> bug, idea
   prompt diagnose = "버그의 원인 후보를 근거와 함께 정리한다"
-  web research = "비슷한 기능을 제공하는 사례를 찾아 요약한다"
+  prompt research = "비슷한 기능을 제공하는 사례를 찾아 요약한다"
   database log = "제안을 suggestions 테이블(id, body, created_at)에 저장한다"
   prompt pitch = "사례와 저장 결과를 바탕으로 답변을 쓴다"
   function sign = python agents/support.py:sign
-  output show : markdown
   # 원인을 단정하지 않도록 두 노드에 같은 프리 프롬프트를 붙입니다.
   group Careful { diagnose, pitch } = "확실하지 않은 내용은 추측이라고 밝힌다"
 
@@ -18,4 +16,3 @@ orchestration Support
     triage.bug -> diagnose -> sign
     triage.idea -> research, log
     research, log -> pitch -> sign
-    sign -> show

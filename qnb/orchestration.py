@@ -1,34 +1,8 @@
 """Agent orchestrations as plain node graphs (``.orch`` files) that the CLI agent carries out.
 
-A file holds one or more ``orchestration`` blocks. A block declares nodes and then flows — directed
-acyclic graphs of those nodes written as connections::
-
-    # 고객 문의 처리
-    orchestration Support
-      cache tone = "답은 한국어로, 세 문장 이내로 쓴다."
-      input ticket : text
-      route triage = "버그 신고인지 기능 제안인지 고른다" -> bug, idea
-      prompt diagnose = "재현 절차와 원인 후보를 정리한다"
-      web research = "비슷한 기능 사례를 찾는다"
-      database log = "ideas 테이블에 저장하고 비슷한 제안 수를 센다"
-      prompt pitch = "조사와 기록을 근거로 답한다"
-      function sign = python agents/support.py:sign
-      output show : markdown
-      group Careful { diagnose, pitch } = "근거 없이 단정하지 않는다"
-
-      flow handle
-        ticket -> triage
-        triage.bug -> diagnose -> sign
-        triage.idea -> research, log
-        research, log -> pitch -> sign
-        sign -> show
-
-Node kinds: ``prompt`` · ``route`` · ``mux`` · ``database`` · ``web`` are performed by the CLI agent
-(QNB never calls a model); ``function`` (workspace Python), ``tool`` (a QNB MCP tool), ``input`` and
-``output`` are done by the server. A node runs once every incoming connection has resolved; its input
-is the one incoming value, or ``{source: value}`` when several arrive. ``route`` / ``mux`` pick one of
-their named outputs (``triage.bug``); connections from the other outputs are skipped, and so is a node
-none of whose inputs arrived.
+A start node passes the optional flow input onward. Every other node yields a step to the
+CLI. Submitting a step resolves its value, runs its bound function, tool or SQL if needed,
+and makes downstream nodes on the selected branches ready.
 """
 from __future__ import annotations
 
@@ -38,17 +12,15 @@ import re
 
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 _IDENT_RE = re.compile(rf"^{IDENT}$")
-AGENT_KINDS = ("prompt", "route", "mux", "database", "web")
-SERVER_KINDS = ("function", "tool", "input", "output")
+AGENT_KINDS = ("prompt", "route", "mux", "database", "function", "tool")
+SERVER_KINDS = ("start",)
 NODE_KINDS = AGENT_KINDS + SERVER_KINDS
-MEDIA = ("text", "image", "audio", "pdf", "csv", "file", "json")
-OUTPUT_FORMATS = ("text", "markdown", "json", "image", "audio", "pdf", "csv", "file")
 RESERVED = set(NODE_KINDS) | {"orchestration", "flow", "group", "cache", "layout", "python", "file", "input"}
-EXCLUDED_TOOLS = {"qnb_editor_wait_for_change"}
+EXCLUDED_TOOLS = {"qnb_editor_wait_for_change", "qnb_orchestration_step"}
 MAX_VALUE_BYTES = 1 << 20
 PREVIEW_CHARS = 600
-GLYPH = {"prompt": "✎", "route": "⎇", "mux": "⋈", "database": "⛁", "web": "🌐", "function": "ƒ", "tool": "⚙",
-         "input": "⇥", "output": "⇤"}
+GLYPH = {"prompt": "✎", "route": "⎇", "mux": "⋈", "database": "⛁", "function": "ƒ", "tool": "⚙",
+         "start": "⇥"}
 
 
 class OrchestrationError(ValueError):
@@ -66,27 +38,18 @@ class Node:
         self.ports = list(fields.get("ports", []))    # route / mux outputs
         self.python = fields.get("python")            # {"path", "function"} for function / route
         self.tool = fields.get("tool")                # {"tool", "args"} for tool
-        self.media = fields.get("media", "json")      # input
-        self.default = fields.get("default")          # input: {"file"} | {"value"} | None
-        self.format = fields.get("format", "markdown")  # output
         self.raw = fields.get("raw")                  # declaration text, kept until the node is edited
 
     @property
     def by_agent(self):
-        """Performed by the CLI agent (a route decided by a Python function is done by the server)."""
-        return self.kind in AGENT_KINDS and not (self.kind == "route" and self.python)
+        """Requires a CLI submission before the server can advance."""
+        return self.kind in AGENT_KINDS
 
     def body(self):
         """The declaration after ``kind name``."""
         k = self.kind
-        if k == "input":
-            text = f" : {self.media}"
-            if self.default:
-                text += f" = file {_q(self.default['file'])}" if "file" in self.default else \
-                    f" = {json.dumps(self.default['value'], ensure_ascii=False)}"
-            return text
-        if k == "output":
-            return f" : {self.format}"
+        if k == "start":
+            return ""
         if k == "function":
             return f" = python {self.python['path'].lstrip('/')}:{self.python['function']}"
         if k == "tool":
@@ -104,12 +67,8 @@ class Node:
             return f"python {self.python['path'].lstrip('/')}:{self.python['function']}"
         if self.kind == "tool":
             return self.tool["text"]
-        if self.kind == "input":
-            if not self.default:
-                return "(호출 때 입력)"
-            return f"file {self.default['file']}" if "file" in self.default else json.dumps(self.default["value"], ensure_ascii=False)
-        if self.kind == "output":
-            return self.format
+        if self.kind == "start":
+            return "시작"
         return self.prompt
 
     def to_json(self, orch):
@@ -124,12 +83,6 @@ class Node:
             out["python"] = f"{self.python['path'].lstrip('/')}:{self.python['function']}"
         if self.kind == "tool":
             out["tool"] = self.tool["text"]
-        if self.kind == "input":
-            out["media"] = self.media
-            if self.default:
-                out["default"] = self.default
-        if self.kind == "output":
-            out["format"] = self.format
         return out
 
 
@@ -256,8 +209,8 @@ class Orchestration:
                         raise OrchestrationError(f"`{a}`에는 출구 `{port}`가 없습니다 ({', '.join(src.ports)}).", f.line)
                 elif port is not None:
                     raise OrchestrationError(f"`{a}.{port}`: 출구는 route·mux 노드에만 있습니다.", f.line)
-                if dst.kind == "input":
-                    raise OrchestrationError(f"입력 노드 `{b}`로 들어가는 연결은 만들 수 없습니다.", f.line)
+                if dst.kind == "start":
+                    raise OrchestrationError(f"시작 노드 `{b}`로 들어가는 연결은 만들 수 없습니다.", f.line)
                 if a == b:
                     raise OrchestrationError(f"`{a}`가 자기 자신으로 이어집니다.", f.line)
             topo(f)
@@ -386,21 +339,12 @@ def parse_node(kind, rest, line, raw=None):
     if not m:
         raise OrchestrationError(f"`{kind} <이름> …` 형식으로 쓰세요.", line)
     name, tail = m.group(1), m.group(2).strip()
-    if kind == "input":
-        m2 = re.match(r"^(?::\s*([a-z]+))?\s*(?:=\s*(.+))?$", tail)
-        if not m2:
-            raise OrchestrationError("`input 이름 : text|image|audio|pdf|csv|file|json [= 기본값]` 형식으로 쓰세요.", line)
-        media = m2.group(1) or "json"
-        if media not in MEDIA:
-            raise OrchestrationError(f"입력 종류는 {', '.join(MEDIA)} 중 하나입니다.", line)
-        default = _source(m2.group(2), line, "입력 노드") if m2.group(2) else None
-        return Node("input", name, line, media=media, default=default, raw=raw)
-    if kind == "output":
-        m2 = re.match(r"^(?::\s*([a-z]+))?$", tail)
-        fmt = (m2.group(1) if m2 else None) or "markdown"
-        if not m2 or fmt not in OUTPUT_FORMATS:
-            raise OrchestrationError(f"`output 이름 [: {'|'.join(OUTPUT_FORMATS)}]` 형식으로 쓰세요.", line)
-        return Node("output", name, line, format=fmt, raw=raw)
+    if kind not in NODE_KINDS:
+        raise OrchestrationError(f"지원하지 않는 노드 종류: {kind}", line)
+    if kind == "start":
+        if tail:
+            raise OrchestrationError("시작 노드는 `start 이름`으로 선언하세요.", line)
+        return Node(kind, name, line, raw=raw)
     if not tail.startswith("="):
         raise OrchestrationError(f"`{kind} {name} = …` 형식으로 쓰세요.", line)
     body = tail[1:].strip()
@@ -513,6 +457,11 @@ def parse_block(line, header, body):
                         pass
             continue
         name = (re.match(rf"^({IDENT})", rest) or [None, ""])[1]
+        if word in ("input", "web", "output"):
+            migration = {"input": "시작점은 `start 이름`으로 선언하고 실행 시 input을 전달하세요.",
+                         "web": "기존 지시를 prompt 노드에 옮기세요.",
+                         "output": "출력 선언을 제거하고 마지막 작업 노드에서 연결을 끝내세요."}
+            raise OrchestrationError(f"`{word}` 노드는 제거되었습니다. {migration[word]}", at)
         if word in NODE_KINDS or word in ("flow", "group", "cache"):
             if not name:
                 raise OrchestrationError(f"`{word}` 뒤에 이름이 필요합니다.", at)
@@ -691,7 +640,7 @@ class Executor:
         self.call_tool, self.call_python = call_tool, call_python
         self.close = lambda: None
 
-    def run(self, node, value):
+    def run(self, node, value, *, bound=False):
         if node.python:
             if self.call_python is None:
                 raise OrchestrationError("이 환경에서는 워크스페이스 Python 함수를 실행할 수 없습니다.")
@@ -702,7 +651,7 @@ class Executor:
             ex = node.tool
             if ex["tool"] in EXCLUDED_TOOLS:
                 raise OrchestrationError(f"`{ex['tool']}`은 기다리는 도구라 오케스트레이션에서 쓸 수 없습니다.")
-            if ex["args"] is None:
+            if bound or ex["args"] is None:
                 if not isinstance(value, dict):
                     raise OrchestrationError("인자를 지정하지 않은 도구에는 JSON 객체가 들어와야 합니다.")
                 args = value
