@@ -265,6 +265,165 @@ class StepperTests(unittest.TestCase):
         self.assertEqual(stepper.rust_type("std::collections::hash::map::HashMap<&str, i32, "
                                            "std::collections::hash::map::RandomState>"), "HashMap<&str, i32>")
 
+    def test_rust_ownership_moves_returns_borrows_and_drops(self):
+        """make() builds a Vec and returns it into `a`, `let b = a` moves it, peek(&b) borrows it,
+        total(b) takes it and drops it when it returns; `s` is reassigned (old String dropped)."""
+        code = ("fn make() -> Vec<i32> {\n    let v = vec![1];\n    v\n}\n"          # 1-4
+                "fn peek(r: &Vec<i32>) {\n    let first = &r[0];\n}\n"                # 5-7
+                "fn total(items: Vec<i32>) {\n}\n"                                    # 8-9
+                "fn main() {\n    let a = make();\n    let b = a;\n    peek(&b);\n"   # 10-13
+                "    total(b);\n    let mut s = String::new();\n    s = String::from(\"x\");\n}\n")  # 14-17
+
+        def own(kind, decl, addr=None, storage=None, target=None):
+            rec = {"k": kind, "d": decl}
+            if addr:
+                rec["a"] = addr
+            if storage:
+                rec["s"], rec["z"] = storage, 24
+            if target:
+                rec["t"] = target
+            return rec
+
+        def frame(func, line, owns):
+            return {"func": func, "line": line, "locals": {name: {"kind": "repr", "type": "Vec<i32>", "text": "…"} for name in owns},
+                    "own": owns}
+
+        def at(event, line, func, *frames):
+            return {"event": event, "line": line, "func": func, "out": 0, "stack": list(frames), "heap": {}}
+
+        main = lambda line, **owns: frame("main", line, owns)
+        trace = [
+            at("call", 11, "main", main(11)),
+            at("call", 2, "make", main(11), frame("make", 2, {})),
+            at("line", 3, "make", main(11), frame("make", 3, {"v": own("own", 2, "0x1000")})),
+            at("return", 3, "make", main(11), frame("make", 3, {"v": own("own", 2, "0x1000")})),
+            at("line", 13, "main", main(13, a=own("own", 11, "0x1000", "0x7f00"), b=own("own", 12, "0x1000", "0x7f40"))),
+            at("call", 6, "peek", main(13, a=own("own", 11, "0x1000", "0x7f00"), b=own("own", 12, "0x1000", "0x7f40")),
+               frame("peek", 6, {"r": own("ref", 5, target="0x7f40")})),
+            at("line", 7, "peek", main(13, a=own("own", 11, "0x1000", "0x7f00"), b=own("own", 12, "0x1000", "0x7f40")),
+               frame("peek", 7, {"r": own("ref", 5, target="0x7f40"), "first": own("ref", 6, target="0x1004")})),
+            at("call", 9, "total", main(14, a=own("own", 11, "0x1000"), b=own("own", 12, "0x1000")),
+               frame("total", 9, {"items": own("own", 8, "0x1000")})),
+            at("line", 15, "main", main(15, a=own("own", 11, "0x1000"), b=own("own", 12, "0x1000"))),
+            at("line", 16, "main", main(16, a=own("own", 11, "0x1000"), b=own("own", 12, "0x1000"), s=own("own", 15, "0x2000"))),
+            at("line", 17, "main", main(17, a=own("own", 11, "0x1000"), b=own("own", 12, "0x1000"), s=own("own", 15, "0x3000"))),
+        ]
+        viz = stepper.build_result({"exitCode": 0, "stdout": "", "trace": trace}, code, "/m/main.rs", "rust")["visualization"]
+        steps = viz["steps"]
+        paths = {a["id"]: [(e["step"], e["kind"], e["text"]) for e in a["path"]] for a in viz["ownership"]}
+        self.assertEqual(paths[1], [
+            (2, "create", "make::v가 소유 (Vec<i32>)"),
+            (4, "return", "make::v → main::a 반환으로 이동"),
+            (4, "move", "main::a → main::b 이동"),
+            (5, "borrow", "peek::r = &main::b"),
+            (6, "borrow", "peek::first = &main::b의 힙 데이터 (peek::r 경유)"),
+            (7, "move", "main::b → total::items 이동"),
+            (8, "drop", "total::items 해제 (함수 종료)"),
+        ])
+        self.assertEqual([e[1:] for e in paths[2]], [("create", "main::s가 소유 (Vec<i32>)"), ("drop", "main::s 해제 (덮어쓰기)")])
+        self.assertEqual(paths[3][0][1], "create")
+        state = lambda i, f, name: steps[i]["stack"][f]["ownState"][name]
+        self.assertEqual(state(4, 0, "a"), {"state": "moved", "to": "main::b", "alloc": 1})
+        self.assertEqual(state(4, 0, "b"), {"state": "owner", "alloc": 1})
+        self.assertEqual(state(5, 1, "r"), {"state": "borrow", "of": "main::b", "alloc": 1})
+        self.assertEqual(state(7, 0, "b")["to"], "total::items")
+        self.assertEqual(state(7, 1, "items"), {"state": "owner", "alloc": 1})
+        self.assertTrue(any(c["kind"] == "own-move" for c in steps[7]["changes"]))
+        self.assertNotIn("own", steps[4]["stack"][0])  # raw driver records are not sent to the browser
+
+    def test_rust_ownership_rc_shares_and_explicit_moves(self):
+        code = ("use std::rc::Rc;\nfn main() {\n    let a = Rc::new(1);\n    let b = Rc::clone(&a);\n"
+                "    drop(b);\n    let mut list = Vec::new();\n    let s = String::new();\n    list.push(s);\n}\n")
+        rc = lambda decl, n: {"k": "rc", "d": decl, "a": "0x500", "n": n}
+        own = lambda decl, addr: {"k": "own", "d": decl, "a": addr}
+
+        def at(line, code_owns):
+            return {"event": "line", "line": line, "func": "main", "out": 0, "heap": {},
+                    "stack": [{"func": "main", "line": line, "locals": {k: {"kind": "prim", "type": "int", "value": 0} for k in code_owns},
+                               "own": code_owns}]}
+
+        trace = [at(3, {}), at(4, {"a": rc(3, 1)}), at(5, {"a": rc(3, 2), "b": rc(4, 2)}),
+                 at(6, {"a": rc(3, 1), "b": rc(4, 1)}), at(7, {"a": rc(3, 1), "b": rc(4, 1), "list": own(6, "0x900")}),
+                 at(8, {"a": rc(3, 1), "b": rc(4, 1), "list": own(6, "0x900"), "s": own(7, "0x700")}),
+                 at(9, {"a": rc(3, 1), "b": rc(4, 1), "list": own(6, "0x900"), "s": own(7, "0x700")})]
+        viz = stepper.build_result({"exitCode": 0, "stdout": "", "trace": trace}, code, "/m/main.rs", "rust")["visualization"]
+        shared = viz["ownership"][0]
+        self.assertTrue(shared["shared"])
+        self.assertEqual([e["kind"] for e in shared["path"]], ["create", "share", "unshare"])
+        self.assertIn("drop()", shared["path"][-1]["text"])
+        last = viz["steps"][-1]["stack"][0]["ownState"]
+        self.assertEqual(last["b"]["state"], "moved")
+        self.assertEqual(last["s"], {"state": "moved", "to": "main::list", "alloc": 3})
+        string = viz["ownership"][2]
+        self.assertEqual(string["path"][-1]["text"], "main::s → main::list 안으로 이동")
+        self.assertEqual(stepper._explicit_moves("for w in words {"), {"words": "<for 반복자>"})
+        self.assertEqual(stepper._explicit_moves("map.insert(k, v); drop(x); // drop(y)"), {"x": None, "k": "map", "v": "map"})
+        self.assertEqual(stepper._explicit_moves("v.push(&s);"), {})
+        self.assertEqual(stepper._borrow_source("    let first = &v[1];", "first"), "v")
+        self.assertEqual(stepper._borrow_source("    for x in &mut items {", "x"), "items")
+        self.assertEqual(stepper._borrow_source("    while let Some(node) = cur {", "node"), "cur")
+        self.assertIsNone(stepper._borrow_source("    let n = 3;", "n"))
+
+    def test_rust_function_entry_validation_and_result(self):
+        code = "struct S;\nimpl S {\n    fn grow(&mut self, n: usize) -> usize {\n        n\n    }\n}\nfn main() {}\n"
+        spec = stepper._entry_spec({"name": "grow", "line": 3, "implType": "S", "self": " S ", "args": [["n", " 4 "]]}, code)
+        self.assertEqual(spec, {"name": "grow", "line": 3, "implType": "S", "self": "S", "args": [["n", "4"]]})
+        self.assertEqual(stepper._entry_label(spec), "(S).grow(n = 4)")
+        for bad, message in (
+            ({"name": "main", "line": 7}, "이름"),
+            ({"name": "grow", "line": 1}, "찾지 못했습니다"),
+            ({"name": "grow", "line": 3, "args": [["n", ""]]}, "값을 입력"),
+            ({"name": "grow", "line": 3, "args": [["n", "1\n}"]]}, "한 줄"),
+            ({"name": "grow", "line": 3, "implType": "S; fn x()"}, "타입"),
+            ({"name": "grow", "line": 3, "args": [["n", "1"]] * 40}, "까지"),
+        ):
+            with self.assertRaises(RequestError) as caught:
+                stepper._entry_spec(bad, code)
+            self.assertIn(message, str(caught.exception))
+        with self.assertRaises(RequestError):
+            stepper.trace(1, "/a/main.cpp", "int main(){}", "cpp", entry={"name": "f", "line": 1})
+
+        trace = [{"event": "call", "line": 4, "func": "S::grow", "out": 0, "heap": {},
+                  "stack": [{"func": "S::grow", "line": 4, "locals": {}}]},
+                 {"event": "return", "line": 4, "func": "S::grow", "out": 0, "heap": {},
+                  "stack": [{"func": "S::grow", "line": 4, "locals": {}}]}]
+        result = stepper.build_result({"exitCode": 0, "stdout": "", "trace": trace, "ret": "4"}, code, "/m/main.rs", "rust",
+                                      entry_spec=spec)
+        viz = result["visualization"]
+        self.assertEqual(viz["entry"], {"name": "grow", "line": 3, "label": "(S).grow(n = 4)", "returnValue": "4"})
+        self.assertEqual(viz["steps"][-1]["returnValue"], "4")
+        self.assertEqual(result["outputs"][0]["text"], "▶ 함수 디버깅: (S).grow(n = 4)\n")
+        self.assertEqual(result["outputs"][-1]["text"], "↩ 반환값: 4\n")
+        # a compile error in the generated argument line points at the function and names the parameter
+        stderr = "error[E0308]: mismatched types\n --> /m/main.rs:11:22\n  |\n"
+        failed = stepper.build_result({"exitCode": 1, "note": "compile", "stdout": "", "trace": [], "stderr": stderr,
+                                       "harness": {"lines": {"11": "n"}}}, code, "/m/main.rs", "rust", entry_spec=spec)
+        error = failed["visualization"]["compileErrors"][0]
+        self.assertEqual((error["line"], error["message"]), (3, "매개변수 n 값: [E0308] mismatched types"))
+
+    def test_rust_function_harness_is_generated_beside_the_user_code(self):
+        runner = stepper.RUNNER % {"cfg": "''"}
+        helpers = runner[runner.index("USER_MAIN = "):runner.index("def has_main_fn(")]
+        with tempfile.TemporaryDirectory() as stage:
+            os.makedirs(os.path.join(stage, "geo"))
+            main_src = "mod geo;\n\npub fn main() {\n    geo::run();\n}"
+            geo_src = "pub fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n"
+            Path(stage, "main.rs").write_text(main_src)
+            Path(stage, "geo", "mod.rs").write_text(geo_src)
+            scope = {"os": os, "re": __import__("re"), "stage": stage, "result": {}, "cfg": {"filePath": "/p/geo/mod.rs"}}
+            exec(helpers, scope)
+            entry = {"name": "area", "line": 1, "implType": None, "self": None, "args": [["w", "3"], ["h", "4"]]}
+            hide = scope["add_function_harness"](entry, "geo/mod.rs", "main.rs")
+            self.assertEqual(hide, {"geo/mod.rs": 3, "main.rs": 5})
+            geo = Path(stage, "geo", "mod.rs").read_text()
+            root = Path(stage, "main.rs").read_text()
+            self.assertTrue(geo.startswith(geo_src))
+            self.assertIn("    let __qnb_arg0 = 3;\n    let __qnb_arg1 = 4;\n    let __qnb_ret = area(__qnb_arg0, __qnb_arg1);", geo)
+            self.assertIn("pub fn __qnb_user_main() {", root)
+            self.assertTrue(root.endswith("fn main() { crate::geo::__qnb_entry(); }\n"))
+            self.assertEqual(len(root.splitlines()), 6)  # user lines keep their numbers
+            self.assertEqual(scope["result"]["harness"]["lines"], {"6": "w", "7": "h", "8": "call"})
+
     def test_rust_compile_errors_are_parsed(self):
         stderr = ("error[E0308]: mismatched types\n --> /demo/rs/main.rs:3:18\n  |\n3 |     let x: i32 = \"a\";\n"
                   "  |            ---   ^^^ expected `i32`, found `&str`\n\nerror: aborting due to previous error\n")
@@ -300,6 +459,30 @@ class StepperTests(unittest.TestCase):
         self.assertEqual(dict(tail["fields"])["next"]["text"], "None")
         returns = [s for s in viz["steps"] if s["event"] == "return" and s["func"] == "total"]
         self.assertEqual(returns[0]["returnValue"], "3")
+
+    @unittest.skipUnless(HAS_RUST_GDB, "rustc and gdb are required")
+    def test_rust_function_entry_and_ownership_end_to_end(self):
+        code = ("fn longest(words: Vec<String>, min: usize) -> Option<String> {\n"
+                "    let mut best: Option<String> = None;\n"
+                "    for w in words {\n"
+                "        if w.len() >= min && best.as_ref().map_or(true, |b| w.len() > b.len()) {\n"
+                "            best = Some(w);\n"
+                "        }\n"
+                "    }\n"
+                "    best\n"
+                "}\n\nfn main() {\n    println!(\"not run\");\n}\n")
+        entry = {"name": "longest", "line": 1,
+                 "args": [["words", 'vec![String::from("ab"), String::from("abcd")]'], ["min", "2"]]}
+        with patch.object(runtime, "vm", run_locally):
+            result = stepper.trace(1, "/demo/rs/main.rs", code, "rust", entry=entry)
+        viz = result["visualization"]
+        self.assertEqual(result["exitCode"], 0)
+        self.assertEqual(viz["entry"]["returnValue"], 'Some("abcd")')
+        self.assertEqual({s["func"] for s in viz["steps"]}, {"longest"})  # the harness stays hidden
+        self.assertNotIn("not run", "".join(o["text"] for o in result["outputs"]))
+        texts = [e["text"] for a in viz["ownership"] for e in a["path"]]
+        self.assertIn("longest::words → for 반복자 안으로 이동", texts)
+        self.assertIn("longest::w → longest::best 이동", texts)
 
     @unittest.skipUnless(HAS_JDK, "javac and java are required")
     def test_jdi_trace_recursion_and_exception(self):

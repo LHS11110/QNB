@@ -107,6 +107,70 @@ class ChannelHubTests(unittest.TestCase):
         self.hub.leave_voice(1, b)
         self.assertEqual(self.hub.relay_voice(1, a, b"\x01" * 640), 0)
 
+    def test_screen_share_goes_only_to_viewers_in_the_same_voice_channel(self):
+        a = self.hub.connect(1, self.owner)
+        b = self.hub.connect(1, self.guest)
+        c = self.hub.connect(1, self.other)
+        with self.assertRaises(RequestError):
+            self.hub.start_screen(1, a)  # not in a voice channel yet
+        self.hub.join_voice(1, a, "voice")
+        self.hub.join_voice(1, b, "voice")
+        self.hub.join_voice(1, c, "voice")
+        started = self.hub.start_screen(1, a)
+        sharing = {m["nickname"]: m["sharing"] for m in self.hub.members(1)}
+        self.assertEqual(sharing, {"owner": True, "guest": False, "other": False})
+        drain(a), drain(b), drain(c)
+
+        # nobody watches yet: frames go nowhere
+        self.assertEqual(self.hub.relay_screen(1, a, b"frame-0"), 0)
+        watched = self.hub.watch_screen(1, b, a.session_id)
+        self.assertEqual(watched["slot"], started["slot"])
+        self.assertIn({"type": "screen_keyframe"}, drain(a))  # the sharer is asked for a keyframe
+        self.assertEqual(self.hub.relay_screen(1, a, b"frame-1"), 1)
+        packets = [p for p in drain(b) if isinstance(p, bytes)]
+        self.assertEqual(packets, [struct.pack(">HH", channels.SCREEN_SLOT, started["slot"]) + b"frame-1"])
+        self.assertEqual([p for p in drain(c) if isinstance(p, bytes)], [])
+
+        # viewers outside the channel, self-watching and non-sharers are refused
+        with self.assertRaises(RequestError):
+            self.hub.watch_screen(1, a, a.session_id)
+        with self.assertRaises(RequestError):
+            self.hub.watch_screen(1, a, b.session_id)
+        second = self.hub.create_channel(1, "회의실", "voice")
+        self.hub.join_voice(1, c, second["id"])
+        with self.assertRaises(RequestError):
+            self.hub.watch_screen(1, c, a.session_id)
+        self.assertEqual(self.hub.relay_screen(1, b, b"not sharing"), 0)
+        self.assertEqual(self.hub.relay_screen(1, a, b"x" * (channels.SCREEN_FRAME_MAX + 1)), 0)
+
+        # a stuck viewer skips frames instead of buffering video without limit
+        for _ in range(channels.SCREEN_VIEWER_BACKLOG + 5):
+            self.hub.relay_screen(1, a, b"f")
+        self.assertLessEqual(b.out.qsize(), channels.SCREEN_VIEWER_BACKLOG + 1)
+        drain(b)
+
+        # ending the share (or leaving the voice channel) tells the viewers
+        self.hub.leave_voice(1, a)
+        self.assertIn({"type": "screen_ended", "session": a.session_id}, drain(b))
+        self.assertIsNone(next(m for m in self.hub.members(1) if m["nickname"] == "guest")["watching"])
+        self.assertEqual(self.hub.relay_screen(1, a, b"after"), 0)
+
+    def test_screen_share_bandwidth_cap(self):
+        a = self.hub.connect(1, self.owner)
+        b = self.hub.connect(1, self.guest)
+        self.hub.join_voice(1, a, "voice")
+        self.hub.join_voice(1, b, "voice")
+        self.hub.start_screen(1, a)
+        self.hub.watch_screen(1, b, a.session_id)
+        chunk = b"x" * (512 * 1024)
+        sent = 0
+        for _ in range(12):
+            sent += self.hub.relay_screen(1, a, chunk)
+            drain(b)
+        self.assertEqual(sent, channels.SCREEN_BYTES_PER_SECOND // len(chunk))
+        self.hub.stop_screen(1, a)
+        self.assertFalse(any(m["sharing"] for m in self.hub.members(1)))
+
     def test_voice_rate_limit_and_presence(self):
         a = self.hub.connect(1, self.owner)
         b = self.hub.connect(1, self.guest)

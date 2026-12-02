@@ -1377,7 +1377,7 @@ window.QNBVisualizer = (() => {
   function switchPane(pane) {
     activePane = pane;
     if (!studioOpen) setStudioVisible(true);
-    for (const key of ["lean", "python", "category", "project", "plot"]) {
+    for (const key of ["lean", "python", "category", "project", "branch", "plot"]) {
       $("viz-tab-" + key)?.classList.toggle("active", key === pane);
       $("viz-tab-" + key)?.setAttribute("aria-selected", String(key === pane));
       const box = $("viz-pane-" + key);
@@ -1387,6 +1387,8 @@ window.QNBVisualizer = (() => {
       setTimeout(() => drawCategoryCanvas(), 20);
     }
     if (pane === "plot") setTimeout(() => window.QNBPlot?.redraw(), 20);
+    if (pane === "branch") window.QNBBranch?.shown();
+    else window.QNBBranch?.hidden();
     if (pane === "python") setTimeout(() => structView?.draw(), 20);
     if (pane === "project") {
       if (!projectData) analyzeProject();
@@ -1896,6 +1898,11 @@ window.QNBVisualizer = (() => {
       top.append(el("span", `반환값: ${step.returnValue}`, "viz-return-pill"));
     }
     const explainChildren = [top];
+    if (pyViz.entry?.label) {
+      const entry = el("div", undefined, "viz-entry-call");
+      entry.append(el("span", "함수 디버깅", "viz-entry-tag"), el("code", pyViz.entry.label));
+      explainChildren.push(entry);
+    }
     if (step.code) explainChildren.push(el("pre", step.code, "viz-step-code"));
     explainChildren.push(el("p", step.explain, "viz-step-hint" + (step.error ? " error" : "")));
     if (Array.isArray(step.changes) && step.changes.length) {
@@ -1942,9 +1949,11 @@ window.QNBVisualizer = (() => {
             const prevTxt = prevVal ? formatValueSummary(prevVal, prevStep?.heap) : null;
             const curTxt = formatValueSummary(v, step.heap);
             const changed = prevTxt !== curTxt;
-            const row = el("div", undefined, "viz-var-row" + (changed ? " changed" : ""));
+            const own = frame.ownState?.[k];
+            const row = el("div", undefined, "viz-var-row" + (changed ? " changed" : "") + (own?.state === "moved" ? " moved" : ""));
             row.append(el("span", k, "viz-var-name"));
             const valWrap = el("div", undefined, "viz-var-val");
+            if (own) valWrap.append(renderOwnBadge(own));
             valWrap.append(renderValuePill(v, step.heap));
             if (changed && prevTxt !== null) {
               valWrap.append(el("span", `← ${prevTxt}`, "viz-var-diff"));
@@ -1999,8 +2008,90 @@ window.QNBVisualizer = (() => {
     }
 
     $("viz-py-stdout").textContent = step.stdout || "(아직 출력 없음)";
+    renderOwnership(step);
     renderStruct();
     document.dispatchEvent(new CustomEvent("qnb:viz-step", { detail: { kind: pyViz.kind, index: pyStepIdx, step: pyViz?.steps?.[pyStepIdx], viz: pyViz } }));
+  }
+
+  /* Rust ownership of one variable at this step: owner of a heap value, moved out (to where),
+   * borrowing (& / &mut, from what) or sharing an Rc / Arc. */
+  function renderOwnBadge(own) {
+    const alloc = own.alloc ? ` · A${own.alloc}` : "";
+    let text = "소유" + alloc;
+    let title = "이 변수가 값을 소유합니다. 스코프가 끝나면 해제(drop)됩니다.";
+    if (own.state === "moved") {
+      text = own.to ? `이동됨 → ${own.to}` : "이동됨";
+      title = "값의 소유권이 다른 곳으로 옮겨 갔습니다. 이 변수는 더 이상 쓸 수 없습니다 (메모리에 남은 값은 이전 내용입니다).";
+    } else if (own.state === "borrow" || own.state === "mutborrow") {
+      const sym = own.state === "mutborrow" ? "&mut" : "&";
+      text = own.of ? `${sym} ${own.of}` : `${sym} 빌림`;
+      title = own.state === "mutborrow"
+        ? "가변 참조: 빌려 온 값을 바꿀 수 있고, 빌리는 동안 다른 참조는 만들 수 없습니다."
+        : "불변 참조: 값을 읽기만 하고 소유하지 않습니다.";
+    } else if (own.state === "shared") {
+      text = `Rc 공유${own.strong ? " ×" + own.strong : ""}${alloc}`;
+      title = "참조 카운트로 여러 변수가 함께 소유합니다. 마지막 소유자가 사라질 때 해제됩니다.";
+    }
+    const badge = el("span", text, "viz-own-badge own-" + own.state);
+    badge.title = title;
+    if (own.alloc) {
+      badge.title += ` 눌러서 A${own.alloc}의 소유권 경로 보기.`;
+      badge.classList.add("linked");
+      badge.addEventListener("click", () => highlightOwnPath(own.alloc));
+    }
+    return badge;
+  }
+
+  const OWN_ICONS = { create: "●", move: "→", return: "↩", borrow: "&", share: "+", unshare: "−", drop: "✕" };
+
+  function highlightOwnPath(allocId) {
+    const row = $("viz-own-paths")?.querySelector(`[data-alloc="${allocId}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    row.classList.remove("flash");
+    void row.offsetWidth;
+    row.classList.add("flash");
+  }
+
+  /* One row per heap value (Rust): its path through owners, borrows and the drop, up to the current
+   * step in full colour and later steps dimmed. */
+  function renderOwnership(step) {
+    const section = $("viz-own-section");
+    if (!section) return;
+    const allocs = pyViz?.kind === "rust" ? pyViz.ownership || [] : [];
+    section.hidden = !allocs.length;
+    if (!allocs.length) return;
+    const current = pyStepIdx;
+    const touched = new Set((step.ownEvents || []).map((e) => e.alloc).filter(Boolean));
+    const rows = allocs.map((alloc) => {
+      const born = alloc.path[0]?.step ?? 0;
+      const dropped = alloc.path.find((e) => e.kind === "drop");
+      const alive = born <= current && !(dropped && dropped.step <= current);
+      const row = el("div", undefined, "viz-own-row" + (alive ? " alive" : born > current ? " future" : " gone")
+        + (touched.has(alloc.id) ? " touched" : ""));
+      row.dataset.alloc = String(alloc.id);
+      const head = el("div", undefined, "viz-own-row-head");
+      const tag = el("span", "A" + alloc.id, "viz-ref-badge viz-own-id");
+      tag.title = `힙 할당 A${alloc.id}: 소유권 경로에서 이 값을 가리키는 번호`;
+      head.append(tag, el("strong", alloc.type || "값"));
+      head.append(el("span", alive ? "살아 있음" : born > current ? "아직 없음" : "해제됨", "viz-own-status"));
+      row.append(head);
+      const chain = el("div", undefined, "viz-own-chain");
+      for (const event of alloc.path) {
+        const chip = el("button", undefined, "own-chip kind-" + event.kind
+          + (event.step > current ? " future" : "") + (event.step === current ? " now" : ""));
+        chip.type = "button";
+        const label = event.kind === "drop" ? "해제" : event.kind === "borrow" ? (event.mut ? "&mut " : "&") + event.to
+          : event.kind === "unshare" ? (event.from || "공유 해제") : event.to || event.from || "";
+        chip.append(el("span", OWN_ICONS[event.kind] || "•", "own-chip-icon"), el("span", label));
+        chip.title = `${event.step + 1}단계 · ${event.text}`;
+        chip.addEventListener("click", () => renderPyStep(event.step));
+        chain.append(chip);
+      }
+      row.append(chain);
+      return row;
+    });
+    $("viz-own-paths").replaceChildren(...rows);
   }
 
   /* Data structure / graph view of the current execution step. */
@@ -2431,6 +2522,7 @@ window.QNBVisualizer = (() => {
     $("viz-tab-python").onclick = () => switchPane("python");
     $("viz-tab-category").onclick = () => switchPane("category");
     $("viz-tab-project").onclick = () => switchPane("project");
+    $("viz-tab-branch").onclick = () => switchPane("branch");
     $("viz-tab-plot").onclick = () => switchPane("plot");
     window.QNBPlot?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {

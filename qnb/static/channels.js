@@ -24,7 +24,7 @@ window.QNBChannels = (() => {
   const unread = new Map();
   const loadedHistory = new Set();
 
-  const stats = { captured: 0, sent: 0, received: 0 };
+  const stats = { captured: 0, sent: 0, received: 0, screenSent: 0, screenReceived: 0 };
   const voice = {
     channel: null, slot: 0, muted: false, deafened: false, ctx: null, stream: null,
     capture: null, playback: null, output: null, lastVoiceAt: 0, levels: {}, selfLevel: 0, rejoin: null,
@@ -48,7 +48,11 @@ window.QNBChannels = (() => {
       const timeout = setTimeout(() => { ws.close(); reject(new Error("채널 서버 연결 시간이 초과되었습니다.")); }, 6000);
       ws.onopen = () => { clearTimeout(timeout); socket = ws; connecting = null; resolve(ws); };
       ws.onmessage = ({ data }) => {
-        if (data instanceof ArrayBuffer) { receiveVoice(data); return; }
+        if (data instanceof ArrayBuffer) {
+          if (data.byteLength >= 2 && new DataView(data).getUint16(0) === SCREEN_SLOT) receiveScreen(data);
+          else receiveVoice(data);
+          return;
+        }
         let msg;
         try { msg = JSON.parse(data); } catch { return; }
         handle(msg);
@@ -139,6 +143,9 @@ window.QNBChannels = (() => {
         if (voice.channel && !members.some((m) => m.sessionId === selfSessionId && m.voiceChannel === voice.channel)) {
           stopVoice();
         }
+        if (viewer.session && !members.some((m) => m.sessionId === viewer.session && m.sharing)) closeViewer(false);
+        // Only a confirmed share can be ended by presence: snapshots queued before screen_start still say "not sharing".
+        if (share.confirmed && !members.some((m) => m.sessionId === selfSessionId && m.sharing)) stopScreenShare(false);
         renderChannelList();
         renderVoiceBar();
         break;
@@ -152,6 +159,18 @@ window.QNBChannels = (() => {
         break;
       case "planner":
         window.dispatchEvent(new CustomEvent("qnb:planner", { detail: msg }));
+        break;
+      case "verification":
+        window.dispatchEvent(new CustomEvent("qnb:verification", { detail: msg }));
+        break;
+      case "screen_keyframe":
+        share.forceKey = true;
+        break;
+      case "screen_ended":
+        if (viewer.session === msg.session) {
+          closeViewer(false);
+          setNotice("화면 공유가 끝났습니다.");
+        }
         break;
       case "workspace_revoked":
         disconnect();
@@ -631,6 +650,8 @@ window.QNBChannels = (() => {
   }
 
   function stopVoice() {
+    stopScreenShare(false);
+    closeViewer(false);
     voice.channel = null;
     voice.slot = 0;
     teardownAudio();
@@ -654,6 +675,266 @@ window.QNBChannels = (() => {
     if (voice.output) voice.output.gain.value = voice.deafened ? 0 : 1;
     renderVoiceBar();
   }
+
+
+  /* ------------------------------ screen sharing ------------------------------ */
+  /* The sharer captures the screen (getDisplayMedia), encodes VP8 with WebCodecs and sends each
+   * chunk as a binary message: SCREEN_MAGIC, flags (bit 0 = keyframe), uint32 frame number,
+   * uint16 width, uint16 height, data. The server forwards it to the viewers, prefixed with
+   * SCREEN_SLOT and the sharer's slot. A viewer that misses a frame waits for the next keyframe
+   * and asks the sharer for one. */
+
+  const SCREEN_SLOT = 0xFFFF;
+  const SCREEN_MAGIC = new TextEncoder().encode("QNBSCR01");
+  const SCREEN_FPS = 8;
+  const SCREEN_MAX = { width: 1920, height: 1080 };
+  const SCREEN_KEY_INTERVAL = SCREEN_FPS * 8;
+  const SCREEN_HEADER = 1 + 4 + 2 + 2;
+  const share = { stream: null, video: null, canvas: null, ctx: null, encoder: null, timer: null,
+    seq: 0, forceKey: true, width: 0, height: 0, sinceKey: 0, busy: false, confirmed: false };
+  const viewer = { session: null, slot: 0, name: "", decoder: null, expect: null, waitingKey: true,
+    width: 0, height: 0, lastAsk: 0 };
+
+  const screenSupported = () => Boolean(navigator.mediaDevices?.getDisplayMedia && window.VideoEncoder && window.VideoFrame);
+  const viewSupported = () => Boolean(window.VideoDecoder && window.EncodedVideoChunk);
+
+  function fitSize(width, height) {
+    const scale = Math.min(1, SCREEN_MAX.width / width, SCREEN_MAX.height / height);
+    // even dimensions keep every encoder happy
+    return { width: Math.max(2, Math.round(width * scale / 2) * 2), height: Math.max(2, Math.round(height * scale / 2) * 2) };
+  }
+
+  function configureEncoder(width, height) {
+    share.encoder.configure({
+      codec: "vp8", width, height, framerate: SCREEN_FPS, latencyMode: "realtime",
+      bitrate: Math.min(2_500_000, Math.max(600_000, Math.round(width * height * SCREEN_FPS * 0.12))),
+    });
+    share.width = width;
+    share.height = height;
+    share.canvas.width = width;
+    share.canvas.height = height;
+    share.forceKey = true;
+  }
+
+  function sendScreenChunk(chunk) {
+    const key = chunk.type === "key";
+    const seq = share.seq = (share.seq + 1) >>> 0;
+    if (socket?.readyState !== WebSocket.OPEN) return;
+    if (!key && socket.bufferedAmount > 2 * 1024 * 1024) {
+      share.forceKey = true; // the gap makes viewers wait for this keyframe
+      return;
+    }
+    const packet = new Uint8Array(SCREEN_MAGIC.length + SCREEN_HEADER + chunk.byteLength);
+    packet.set(SCREEN_MAGIC, 0);
+    const view = new DataView(packet.buffer, SCREEN_MAGIC.length, SCREEN_HEADER);
+    view.setUint8(0, key ? 1 : 0);
+    view.setUint32(1, seq);
+    view.setUint16(5, share.width);
+    view.setUint16(7, share.height);
+    chunk.copyTo(packet.subarray(SCREEN_MAGIC.length + SCREEN_HEADER));
+    socket.send(packet);
+    stats.screenSent++;
+  }
+
+  function captureScreenFrame() {
+    const video = share.video;
+    if (!share.encoder || share.encoder.state === "closed" || !video?.videoWidth) return;
+    const size = fitSize(video.videoWidth, video.videoHeight);
+    if (size.width !== share.width || size.height !== share.height) configureEncoder(size.width, size.height);
+    if (share.encoder.encodeQueueSize > 2) return; // encoder behind: skip a frame rather than pile up
+    share.ctx.drawImage(video, 0, 0, share.width, share.height);
+    const frame = new VideoFrame(share.canvas, { timestamp: Math.round(performance.now() * 1000) });
+    const keyFrame = share.forceKey || share.sinceKey >= SCREEN_KEY_INTERVAL;
+    try {
+      share.encoder.encode(frame, { keyFrame });
+      share.sinceKey = keyFrame ? 0 : share.sinceKey + 1;
+      if (keyFrame) share.forceKey = false;
+    } finally {
+      frame.close();
+    }
+  }
+
+  async function startScreenShare() {
+    if (share.stream || share.busy) return;
+    if (!voice.channel) { setNotice("화면 공유는 음성 채널에 참여한 뒤 시작할 수 있습니다."); return; }
+    if (!screenSupported()) {
+      setNotice("이 브라우저에서는 화면 공유를 할 수 없습니다. 최신 Chrome · Edge · Firefox · Safari(데스크톱, HTTPS)에서 사용하세요.");
+      return;
+    }
+    share.busy = true;
+    try {
+      const support = await VideoEncoder.isConfigSupported({ codec: "vp8", width: 1280, height: 720 });
+      if (!support.supported) throw new Error("이 브라우저는 VP8 영상 인코딩을 지원하지 않습니다.");
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: SCREEN_FPS, max: 15 } }, audio: false,
+      });
+      share.stream = stream;
+      const track = stream.getVideoTracks()[0];
+      track.addEventListener("ended", () => stopScreenShare());
+      try { track.contentHint = "detail"; } catch { /* text stays sharp */ }
+      share.video = Object.assign(document.createElement("video"), { muted: true, playsInline: true, srcObject: stream });
+      await share.video.play();
+      share.canvas = document.createElement("canvas");
+      share.ctx = share.canvas.getContext("2d", { alpha: false });
+      share.encoder = new VideoEncoder({
+        output: sendScreenChunk,
+        error: (error) => { setNotice("화면 인코딩 오류: " + (error?.message || error)); stopScreenShare(); },
+      });
+      share.width = share.height = 0;
+      share.seq = 0;
+      share.sinceKey = 0;
+      await request("screen_start");
+      share.confirmed = true;
+      share.timer = setInterval(captureScreenFrame, Math.round(1000 / SCREEN_FPS));
+      setNotice("");
+    } catch (error) {
+      const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError";
+      stopScreenShare(false);
+      if (!cancelled) setNotice(error?.message || "화면 공유를 시작하지 못했습니다.");
+      else if (share.stream === null) request("screen_stop").catch(() => {});
+    } finally {
+      share.busy = false;
+      renderVoiceBar();
+      renderChannelList();
+    }
+  }
+
+  function stopScreenShare(notify = true) {
+    const was = Boolean(share.stream || share.encoder);
+    clearInterval(share.timer);
+    for (const track of share.stream?.getTracks() || []) track.stop();
+    try { if (share.encoder && share.encoder.state !== "closed") share.encoder.close(); } catch { /* closed */ }
+    if (share.video) share.video.srcObject = null;
+    Object.assign(share, { stream: null, video: null, canvas: null, ctx: null, encoder: null, timer: null, width: 0, height: 0,
+      confirmed: false });
+    if (was && notify && socket?.readyState === WebSocket.OPEN) request("screen_stop").catch(() => {});
+    if (was) { renderVoiceBar(); renderChannelList(); }
+  }
+
+  function askKeyframe() {
+    const now = performance.now();
+    if (!viewer.session || now - viewer.lastAsk < 1000) return;
+    viewer.lastAsk = now;
+    request("screen_watch", { session: viewer.session }).catch(() => {});
+  }
+
+  function drawViewerFrame(frame) {
+    const canvas = $("screen-viewer-canvas");
+    try {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      canvas.getContext("2d").drawImage(frame, 0, 0);
+      $("screen-viewer-wait").hidden = true;
+    } finally {
+      frame.close();
+    }
+  }
+
+  function newDecoder() {
+    try { if (viewer.decoder && viewer.decoder.state !== "closed") viewer.decoder.close(); } catch { /* closed */ }
+    viewer.decoder = new VideoDecoder({
+      output: drawViewerFrame,
+      error: () => { viewer.waitingKey = true; viewer.decoder = null; askKeyframe(); },
+    });
+    viewer.width = viewer.height = 0;
+  }
+
+  function receiveScreen(buffer) {
+    if (!viewer.session || buffer.byteLength < 4 + SCREEN_HEADER) return;
+    const view = new DataView(buffer);
+    if (view.getUint16(2) !== viewer.slot) return;
+    stats.screenReceived++;
+    const key = (view.getUint8(4) & 1) === 1;
+    const seq = view.getUint32(5);
+    const width = view.getUint16(9);
+    const height = view.getUint16(11);
+    if (viewer.expect !== null && seq !== viewer.expect && !key) {
+      viewer.waitingKey = true; // a frame was lost: deltas can't be decoded until the next keyframe
+      askKeyframe();
+    }
+    viewer.expect = (seq + 1) >>> 0;
+    if (!key && viewer.waitingKey) return;
+    if (!viewer.decoder || viewer.decoder.state === "closed") {
+      if (!key) { askKeyframe(); return; }
+      newDecoder();
+    }
+    if (key && (width !== viewer.width || height !== viewer.height || viewer.decoder.state !== "configured")) {
+      viewer.decoder.configure({ codec: "vp8", codedWidth: width, codedHeight: height, optimizeForLatency: true });
+      viewer.width = width;
+      viewer.height = height;
+    }
+    if (key) viewer.waitingKey = false;
+    if (viewer.decoder.decodeQueueSize > 12 && !key) { viewer.waitingKey = true; askKeyframe(); return; }
+    viewer.decoder.decode(new EncodedVideoChunk({
+      type: key ? "key" : "delta", timestamp: seq * Math.round(1_000_000 / SCREEN_FPS), data: new Uint8Array(buffer, 4 + SCREEN_HEADER),
+    }));
+  }
+
+  async function watchScreen(person) {
+    if (!viewSupported()) {
+      setNotice("이 브라우저는 영상 디코딩(WebCodecs)을 지원하지 않아 공유 화면을 볼 수 없습니다.");
+      return;
+    }
+    if (viewer.session === person.sessionId) { $("screen-viewer").hidden = false; return; }
+    closeViewer(false);
+    try {
+      const result = await request("screen_watch", { session: person.sessionId });
+      Object.assign(viewer, { session: person.sessionId, slot: result.slot, name: result.nickname || person.nickname,
+        expect: null, waitingKey: true, lastAsk: performance.now() });
+      newDecoder();
+      $("screen-viewer-title").textContent = `🖥 ${viewer.name} 님의 화면`;
+      $("screen-viewer-wait").hidden = false;
+      const canvas = $("screen-viewer-canvas");
+      canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      $("screen-viewer").hidden = false;
+      setNotice("");
+    } catch (error) {
+      setNotice(error.message || "공유 화면을 열지 못했습니다.");
+    }
+    renderChannelList();
+  }
+
+  function closeViewer(notify = true) {
+    const was = viewer.session;
+    try { if (viewer.decoder && viewer.decoder.state !== "closed") viewer.decoder.close(); } catch { /* closed */ }
+    Object.assign(viewer, { session: null, slot: 0, decoder: null, expect: null, waitingKey: true });
+    const panelNode = $("screen-viewer");
+    if (panelNode) panelNode.hidden = true;
+    if (document.fullscreenElement === panelNode) document.exitFullscreen().catch(() => {});
+    if (was && notify && socket?.readyState === WebSocket.OPEN) request("screen_unwatch").catch(() => {});
+    if (was) renderChannelList();
+  }
+
+  function toggleViewerFullscreen() {
+    const panelNode = $("screen-viewer");
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else panelNode.requestFullscreen?.().catch(() => {});
+  }
+
+  /* Drag the viewer window by its title bar. */
+  (() => {
+    const head = $("screen-viewer-head");
+    const panelNode = $("screen-viewer");
+    if (!head || !panelNode) return;
+    head.addEventListener("pointerdown", (event) => {
+      if (event.target.closest("button") || document.fullscreenElement) return;
+      const box = panelNode.getBoundingClientRect();
+      const dx = event.clientX - box.left;
+      const dy = event.clientY - box.top;
+      head.setPointerCapture(event.pointerId);
+      const move = (e) => {
+        panelNode.style.left = Math.max(0, Math.min(innerWidth - 80, e.clientX - dx)) + "px";
+        panelNode.style.top = Math.max(0, Math.min(innerHeight - 40, e.clientY - dy)) + "px";
+        panelNode.style.right = "auto";
+        panelNode.style.bottom = "auto";
+      };
+      const up = () => { head.removeEventListener("pointermove", move); head.removeEventListener("pointerup", up); };
+      head.addEventListener("pointermove", move);
+      head.addEventListener("pointerup", up);
+    });
+  })();
 
   /* ------------------------------ rendering ------------------------------ */
 
@@ -686,6 +967,16 @@ window.QNBChannels = (() => {
       if (person.sessionId === selfSessionId) name.append(" (나)");
       node.append(avatar, name);
       if (person.muted) node.append(element("span", "🔇", "voice-flag"));
+      if (person.sharing) {
+        node.append(element("span", "LIVE", "voice-live"));
+        const mine = person.sessionId === selfSessionId;
+        if (!mine && voice.channel === channel.id) {
+          const watching = viewer.session === person.sessionId;
+          const watch = button(watching ? "보는 중" : "🖥 보기", (event) => { event.stopPropagation(); watchScreen(person); },
+            "voice-watch" + (watching ? " active" : ""), `${person.nickname} 님의 화면 보기`);
+          node.append(watch);
+        }
+      }
       return node;
     });
   }
@@ -730,7 +1021,7 @@ window.QNBChannels = (() => {
     entry.remove.hidden = !isOwner();
     if (isVoice) {
       const people = members.filter((m) => m.voiceChannel === channel.id);
-      const sig = JSON.stringify(people.map((m) => [m.sessionId, m.slot, m.muted, m.nickname]));
+      const sig = JSON.stringify([voice.channel, viewer.session, ...people.map((m) => [m.sessionId, m.slot, m.muted, m.nickname, m.sharing])]);
       if (sig !== entry.sig) {
         entry.sig = sig;
         entry.list.replaceChildren(...memberNodes(channel));
@@ -951,6 +1242,18 @@ window.QNBChannels = (() => {
     $("voice-mute").setAttribute("aria-pressed", String(voice.muted));
     $("voice-deafen").textContent = voice.deafened ? "🔈 듣기 켜기" : "🎧 듣기 끄기";
     $("voice-deafen").setAttribute("aria-pressed", String(voice.deafened));
+    const sharing = Boolean(share.stream);
+    const screenButton = $("voice-screen");
+    screenButton.textContent = sharing ? "⏹ 공유 중지" : share.busy ? "🖥 준비 중…" : "🖥 화면 공유";
+    screenButton.setAttribute("aria-pressed", String(sharing));
+    screenButton.disabled = share.busy;
+    screenButton.title = screenSupported()
+      ? (sharing ? "화면 공유 중지" : "이 음성 채널 사람들에게 화면 · 창 · 탭을 공유합니다")
+      : "이 브라우저에서는 화면 공유를 할 수 없습니다";
+    const viewers = members.filter((m) => m.watching === selfSessionId).length;
+    const count = $("voice-screen-viewers");
+    count.hidden = !sharing;
+    count.textContent = `${viewers}명 시청 중`;
   }
 
   function paintSpeaking() {
@@ -1077,6 +1380,10 @@ window.QNBChannels = (() => {
   $("voice-mute").onclick = toggleMute;
   $("voice-deafen").onclick = toggleDeafen;
   $("voice-leave").onclick = () => leaveVoice();
+  $("voice-screen").onclick = () => (share.stream ? stopScreenShare() : startScreenShare());
+  $("screen-viewer-close").onclick = () => closeViewer();
+  $("screen-viewer-full").onclick = toggleViewerFullscreen;
+  $("screen-viewer-canvas").ondblclick = toggleViewerFullscreen;
   $("channels-send").onclick = sendMessage;
   $("channels-input").addEventListener("input", autoGrow);
   $("channels-input").addEventListener("keydown", (event) => {
@@ -1105,6 +1412,9 @@ window.QNBChannels = (() => {
     if (!document.hidden && !panel.hidden && activeText) { unread.delete(activeText); renderBadge(); renderChannelList(); }
   });
   window.addEventListener("pagehide", () => { wanted = false; stopVoice(); socket?.close(); });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && viewer.session && !document.fullscreenElement && !$("screen-viewer").hidden) closeViewer();
+  });
 
   // app.js may have opened the IDE before this script loaded.
   if (typeof ideInitialized !== "undefined" && ideInitialized && !standaloneProofPage) connect().catch(() => {});

@@ -1,8 +1,8 @@
 import * as A from "@automerge/automerge";
 import { basicSetup, EditorView } from "codemirror";
-import { Decoration, keymap } from "@codemirror/view";
+import { Decoration, WidgetType, keymap } from "@codemirror/view";
 import { Compartment, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
-import { indentWithTab } from "@codemirror/commands";
+import { history, historyField, indentWithTab, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { HighlightStyle, StreamLanguage, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { python } from "@codemirror/lang-python";
@@ -260,6 +260,9 @@ const darkTheme = [
     ".cm-gutters": { color: "#78756c", backgroundColor: "#1b1b19", borderRight: "1px solid #2e2d2a" },
     ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "rgba(250, 249, 246, 0.05)" },
     ".cm-exec-line": { backgroundColor: "rgba(251, 191, 36, 0.16)", boxShadow: "inset 3px 0 0 #fbbf24" },
+    ".cm-verified-mark": { display: "flex", alignItems: "center", gap: "6px", padding: "1px 0 1px 2px", fontSize: "11px", lineHeight: "16px", color: "#34d399", fontFamily: "system-ui, sans-serif", cursor: "default", userSelect: "none" },
+    ".cm-verified-icon": { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "15px", height: "15px", borderRadius: "50%", background: "#34d399", color: "#052e1c", fontWeight: "800", fontSize: "11px" },
+    ".cm-verified-text": { opacity: "0.9" },
     ".cm-exec-line.cm-exec-solved": { backgroundColor: "rgba(52, 211, 153, 0.16)", boxShadow: "inset 3px 0 0 #34d399" },
     ".cm-exec-line.cm-exec-error": { backgroundColor: "rgba(251, 113, 133, 0.18)", boxShadow: "inset 3px 0 0 #fb7185" },
     ".cm-exec-line.cm-exec-lean": { backgroundColor: "rgba(167, 139, 250, 0.2)", boxShadow: "inset 3px 0 0 #a78bfa" },
@@ -288,6 +291,9 @@ const lightTheme = [
     ".cm-gutters": { color: "#8c8980", backgroundColor: "#faf9f6", borderRight: "1px solid rgba(20, 20, 19, 0.09)" },
     ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "rgba(20, 20, 19, 0.035)" },
     ".cm-exec-line": { backgroundColor: "rgba(217, 119, 6, 0.12)", boxShadow: "inset 3px 0 0 #d97706" },
+    ".cm-verified-mark": { display: "flex", alignItems: "center", gap: "6px", padding: "1px 0 1px 2px", fontSize: "11px", lineHeight: "16px", color: "#059669", fontFamily: "system-ui, sans-serif", cursor: "default", userSelect: "none" },
+    ".cm-verified-icon": { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "15px", height: "15px", borderRadius: "50%", background: "#059669", color: "#ffffff", fontWeight: "800", fontSize: "11px" },
+    ".cm-verified-text": { opacity: "0.9" },
     ".cm-exec-line.cm-exec-solved": { backgroundColor: "rgba(5, 150, 105, 0.12)", boxShadow: "inset 3px 0 0 #059669" },
     ".cm-exec-line.cm-exec-error": { backgroundColor: "rgba(220, 38, 38, 0.12)", boxShadow: "inset 3px 0 0 #dc2626" },
     ".cm-exec-line.cm-exec-lean": { backgroundColor: "rgba(79, 70, 229, 0.10)", boxShadow: "inset 3px 0 0 #4f46e5" },
@@ -329,6 +335,60 @@ const execLineField = StateField.define({
   provide: (field) => EditorView.decorations.from(field),
 });
 
+/* Green check above function definitions that a passing Lean theorem verifies. Block widgets must come
+ * from a state field; positions follow edits until the next status refresh replaces them. */
+class VerifiedWidget extends WidgetType {
+  constructor(label, title) {
+    super();
+    this.label = label;
+    this.title = title;
+  }
+
+  eq(other) {
+    return other.label === this.label && other.title === this.title;
+  }
+
+  toDOM() {
+    const node = document.createElement("div");
+    node.className = "cm-verified-mark";
+    node.title = this.title;
+    const icon = document.createElement("span");
+    icon.className = "cm-verified-icon";
+    icon.textContent = "✓";
+    const text = document.createElement("span");
+    text.className = "cm-verified-text";
+    text.textContent = this.label;
+    node.append(icon, text);
+    return node;
+  }
+
+  ignoreEvent() {
+    return false;
+  }
+}
+
+const setVerifiedMarks = StateEffect.define();
+const verifiedField = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    let next = value.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (!effect.is(setVerifiedMarks)) continue;
+      const ranges = [];
+      for (const mark of effect.value || []) {
+        if (!mark.line || mark.line < 1 || mark.line > tr.state.doc.lines) continue;
+        const line = tr.state.doc.line(mark.line);
+        ranges.push(Decoration.widget({ widget: new VerifiedWidget(mark.label, mark.title), block: true, side: -1 })
+          .range(line.from));
+      }
+      ranges.sort((a, b) => a.from - b.from);
+      next = Decoration.set(ranges);
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 function computeMinimalPatch(prev, next) {
   let start = 0;
   const minLen = Math.min(prev.length, next.length);
@@ -344,54 +404,145 @@ function computeMinimalPatch(prev, next) {
   return { from: start, to: endPrev, insert: next.slice(start, endNext) };
 }
 
+/* Undo steps kept per editor (an edit burst typed without a pause counts as one step). */
+export const HISTORY_LIMIT = 1000;
+
 export class CodeEditor {
   constructor(options) {
     this.options = options;
     this.config = new Compartment();
     this.themeConfig = new Compartment();
-    this.view = new EditorView({
-      state: EditorState.create({
-        doc: options.text,
-        extensions: [
-          basicSetup,
-          this.themeConfig.of(options.theme === "dark" ? darkTheme : lightTheme),
-          execLineField,
-          Prec.high(keymap.of([{ key: "Shift-Enter", run: () => Boolean(this.options.onRun?.()) }, indentWithTab])),
-          this.config.of(this.extensions(options)),
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged && !this.replacing) this.options.onChange(update.state.doc.toString());
-            if (update.selectionSet && this.options.onCursorLine) {
-              const isUserEvent = update.transactions.some((tr) =>
-                tr.isUserEvent("select") || tr.isUserEvent("select.pointer")
-                || tr.isUserEvent("input") || tr.isUserEvent("delete") || tr.isUserEvent("move"),
-              );
-              if (!isUserEvent && this.replacing) return;
-              const head = update.state.selection.main.head;
-              const lineInfo = update.state.doc.lineAt(head);
-              const col = head - lineInfo.from;
-              if (lineInfo.number !== this.lastCursorLine || col !== this.lastCursorCol) {
-                this.lastCursorLine = lineInfo.number;
-                this.lastCursorCol = col;
-                this.options.onCursorLine(lineInfo.number, col, isUserEvent);
-              }
-            }
-          }),
-          EditorView.domEventHandlers({
-            pointerup: (event, view) => {
-              if (!this.options.onCursorLine || event.button !== 0) return;
-              requestAnimationFrame(() => {
-                const head = view.state.selection.main.head;
-                const lineInfo = view.state.doc.lineAt(head);
-                const col = head - lineInfo.from;
-                this.lastCursorLine = lineInfo.number;
-                this.lastCursorCol = col;
-                this.options.onCursorLine(lineInfo.number, col, true);
-              });
-            },
-          }),
-        ],
+    const extensions = [
+      basicSetup,
+      // basicSetup's history keeps 100 steps; the configs combine with the larger depth winning
+      history({ minDepth: HISTORY_LIMIT }),
+      this.themeConfig.of(options.theme === "dark" ? darkTheme : lightTheme),
+      execLineField,
+      verifiedField,
+      Prec.high(keymap.of([{ key: "Shift-Enter", run: () => Boolean(this.options.onRun?.()) }, indentWithTab])),
+      this.config.of(this.extensions(options)),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged && !this.replacing) this.options.onChange(update.state.doc.toString());
+        if (update.transactions.length) this.options.onHistory?.(this.historyDepth());
+        if (this.options.onContext && (update.selectionSet || update.viewportChanged || update.docChanged
+          || update.focusChanged)) this.options.onContext(this);
+        if (update.selectionSet && this.options.onCursorLine) {
+          const isUserEvent = update.transactions.some((tr) =>
+            tr.isUserEvent("select") || tr.isUserEvent("select.pointer")
+            || tr.isUserEvent("input") || tr.isUserEvent("delete") || tr.isUserEvent("move"),
+          );
+          if (!isUserEvent && this.replacing) return;
+          const head = update.state.selection.main.head;
+          const lineInfo = update.state.doc.lineAt(head);
+          const col = head - lineInfo.from;
+          if (lineInfo.number !== this.lastCursorLine || col !== this.lastCursorCol) {
+            this.lastCursorLine = lineInfo.number;
+            this.lastCursorCol = col;
+            this.options.onCursorLine(lineInfo.number, col, isUserEvent);
+          }
+        }
       }),
-    });
+      EditorView.domEventHandlers({
+        pointerup: (event, view) => {
+          if (!this.options.onCursorLine || event.button !== 0) return;
+          requestAnimationFrame(() => {
+            const head = view.state.selection.main.head;
+            const lineInfo = view.state.doc.lineAt(head);
+            const col = head - lineInfo.from;
+            this.lastCursorLine = lineInfo.number;
+            this.lastCursorCol = col;
+            this.options.onCursorLine(lineInfo.number, col, true);
+          });
+        },
+      }),
+    ];
+    this.view = new EditorView({ state: this.initialState(options, extensions) });
+    if (this.view.state.doc.toString() !== options.text) {
+      // history restored from an earlier editor of this file: bring it to the current text without
+      // recording that as an undo step (the saved steps are mapped through the difference)
+      this.replacing = true;
+      try {
+        this.view.dispatch({
+          changes: computeMinimalPatch(this.view.state.doc.toString(), options.text),
+          annotations: Transaction.addToHistory.of(false),
+        });
+      } finally {
+        this.replacing = false;
+      }
+    }
+  }
+
+  /* Lines that a Lean proof verifies: [{ line, label, title }]. */
+  setVerifiedMarks(marks) {
+    this.view.dispatch({ effects: setVerifiedMarks.of(marks || []) });
+  }
+
+  /* What the user sees: cursor, current line, selections and the code scrolled into view. */
+  contextSnapshot(maxText = 60000) {
+    const state = this.view.state;
+    const doc = state.doc;
+    const pos = (at) => {
+      const line = doc.lineAt(at);
+      return { line: line.number, column: at - line.from + 1 };
+    };
+    const head = state.selection.main.head;
+    const selections = [];
+    let budget = maxText;
+    for (const range of state.selection.ranges) {
+      if (range.empty || budget <= 0) continue;
+      const text = doc.sliceString(range.from, Math.min(range.to, range.from + budget));
+      budget -= text.length;
+      selections.push({ from: pos(range.from), to: pos(range.to), text });
+    }
+    // the lines actually on screen (the viewport also renders a margin around them)
+    const scroller = this.view.scrollDOM.getBoundingClientRect();
+    let top = this.view.viewport.from;
+    let bottom = this.view.viewport.to;
+    if (scroller.height > 0) {
+      const first = this.view.lineBlockAtHeight(this.view.scrollDOM.scrollTop);
+      const last = this.view.lineBlockAtHeight(this.view.scrollDOM.scrollTop + scroller.height - 1);
+      top = first.from;
+      bottom = last.to;
+    }
+    const fromLine = doc.lineAt(top).number;
+    const toLine = doc.lineAt(Math.min(bottom, doc.length)).number;
+    const visibleText = doc.sliceString(doc.line(fromLine).from, Math.min(doc.line(toLine).to, doc.line(fromLine).from + maxText));
+    return {
+      cursor: pos(head),
+      currentLine: doc.lineAt(head).text.slice(0, 4000),
+      lineCount: doc.lines,
+      selections,
+      visible: { fromLine, toLine, text: visibleText },
+      focused: this.view.hasFocus,
+    };
+  }
+
+  initialState(options, extensions) {
+    if (options.history) {
+      try {
+        return EditorState.fromJSON(options.history, { extensions }, { history: historyField });
+      } catch {
+        // an unreadable snapshot just starts a fresh history
+      }
+    }
+    return EditorState.create({ doc: options.text, extensions });
+  }
+
+  /* Document, selection and undo history, to restore in a later editor of the same file. */
+  saveHistory() {
+    return this.view.state.toJSON({ history: historyField });
+  }
+
+  historyDepth() {
+    return { undo: undoDepth(this.view.state), redo: redoDepth(this.view.state), limit: HISTORY_LIMIT };
+  }
+
+  undo() {
+    return undo(this.view);
+  }
+
+  redo() {
+    return redo(this.view);
   }
 
   setHighlightLine(lineNumber, kind = "active", scroll = false) {

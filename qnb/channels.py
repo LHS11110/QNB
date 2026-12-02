@@ -4,6 +4,11 @@ Every browser joins the hub of its current workspace over one WebSocket. Text
 messages are persisted and broadcast to everyone in the workspace. Voice frames
 are small binary packets (16 kHz mu-law, ~40 ms each) that the server fans out
 to the other members of the same voice channel.
+
+Screen sharing rides on the same socket: a member of a voice channel encodes their
+screen in the browser (WebCodecs VP8) and sends each encoded frame as a binary
+message starting with SCREEN_MAGIC. The server forwards it only to the members
+of that voice channel who chose to watch, with a bandwidth cap per sharer.
 """
 
 import base64
@@ -35,6 +40,15 @@ DEFAULT_CATEGORIES = (("text", "텍스트 채널"), ("voice", "음성 채널"))
 VOICE_FRAME_MAX = 2048
 VOICE_FRAMES_PER_SECOND = 60
 VOICE_MEMBER_LIMIT = 16
+# Screen sharing: client → server binary frames start with SCREEN_MAGIC (a voice frame never does
+# in practice: 8 fixed bytes); server → client packets start with SCREEN_SLOT where a voice packet
+# carries its speaker slot (voice slots stop at 65534).
+SCREEN_MAGIC = b"QNBSCR01"
+SCREEN_SLOT = 0xFFFF
+SCREEN_FRAME_MAX = 1024 * 1024
+SCREEN_BYTES_PER_SECOND = 4 * 1024 * 1024
+SCREEN_SHARERS_PER_CHANNEL = 4
+SCREEN_VIEWER_BACKLOG = 48  # queued items after which a viewer skips frames (it asks for a keyframe)
 DEFAULT_CHANNELS = (("general", "일반", "text"), ("voice", "음성 라운지", "voice"))
 
 SCHEMA = """
@@ -244,6 +258,10 @@ class Client:
     muted: bool = False
     window_start: float = 0.0
     window_frames: int = 0
+    sharing: bool = False
+    watching: str | None = None
+    screen_window_start: float = 0.0
+    screen_window_bytes: int = 0
 
 
 @dataclass
@@ -278,6 +296,8 @@ def _member(client):
         "voiceChannel": client.voice_channel,
         "slot": client.slot if client.voice_channel else 0,
         "muted": client.muted,
+        "sharing": bool(client.sharing and client.voice_channel),
+        "watching": client.watching,
     }
 
 
@@ -403,6 +423,8 @@ class ChannelManager:
     def disconnect(self, owner_id, client):
         hub = self._hub(owner_id)
         with hub.lock:
+            self._end_screen(hub, client)
+            client.watching = None
             hub.clients.pop(client.session_id, None)
             empty = not hub.clients
         if empty:
@@ -614,6 +636,8 @@ class ChannelManager:
         with hub.lock:
             for c in hub.clients.values():
                 if c.voice_channel == channel_id:
+                    self._end_screen(hub, c)
+                    c.watching = None
                     c.voice_channel = None
         self._broadcast_layout(owner_id)
         self._broadcast_presence(owner_id)
@@ -627,9 +651,12 @@ class ChannelManager:
                             if c.voice_channel == channel_id and c is not client)
             if occupants >= VOICE_MEMBER_LIMIT:
                 raise RequestError(f"음성 채널은 최대 {VOICE_MEMBER_LIMIT}명까지 참여할 수 있습니다.", 409)
+            if client.voice_channel != channel_id:
+                self._end_screen(hub, client)
+                client.watching = None
             client.voice_channel = channel_id
             client.slot = hub.next_slot
-            hub.next_slot = hub.next_slot % 65535 + 1
+            hub.next_slot = hub.next_slot % (SCREEN_SLOT - 1) + 1
             client.muted = False
         self._broadcast_presence(owner_id)
         return {"channel": channel_id, "slot": client.slot}
@@ -637,6 +664,8 @@ class ChannelManager:
     def leave_voice(self, owner_id, client):
         hub = self._hub(owner_id)
         with hub.lock:
+            self._end_screen(hub, client)
+            client.watching = None
             client.voice_channel = None
             client.slot = 0
         self._broadcast_presence(owner_id)
@@ -673,6 +702,97 @@ class ChannelManager:
         for q in targets:
             _put(q, packet)
         return len(targets)
+
+
+    # ---------- screen sharing ----------
+
+    def _end_screen(self, hub, client):
+        """Stop client's share (caller holds hub.lock): its viewers are told and stop watching."""
+        if not client.sharing:
+            return
+        client.sharing = False
+        for viewer in hub.clients.values():
+            if viewer.watching == client.session_id:
+                viewer.watching = None
+                _put(viewer.out, {"type": "screen_ended", "session": client.session_id})
+
+    def start_screen(self, owner_id, client):
+        hub = self._hub(owner_id)
+        with hub.lock:
+            if not client.voice_channel:
+                raise RequestError("화면 공유는 음성 채널에 참여한 뒤 시작할 수 있습니다.", 409)
+            sharers = sum(1 for c in hub.clients.values()
+                          if c.sharing and c.voice_channel == client.voice_channel and c is not client)
+            if sharers >= SCREEN_SHARERS_PER_CHANNEL:
+                raise RequestError(f"한 음성 채널에서 동시에 {SCREEN_SHARERS_PER_CHANNEL}명까지 화면을 공유할 수 있습니다.", 409)
+            client.sharing = True
+            client.screen_window_start, client.screen_window_bytes = 0.0, 0
+        self._broadcast_presence(owner_id)
+        return {"sharing": True, "slot": client.slot}
+
+    def stop_screen(self, owner_id, client):
+        hub = self._hub(owner_id)
+        with hub.lock:
+            self._end_screen(hub, client)
+        self._broadcast_presence(owner_id)
+        return {"sharing": False}
+
+    def watch_screen(self, owner_id, client, session_id):
+        """Start (or resume after lost frames) watching a sharer of the same voice channel; the
+        sharer is asked for a keyframe so the viewer can start decoding."""
+        hub = self._hub(owner_id)
+        with hub.lock:
+            sharer = hub.clients.get(session_id) if isinstance(session_id, str) else None
+            if sharer is None or not sharer.sharing or sharer is client:
+                raise RequestError("공유 중인 화면이 없습니다.", 404)
+            if not client.voice_channel or sharer.voice_channel != client.voice_channel:
+                raise RequestError("같은 음성 채널에 있는 사람의 화면만 볼 수 있습니다.", 403)
+            changed = client.watching != session_id
+            client.watching = session_id
+            _put(sharer.out, {"type": "screen_keyframe"})
+            result = {"session": session_id, "slot": sharer.slot, "nickname": sharer.actor.get("nickname", "")}
+        if changed:
+            self._broadcast_presence(owner_id)
+        return result
+
+    def unwatch_screen(self, owner_id, client):
+        hub = self._hub(owner_id)
+        with hub.lock:
+            was = client.watching
+            client.watching = None
+        if was:
+            self._broadcast_presence(owner_id)
+        return {"watching": None}
+
+    def relay_screen(self, owner_id, client, payload):
+        """Forward one encoded screen frame to the sharer's viewers.
+
+        Wire format (server → client): uint16 SCREEN_SLOT, uint16 sharer slot, then the client's
+        frame header and data unchanged. Viewers whose queue is backed up skip the frame; the gap in
+        frame numbers makes them ask for a keyframe."""
+        if not isinstance(payload, (bytes, bytearray)) or not 1 <= len(payload) <= SCREEN_FRAME_MAX:
+            return 0
+        now = time.monotonic()
+        hub = self._hub(owner_id)
+        with hub.lock:
+            if not client.sharing or not client.voice_channel:
+                return 0
+            if now - client.screen_window_start >= 1.0:
+                client.screen_window_start, client.screen_window_bytes = now, 0
+            client.screen_window_bytes += len(payload)
+            if client.screen_window_bytes > SCREEN_BYTES_PER_SECOND:
+                return 0
+            packet = struct.pack(">HH", SCREEN_SLOT, client.slot) + bytes(payload)
+            targets = [c.out for c in hub.clients.values()
+                       if c is not client and c.watching == client.session_id
+                       and c.voice_channel == client.voice_channel]
+        sent = 0
+        for q in targets:
+            if q.qsize() > SCREEN_VIEWER_BACKLOG:
+                continue
+            _put(q, packet)
+            sent += 1
+        return sent
 
 
 manager = ChannelManager()

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import collab, runtime
+from . import branchcheck, channels, collab, editorctx, runtime, verification
 from .runtime import RequestError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -20,8 +20,98 @@ MCP_SESSION_IDLE_SECONDS = int(os.environ.get("QNB_MCP_IDLE_SECONDS", "180"))
 SERVER_INSTRUCTIONS = (
     "QNB 상시 대기 MCP 서버입니다. 모든 파일 편집은 백엔드 스테이징 영역에서 "
     "Automerge CRDT로 병합되어 연결된 브라우저 협업자에게 즉시 브로드캐스팅되며, "
-    "스테이징 파일을 점유한 활성 사용자(브라우저/MCP)가 0명이 되면 자동으로 VM 디스크에 저장 후 스테이징에서 내립니다."
+    "스테이징 파일을 점유한 활성 사용자(브라우저/MCP)가 0명이 되면 자동으로 VM 디스크에 저장 후 스테이징에서 내립니다. "
+    "qnb_editor_context로 이 토큰 사용자가 IDE에서 지금 보고 있는 파일 · 커서 줄 · 드래그한 선택 영역 · 화면에 보이는 코드 · "
+    "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
+    "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다."
 )
+
+EDITOR_TOOLS = [
+    {
+        "name": "qnb_editor_context",
+        "description": "이 MCP 토큰의 사용자가 IDE에서 지금 보고 있는 것을 반환합니다: 열린 파일 경로와 이름, 언어, 커서 위치와 그 줄의 "
+                       "코드, 드래그로 선택한 영역(위치와 텍스트), 화면에 보이는 줄 범위와 코드, 열린 파일 목록, 다중 열 편집기의 "
+                       "파일들. 브라우저 탭이 여러 개면 가장 최근에 포커스된 탭이 active입니다. 사용자마다 따로 관리됩니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_visible": {"type": "boolean", "default": True, "description": "화면에 보이는 코드 포함"},
+                "include_selection": {"type": "boolean", "default": True, "description": "선택 영역 텍스트 포함"},
+                "include_file": {"type": "boolean", "default": False, "description": "열린 파일 전체 내용도 포함"},
+                "session_id": {"type": "string", "description": "특정 브라우저 탭(sessions[].sessionId)의 컨텍스트"},
+            },
+        },
+    },
+    {
+        "name": "qnb_editor_wait_for_change",
+        "description": "사용자의 편집기 컨텍스트(파일 · 커서 · 선택 · 스크롤)가 since_version 이후로 바뀔 때까지 기다렸다가 새 컨텍스트를 "
+                       "반환합니다(롱 폴링, 최대 30초). 알림을 받을 수 없는 클라이언트에서 실시간으로 따라가는 데 씁니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_version": {"type": "integer", "minimum": 0, "description": "이전 응답의 version"},
+                "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 30, "default": 25},
+            },
+            "required": ["since_version"],
+        },
+    },
+    {
+        "name": "qnb_analyze_code",
+        "description": "파일(또는 그 안의 함수 하나)을 Z3로 분석합니다: 조건문마다 참/거짓이 될 수 있는지와 그 입력, 반복문의 반복 "
+                       "횟수 · 종료 여부 · 무한 루프 입력, 0으로 나누기 · 인덱스 범위 경고, 그리고 함수마다 부수 효과(매개변수 · "
+                       "전역 · 객체 상태 변경, 입출력, 난수, 외부 호출)를 반환합니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "분석할 파일 (생략하면 사용자가 보고 있는 파일)"},
+                "function": {"type": "string", "description": "이 함수만 분석"},
+            },
+        },
+    },
+    {
+        "name": "qnb_function_verifications",
+        "description": "파일의 함수마다 Lean 검증 상태를 반환합니다: verified(대응 Lean 정리가 통과, IDE에 초록 체크), "
+                       "unbound(연결된 정리 없음), failed(검사 실패), stale-code(검증 후 함수가 바뀜), stale-lean(Lean 파일이 바뀌어 "
+                       "다시 검사 중), missing-lean.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "소스 파일 (생략하면 사용자가 보고 있는 파일)"}},
+        },
+    },
+    {
+        "name": "qnb_verify_function",
+        "description": "함수 하나를 Lean 정리 하나와 1대1로 연결하고 즉시 Lean으로 검사합니다. 정리가 sorry나 허용되지 않은 공리 없이 "
+                       "통과해야 검증 완료가 되며, 이미 다른 함수에 연결된 정리는 쓸 수 없습니다. 함수나 Lean 파일이 바뀌면 다시 "
+                       "검사해야 합니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "함수가 있는 소스 파일"},
+                "function": {"type": "string", "description": "함수 이름 또는 qnb_function_verifications의 key"},
+                "lean_path": {"type": "string", "description": "정리가 들어 있는 .lean 파일"},
+                "lean_decl": {"type": "string", "description": "정리 이름 (네임스페이스 포함 가능)"},
+            },
+            "required": ["path", "function", "lean_path", "lean_decl"],
+        },
+    },
+    {
+        "name": "qnb_unbind_function_verification",
+        "description": "함수와 Lean 정리의 연결을 해제합니다(체크 표시가 사라지고 그 정리를 다른 함수에 연결할 수 있게 됩니다).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "function": {"type": "string"}},
+            "required": ["path", "function"],
+        },
+    },
+]
+
+RESOURCES = [{
+    "uri": editorctx.RESOURCE_URI,
+    "name": "editor-context",
+    "title": "현재 편집기 컨텍스트",
+    "description": "사용자가 IDE에서 보고 있는 파일 · 커서 · 선택 영역 · 보이는 코드 (구독하면 바뀔 때마다 notifications/resources/updated)",
+    "mimeType": "application/json",
+}]
 
 TOOLS = [
     {
@@ -259,6 +349,92 @@ def _call_tool(name, args, workspace, actor, mcp_session_id):
             recursive=args.get("recursive", True),
         )
 
+    if name in EDITOR_TOOL_NAMES:
+        return _call_editor_tool(name, args, workspace, actor)
+
+    raise RequestError(f"알 수 없는 MCP 도구입니다: {name}", 404)
+
+
+def _reader(workspace):
+    owner_id, vm_id = workspace["owner_id"], workspace["vm_id"]
+    return lambda path: collab.staging.read_effective_text(owner_id, vm_id, runtime.path(path))
+
+
+def _verification_changed(owner_id, path):
+    channels.manager._broadcast(owner_id, {"type": "verification", "path": path})
+
+
+def _editor_snapshot(workspace, actor, *, include_visible=True, include_selection=True, include_file=False,
+                     session_id=None):
+    account_id = actor.get("accountId")
+    snap = editorctx.hub.snapshot(account_id, session_id=session_id, include_visible=include_visible,
+                                  include_selection=include_selection)
+    active = snap["active"]
+    if active:
+        active["sameWorkspace"] = active.get("workspaceOwnerId") == workspace["owner_id"]
+        if include_file and active.get("path"):
+            if active["sameWorkspace"]:
+                try:
+                    active["fileText"] = _reader(workspace)(active["path"])
+                except RequestError as err:
+                    active["fileTextError"] = str(err)
+            else:
+                active["fileTextError"] = "사용자가 이 MCP 토큰과 다른 워크스페이스의 파일을 보고 있습니다."
+    if not snap["connected"]:
+        snap["hint"] = "이 사용자의 IDE가 열려 있지 않습니다. 브라우저에서 QNB IDE를 열면 실시간으로 공유됩니다."
+    return snap
+
+
+def _target_path(args, workspace, actor):
+    path = args.get("path")
+    if path:
+        return runtime.path(path)
+    active = editorctx.hub.snapshot(actor.get("accountId"), include_visible=False, include_selection=False)["active"]
+    if not active or not active.get("path"):
+        raise RequestError("path를 지정하거나 IDE에서 파일을 여세요.")
+    return runtime.path(active["path"])
+
+
+def _call_editor_tool(name, args, workspace, actor):
+    owner_id = workspace["owner_id"]
+    if name == "qnb_editor_context":
+        return _editor_snapshot(
+            workspace, actor, include_visible=args.get("include_visible", True) is not False,
+            include_selection=args.get("include_selection", True) is not False,
+            include_file=bool(args.get("include_file")), session_id=args.get("session_id") or None)
+    if name == "qnb_editor_wait_for_change":
+        since = args.get("since_version")
+        if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+            raise RequestError("since_version은 0 이상의 정수여야 합니다.")
+        timeout = args.get("timeout_seconds", 25)
+        timeout = 25.0 if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) else min(30.0, max(0.0, timeout))
+        version = editorctx.hub.wait(actor.get("accountId"), since, timeout)
+        snap = _editor_snapshot(workspace, actor)
+        snap["changed"] = version > since
+        return snap
+    if name == "qnb_analyze_code":
+        path = _target_path(args, workspace, actor)
+        code = _reader(workspace)(path)
+        try:
+            return branchcheck.analyze(code, None, path, args.get("function") or None)
+        except branchcheck.AnalysisError as err:
+            raise RequestError(str(err)) from err
+    if name == "qnb_function_verifications":
+        path = _target_path(args, workspace, actor)
+        reader = _reader(workspace)
+        recheck = lambda row, text: verification.schedule_recheck(
+            owner_id, workspace["vm_id"], row, text, lambda p: _verification_changed(owner_id, p))
+        return verification.status(owner_id, path, reader(path), None, reader, recheck=recheck)
+    if name == "qnb_verify_function":
+        result = verification.verify(owner_id, workspace["vm_id"], actor.get("accountId"), args.get("path"),
+                                     args.get("function"), args.get("lean_path"), args.get("lean_decl"),
+                                     _reader(workspace))
+        _verification_changed(owner_id, runtime.path(args.get("path")))
+        return result
+    if name == "qnb_unbind_function_verification":
+        result = verification.unbind(owner_id, args.get("path"), args.get("function"))
+        _verification_changed(owner_id, runtime.path(args.get("path")))
+        return result
     raise RequestError(f"알 수 없는 MCP 도구입니다: {name}", 404)
 
 
@@ -310,6 +486,7 @@ class McpSessionHub:
                 "last_seen": now,
                 "sse_queues": set(),
                 "sse_owned": bool(sse_owned),
+                "subscriptions": set(),
             }
         collab.staging.register_client(workspace["owner_id"], session_id, actor)
         return session_id
@@ -329,6 +506,7 @@ class McpSessionHub:
                     "last_seen": time.monotonic(),
                     "sse_queues": {q},
                     "sse_owned": bool(sse_owned),
+                    "subscriptions": set(),
                 }
             else:
                 entry["sse_queues"].add(q)
@@ -389,6 +567,25 @@ class McpSessionHub:
         events = collab.staging.unregister_client(owner_id, session_id)
         return {"released": True, "sessionId": session_id, "events": events}
 
+    def set_subscription(self, session_id, uri, on):
+        with self._lock:
+            entry = self._sessions.get(session_id)
+            if entry is None:
+                return False
+            subs = entry.setdefault("subscriptions", set())
+            (subs.add if on else subs.discard)(uri)
+            return True
+
+    def notify_account(self, account_id, uri):
+        """Send notifications/resources/updated to this account's sessions subscribed to ``uri``."""
+        with self._lock:
+            targets = [sid for sid, e in self._sessions.items()
+                       if e.get("account_id") == account_id and uri in e.get("subscriptions", ()) and e["sse_queues"]]
+        message = {"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}}
+        for sid in targets:
+            self.push_sse_message(sid, message)
+        return len(targets)
+
     def reap_expired(self, now=None):
         current = time.monotonic() if now is None else now
         expired = []
@@ -402,6 +599,9 @@ class McpSessionHub:
 
 
 hub = McpSessionHub()
+EDITOR_TOOL_NAMES = {tool["name"] for tool in EDITOR_TOOLS}
+TOOLS = TOOLS + EDITOR_TOOLS
+editorctx.hub.add_listener(lambda account_id, version: hub.notify_account(account_id, editorctx.RESOURCE_URI))
 
 
 def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
@@ -430,8 +630,9 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
             "id": req_id,
             "result": {
                 "protocolVersion": negotiated,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "qnb-mcp", "version": "1.1.0"},
+                "capabilities": {"tools": {"listChanged": False},
+                                 "resources": {"subscribe": True, "listChanged": False}},
+                "serverInfo": {"name": "qnb-mcp", "version": "1.2.0"},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         }, 200
@@ -441,6 +642,28 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}, 200
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}, 200
+
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}, 200
+
+    if method == "resources/read":
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if uri != editorctx.RESOURCE_URI:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": f"Resource not found: {uri}"}}, 200
+        snap = _editor_snapshot(workspace, actor)
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": [{
+            "uri": uri, "mimeType": "application/json", "text": json.dumps(snap, ensure_ascii=False, indent=2),
+        }]}}, 200
+
+    if method in ("resources/subscribe", "resources/unsubscribe"):
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if uri != editorctx.RESOURCE_URI:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": f"Resource not found: {uri}"}}, 200
+        hub.set_subscription(mcp_session_id, uri, method == "resources/subscribe")
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}, 200
 
     if method == "tools/call":
         tool_name = params.get("name")
@@ -516,6 +739,34 @@ def _post_remote(url, token, session_id, workspace_owner, payload):
         }
 
 
+def _relay_notifications(url, token, session_id, workspace_owner, write, stop):
+    """Keep a GET event stream open and forward server notifications (resource updates) to stdout."""
+    delay = 1.0
+    while not stop.is_set():
+        headers = {"Accept": "text/event-stream", "Authorization": f"Bearer {token}", "Mcp-Session-Id": session_id}
+        if workspace_owner:
+            headers["X-QNB-Workspace-Owner"] = str(workspace_owner)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=60) as resp:
+                delay = 1.0
+                for raw in resp:
+                    if stop.is_set():
+                        return
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        msg = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict) and "method" in msg and "id" not in msg:
+                        write(msg)
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        stop.wait(delay)
+        delay = min(delay * 2, 30.0)
+
+
 def main():
     base_url = os.environ.get("QNB_URL", "https://qnb.p-e.kr").rstrip("/")
     token = os.environ.get("QNB_MCP_TOKEN", "").strip()
@@ -526,6 +777,15 @@ def main():
 
     endpoint = f"{base_url}/mcp"
     session_id = "mcp-" + uuid.uuid4().hex[:12]
+    out_lock = threading.Lock()
+    stop = threading.Event()
+
+    def write(obj):
+        with out_lock:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    relay = None
 
     try:
         for line in sys.stdin:
@@ -536,14 +796,17 @@ def main():
                 msg = json.loads(stripped)
             except ValueError as err:
                 out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(err)}}
-                sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+                write(out)
                 continue
             response = _post_remote(endpoint, token, session_id, workspace_owner, msg)
             if response is not None and "id" in msg and msg["id"] is not None:
-                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+                write(response)
+            if relay is None and isinstance(msg, dict) and msg.get("method") == "initialize":
+                relay = threading.Thread(target=_relay_notifications, name="qnb-mcp-notify", daemon=True,
+                                         args=(endpoint, token, session_id, workspace_owner, write, stop))
+                relay.start()
     finally:
+        stop.set()
         _post_remote(endpoint, token, session_id, workspace_owner, {
             "jsonrpc": "2.0",
             "id": "cleanup",

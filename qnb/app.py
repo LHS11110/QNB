@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, visualize, vmmetrics, memdb
+from . import auth, branchcheck, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1096,6 +1096,9 @@ def serve_collab_connection(ws):
                 elif msg_type == "cursor":
                     collab.staging.update_cursor(owner_id, data.get("path"), session_id, actor, data.get("cursorLine"))
                     res = None
+                elif msg_type == "editor_context":
+                    # what this user is looking at, for their own MCP agents (kept per account)
+                    res = editorctx.hub.update(account["id"], session_id, workspace, data.get("context"))
                 elif msg_type == "fs_mutate":
                     res = collab.staging.mutate_fs(
                         workspace,
@@ -1124,6 +1127,7 @@ def serve_collab_connection(ws):
         pass
     finally:
         collab.staging.unregister_client(owner_id, session_id)
+        editorctx.hub.remove_session(account["id"], session_id)
 
 
 @app.post("/api/channels/files")
@@ -1211,7 +1215,10 @@ def serve_channels_connection(ws):
             if frame is None:
                 continue
             if isinstance(frame, bytes):
-                hub.relay_voice(owner_id, client, frame)
+                if frame.startswith(channels.SCREEN_MAGIC):
+                    hub.relay_screen(owner_id, client, frame[len(channels.SCREEN_MAGIC):])
+                else:
+                    hub.relay_voice(owner_id, client, frame)
                 continue
             try:
                 data = json.loads(frame)
@@ -1252,6 +1259,14 @@ def serve_channels_connection(ws):
                     res = hub.leave_voice(owner_id, client)
                 elif kind == "voice_mute":
                     res = hub.set_muted(owner_id, client, data.get("muted"))
+                elif kind == "screen_start":
+                    res = hub.start_screen(owner_id, client)
+                elif kind == "screen_stop":
+                    res = hub.stop_screen(owner_id, client)
+                elif kind == "screen_watch":
+                    res = hub.watch_screen(owner_id, client, data.get("session"))
+                elif kind == "screen_unwatch":
+                    res = hub.unwatch_screen(owner_id, client)
                 else:
                     raise RequestError("지원하지 않는 채널 명령입니다.")
                 # Deliver broadcasts queued before this command first, so a reply is never
@@ -1733,13 +1748,90 @@ def visualize_operation(data):
     if lang == "python":
         return visualize.trace_python_script(vm_id, file_path, code)
     if lang in ("cpp", "java", "rust"):
-        return stepper.trace(vm_id, file_path, code, lang)
+        return stepper.trace(vm_id, file_path, code, lang, entry=data.get("entry"))
     return _run_lean_document(vm_id, g.workspace["owner_id"], file_path, code, want_viz=True)
 
 
 @app.post("/api/visualize")
 def visualize_route():
     return jsonify(visualize_operation(payload()))
+
+
+def _workspace_reader(workspace):
+    owner_id, vm_id = workspace["owner_id"], workspace["vm_id"]
+    return lambda path: collab.staging.read_effective_text(owner_id, vm_id, runtime.path(path))
+
+
+def _verification_changed(owner_id, path):
+    """Tell every open IDE of the workspace to refresh the checks of ``path``."""
+    channels.manager._broadcast(owner_id, {"type": "verification", "path": path})
+
+
+def verification_status(workspace, path, code=None, language=None):
+    reader = _workspace_reader(workspace)
+    path = runtime.path(path)
+    if not isinstance(code, str):
+        code = reader(path)
+    owner_id, vm_id = workspace["owner_id"], workspace["vm_id"]
+    recheck = lambda row, lean_text: verification.schedule_recheck(
+        owner_id, vm_id, row, lean_text, lambda p: _verification_changed(owner_id, p))
+    return verification.status(owner_id, path, code, language, reader, recheck=recheck)
+
+
+def verify_function(workspace, account_id, data):
+    result = verification.verify(
+        workspace["owner_id"], workspace["vm_id"], account_id, data.get("path"), data.get("function"),
+        data.get("leanPath"), data.get("leanDecl"), _workspace_reader(workspace),
+    )
+    _verification_changed(workspace["owner_id"], runtime.path(data.get("path")))
+    return result
+
+
+@app.post("/api/verifications/status")
+def verification_status_route():
+    data = payload()
+    return jsonify(verification_status(g.workspace, data.get("path"), data.get("code"), data.get("language")))
+
+
+@app.post("/api/verifications/verify")
+def verification_verify_route():
+    return jsonify(verify_function(g.workspace, g.account["id"], payload()))
+
+
+@app.post("/api/verifications/unbind")
+def verification_unbind_route():
+    data = payload()
+    result = verification.unbind(g.workspace["owner_id"], data.get("path"), data.get("function"))
+    _verification_changed(g.workspace["owner_id"], runtime.path(data.get("path")))
+    return jsonify(result)
+
+
+@app.get("/api/verifications")
+def verification_list_route():
+    return jsonify(verifications=store.list_verifications(g.workspace["owner_id"]))
+
+
+# Z3 queries are CPU-bound; a few at a time keeps the web workers responsive.
+branch_analyses = BoundedSemaphore(4)
+
+
+@app.post("/api/branch-analysis")
+def branch_analysis_route():
+    """Decide with Z3 which branches and loop conditions of a file can be taken (the code is only parsed)."""
+    data = payload()
+    code = data.get("code")
+    if not isinstance(code, str):
+        raise RequestError("분석할 코드 문자열이 필요합니다.")
+    path = data.get("path") if isinstance(data.get("path"), str) else ""
+    function = data.get("function") if isinstance(data.get("function"), str) else None
+    if not branch_analyses.acquire(timeout=5):
+        raise RequestError("다른 분기 분석이 진행 중입니다. 잠시 후 다시 시도하세요.", 429)
+    try:
+        return jsonify(branchcheck.analyze(code, data.get("language"), path, function))
+    except branchcheck.AnalysisError as err:
+        raise RequestError(str(err)) from err
+    finally:
+        branch_analyses.release()
 
 
 def _category_database():

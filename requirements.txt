@@ -4,3 +4,4 @@ gunicorn==23.0.0
 psycopg[binary]==3.2.9
 cryptography==44.0.2
 qrcode==8.2
+z3-solver==5.4.1.0

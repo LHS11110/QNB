@@ -515,6 +515,7 @@ function connectCollab() {
       collabSocket = socket;
       collabConnectPromise = null;
       updatePresenceHeader();
+      setTimeout(() => publishEditorContext(true), 0);
       resolve(socket);
     }, { once: true });
 
@@ -1922,26 +1923,244 @@ function markDirty(tab) {
 const editors = new Map();
 const editingMarkdown = new WeakSet();
 
+/* Undo history outlives the editor: switching tabs or views destroys editors, so each one's history
+ * is kept here (by file path, or by notebook cell) and handed to the next editor of the same text. */
+const editorHistory = new Map();
+const EDITOR_HISTORY_FILES = 60;
+let historyEditor = null; // the editor the undo / redo buttons act on (last focused)
+
+function keepEditorHistory(editor) {
+  if (!editor?.historyKey) return;
+  try {
+    const snapshot = editor.saveHistory();
+    editorHistory.delete(editor.historyKey);
+    editorHistory.set(editor.historyKey, snapshot);
+    while (editorHistory.size > EDITOR_HISTORY_FILES) editorHistory.delete(editorHistory.keys().next().value);
+  } catch {
+    // keep going without history for this file
+  }
+}
+
 function mountEditor(key, host, options) {
-  const fullOptions = { ...options, theme: currentTheme() };
+  const historyKey = options.historyKey ?? key;
+  const filePath = typeof historyKey === "string" ? historyKey : null;
+  const fullOptions = {
+    ...options, theme: currentTheme(),
+    onHistory: () => { if (historyEditor === editors.get(key) || editorColumns.includes(key)) updateUndoButtons(); },
+    onChange: (text) => {
+      options.onChange?.(text);
+      if (filePath) scheduleVerificationRefresh(filePath);
+    },
+    onContext: (ed) => {
+      if (ed.view.hasFocus) contextEditor = ed;
+      publishEditorContext();
+    },
+  };
   let editor = editors.get(key);
+  if (editor && editor.historyKey !== historyKey) {
+    // the same slot now shows another file: keep the old file's history, start from the new one's
+    keepEditorHistory(editor);
+    editor.view.destroy();
+    editor.view.dom.remove();
+    editors.delete(key);
+    editor = null;
+  }
   if (editor) editor.update(fullOptions);
   else {
-    editor = new QNBEditing.CodeEditor(fullOptions);
+    editor = new QNBEditing.CodeEditor({ ...fullOptions, history: editorHistory.get(historyKey) });
+    editor.historyKey = historyKey;
     editors.set(key, editor);
+    const own = editor;
+    editor.view.dom.addEventListener("focusin", () => { historyEditor = own; contextEditor = own; updateUndoButtons(); });
+    if (filePath) applyVerificationMarks(filePath, editor);
   }
   if (editor.view.dom.parentNode !== host) host.replaceChildren(editor.view.dom);
+  if (!historyEditor || !historyEditor.view.dom.isConnected) {
+    historyEditor = editor;
+    updateUndoButtons();
+  }
   return editor.view;
 }
 
 function retainEditors(keys) {
   for (const [key, editor] of editors) {
     if (keys.has(key)) continue;
+    keepEditorHistory(editor);
+    if (historyEditor === editor) historyEditor = null;
+    if (contextEditor === editor) contextEditor = null;
     editor.view.destroy();
     editor.view.dom.remove();
     editors.delete(key);
   }
 }
+
+/* ---------- live editor context, streamed to the backend for this user's own MCP agents ---------- */
+
+let contextEditor = null;
+let contextTimer = null;
+let contextLastSent = 0;
+let contextLastJson = "";
+const CONTEXT_INTERVAL_MS = 150;
+
+function editorFilePath(editor) {
+  return editor && typeof editor.historyKey === "string" ? editor.historyKey : active;
+}
+
+function buildEditorContext() {
+  let editor = contextEditor && contextEditor.view.dom.isConnected ? contextEditor : null;
+  if (!editor && active) editor = editorInstanceForPath(active);
+  if (editor && !editor.view.dom.isConnected) editor = null;
+  const path = editor ? editorFilePath(editor) : active;
+  const tab = path ? tabs.get(path) : null;
+  const snapshot = editor ? editor.contextSnapshot() : {};
+  let cell = null;
+  if (editor && typeof editor.historyKey !== "string" && tab?.cells) {
+    const index = tab.cells.indexOf(editor.historyKey);
+    cell = index >= 0 ? index + 1 : null;
+  }
+  return {
+    path: path || null,
+    language: path ? fileLanguage(path) : null,
+    ...snapshot,
+    focused: document.hasFocus() && !document.hidden,
+    dirty: Boolean(tab?.dirty),
+    view: graphVisible ? "graph" : isMultiColumn() ? "columns" : "editor",
+    cell,
+    openFiles: [...tabs.keys()],
+    columns: isMultiColumn() ? editorColumns.map((c) => c.path).filter(Boolean) : [],
+  };
+}
+
+function sendEditorContext() {
+  contextTimer = null;
+  if (!collabSocket || collabSocket.readyState !== WebSocket.OPEN) return;
+  let context;
+  try { context = buildEditorContext(); } catch { return; }
+  const json = JSON.stringify(context);
+  if (json === contextLastJson) return;
+  contextLastJson = json;
+  contextLastSent = Date.now();
+  try { collabSocket.send(JSON.stringify({ type: "editor_context", context })); } catch { /* reconnect resends */ }
+}
+
+/* Throttled: at most one snapshot per 150 ms, always including the latest state. */
+function publishEditorContext(immediate = false) {
+  if (immediate) {
+    clearTimeout(contextTimer);
+    contextLastJson = "";
+    sendEditorContext();
+    return;
+  }
+  if (contextTimer) return;
+  contextTimer = setTimeout(sendEditorContext, Math.max(0, CONTEXT_INTERVAL_MS - (Date.now() - contextLastSent)));
+}
+
+for (const type of ["focus", "blur"]) window.addEventListener(type, () => publishEditorContext());
+document.addEventListener("visibilitychange", () => publishEditorContext());
+
+/* ---------- function ↔ Lean verification: green check above verified function definitions ---------- */
+
+const verificationState = new Map(); // path -> { text, functions }
+const verificationTimers = new Map();
+const VERIFIABLE = /\.(py|c|cc|cpp|cxx|h|hpp|java|js|mjs|cjs|ts|rs)$/i;
+
+function visibleCodePaths() {
+  const paths = new Set();
+  if (graphVisible) return paths;
+  if (isMultiColumn()) {
+    for (const col of editorColumns) if (col.path) paths.add(col.path);
+  } else if (active) {
+    paths.add(active);
+  }
+  return [...paths].filter((p) => VERIFIABLE.test(p));
+}
+
+function scheduleVerificationRefresh(path, delay = 700) {
+  if (!VERIFIABLE.test(path || "")) return;
+  clearTimeout(verificationTimers.get(path));
+  verificationTimers.set(path, setTimeout(() => {
+    verificationTimers.delete(path);
+    refreshVerification(path).catch(() => {});
+  }, delay));
+}
+
+async function refreshVerification(path) {
+  const text = studioHost.fileText(path);
+  if (text === null || text === undefined) return;
+  const result = await api("/api/verifications/status", { path, code: text });
+  if (studioHost.fileText(path) !== text) {  // edited while asking: the lines no longer match
+    scheduleVerificationRefresh(path);
+    return;
+  }
+  verificationState.set(path, { text, functions: result.functions || [] });
+  applyVerificationMarks(path);
+  window.dispatchEvent(new CustomEvent("qnb:verification-status", { detail: { path, result } }));
+}
+
+function applyVerificationMarks(path, only = null) {
+  const state = verificationState.get(path);
+  const marks = (state?.functions || []).filter((f) => f.verified).map((f) => ({
+    line: f.startLine || f.line,
+    label: `Lean 검증됨 · ${f.lean.decl}`,
+    title: `${f.name} ↔ Lean 정리 ${f.lean.decl} (${f.lean.path})\n${f.message || ""}`,
+  }));
+  for (const editor of only ? [only] : editors.values()) {
+    if (typeof editor.historyKey !== "string" || editor.historyKey !== path) continue;
+    // marks computed for older text would sit on the wrong lines: wait for the refresh instead
+    const current = editor.view.state.doc.toString();
+    editor.setVerifiedMarks(state && state.text === current ? marks : []);
+    if (!state || state.text !== current) scheduleVerificationRefresh(path, 300);
+  }
+}
+
+window.addEventListener("qnb:verification", (event) => {
+  const path = event.detail?.path;
+  if (path && tabs.has(path)) scheduleVerificationRefresh(path, 0);
+});
+
+/* The editor the toolbar's undo / redo act on: the last focused one while it is on screen, else the
+ * active file's (single view or the active column). */
+function undoTarget() {
+  if (historyEditor && historyEditor.view.dom.isConnected && [...editors.values()].includes(historyEditor)) return historyEditor;
+  const editor = active ? editorInstanceForPath(active) : null;
+  return editor && editor.view.dom.isConnected ? editor : null;
+}
+
+function updateUndoButtons() {
+  for (const col of editorColumns) {
+    const ui = colNodes.get(col);
+    const editor = editors.get(col);
+    if (!ui?.undoBtn) continue;
+    const depth = editor?.historyDepth?.() || { undo: 0, redo: 0 };
+    ui.undoBtn.hidden = ui.redoBtn.hidden = !editor;
+    ui.undoBtn.disabled = busy || depth.undo === 0;
+    ui.redoBtn.disabled = busy || depth.redo === 0;
+    ui.undoBtn.title = `이 열 실행 취소 (Ctrl+Z) · ${depth.undo}/${QNBEditing.HISTORY_LIMIT || 1000}단계 저장됨`;
+  }
+  const undoButton = $("undo-edit");
+  const redoButton = $("redo-edit");
+  if (!undoButton || !redoButton) return;
+  const editor = undoTarget();
+  const depth = editor?.historyDepth?.() || { undo: 0, redo: 0, limit: QNBEditing.HISTORY_LIMIT || 1000 };
+  const readOnly = busy || Boolean(editor?.view.state.readOnly);
+  undoButton.disabled = !editor || readOnly || depth.undo === 0;
+  redoButton.disabled = !editor || readOnly || depth.redo === 0;
+  undoButton.title = `실행 취소 (Ctrl+Z) · ${depth.undo}/${depth.limit}단계 저장됨`;
+  redoButton.title = `다시 실행 (Ctrl+Shift+Z / Ctrl+Y) · ${depth.redo}단계`;
+}
+
+function runHistoryCommand(kind) {
+  const editor = undoTarget();
+  if (!editor || busy) return;
+  if (kind === "undo") editor.undo();
+  else editor.redo();
+  editor.view.focus();
+  historyEditor = editor;
+  updateUndoButtons();
+}
+
+$("undo-edit")?.addEventListener("click", () => runHistoryCommand("undo"));
+$("redo-edit")?.addEventListener("click", () => runHistoryCommand("redo"));
 
 function fileLanguage(path) {
   return {
@@ -1998,7 +2217,7 @@ function renderPlainFile(tab, minimalDiff = false) {
   // .plot files draw live in the 좌표계 pane; opening one brings the pane forward.
   if (language === "plot") window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
   mountEditor(tab, $("file-content"), {
-    text: tab.text, language, label: "파일 내용", readOnly: busy, minimalDiff,
+    text: tab.text, language, label: "파일 내용", readOnly: busy, minimalDiff, historyKey: tab.path,
     onChange(text) {
       tab.text = text;
       tab.notebook = null;
@@ -2006,6 +2225,10 @@ function renderPlainFile(tab, minimalDiff = false) {
       if (!preview.hidden) {
         clearTimeout(tab.previewTimer);
         tab.previewTimer = setTimeout(() => renderFilePreview(tab, preview, tab.text), language === "markdown" ? 0 : 250);
+      }
+      if (language === "rust") {
+        clearTimeout(tab.rustEntryTimer);
+        tab.rustEntryTimer = setTimeout(() => { if (activeTab() === tab) refreshRustEntry(tab); }, 400);
       }
       if (language === "plot") {
         clearTimeout(tab.plotTimer);
@@ -2084,6 +2307,187 @@ function updateRunButtonState() {
   }
 }
 
+/* ---------- Rust: debug one function with chosen or random arguments ---------- */
+
+const rustEntryIsVisible = (tab) => Boolean(tab && !tab.preview && !(isNotebook(tab.path) && !tab.jsonMode)
+  && fileLanguage(tab.path) === "rust" && window.QNBRustFn);
+
+/* Re-read the file's functions, keep the chosen one (matched by signature, then by name) and its values. */
+function refreshRustEntry(tab) {
+  const select = $("rust-entry");
+  const panel = $("rust-entry-panel");
+  if (!select || !panel) return;
+  if (!rustEntryIsVisible(tab)) {
+    select.hidden = true;
+    panel.hidden = true;
+    return;
+  }
+  const fns = window.QNBRustFn.parse(tab.text || "");
+  tab.rustFns = fns;
+  const choices = fns.filter((fn) => !fn.isMain);
+  const state = tab.rustEntry;
+  if (state) {
+    const exact = choices.find((fn) => window.QNBRustFn.key(fn) === state.key);
+    const same = exact || choices.find((fn) => fn.name === state.name && (fn.implType || "") === (state.implType || ""));
+    if (!same) tab.rustEntry = null;
+    else if (!exact) adoptRustEntry(tab, same);
+  }
+  select.hidden = false;
+  const options = [new Option(fns.some((fn) => fn.isMain) ? "진입점: main() 전체 실행" : "진입점: 크레이트의 main()", "")];
+  for (const fn of choices) {
+    const label = window.QNBRustFn.signature(fn);
+    options.push(new Option(`함수: ${label.length > 70 ? label.slice(0, 69) + "…" : label}`, window.QNBRustFn.key(fn)));
+  }
+  const signature = options.map((o) => o.value + "\u0000" + o.text).join("\u0001");
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.replaceChildren(...options);
+  }
+  select.value = tab.rustEntry?.key || "";
+  select.disabled = !choices.length;
+  select.title = choices.length
+    ? "디버깅을 시작할 함수: main 대신 함수 하나를 골라 매개변수 값을 넣고 그 함수만 단계 실행"
+    : "이 파일에는 따로 디버깅할 함수가 없습니다";
+  renderRustEntryPanel(tab);
+}
+
+/* Point the stored choice at `fn` (after an edit changed its signature), keeping values by parameter name. */
+function adoptRustEntry(tab, fn) {
+  const old = tab.rustEntry || { values: {} };
+  const fresh = window.QNBRustFn.defaults(fn, tab.rustFns || []);
+  const values = {};
+  fn.params.forEach((p, i) => { values[p.name] = old.values?.[p.name] ?? fresh.args[i]; });
+  tab.rustEntry = {
+    key: window.QNBRustFn.key(fn), name: fn.name, implType: fn.implType, reroll: Boolean(old.reroll),
+    self: fn.selfKind ? (old.self ?? fresh.self) : null, values,
+  };
+}
+
+function currentRustFn(tab) {
+  const key = tab?.rustEntry?.key;
+  return key ? (tab.rustFns || []).find((fn) => window.QNBRustFn.key(fn) === key) || null : null;
+}
+
+function rerollRustEntry(tab, onlyName = null) {
+  const fn = currentRustFn(tab);
+  if (!fn) return;
+  const fresh = window.QNBRustFn.defaults(fn, tab.rustFns || []);
+  if (fn.selfKind && (onlyName === null || onlyName === "self")) tab.rustEntry.self = fresh.self;
+  fn.params.forEach((p, i) => {
+    if (onlyName === null || onlyName === p.name) tab.rustEntry.values[p.name] = fresh.args[i];
+  });
+}
+
+function renderRustEntryPanel(tab) {
+  const panel = $("rust-entry-panel");
+  const fn = currentRustFn(tab);
+  panel.hidden = !fn;
+  if (!fn) {
+    panel.dataset.key = "";
+    return;
+  }
+  const state = tab.rustEntry;
+  $("rust-entry-signature").textContent = window.QNBRustFn.signature(fn);
+  $("rust-entry-reroll").checked = Boolean(state.reroll);
+  // keep the inputs (and the caret) while the user types; rebuild only when the function changed
+  const key = tab.path + "\u0000" + state.key;
+  if (panel.dataset.key === key) {
+    for (const input of $("rust-entry-params").querySelectorAll("input[data-param]")) {
+      const name = input.dataset.param;
+      const value = name === "\u0000self" ? state.self : state.values[name];
+      if (document.activeElement !== input && input.value !== value) input.value = value ?? "";
+    }
+    return;
+  }
+  panel.dataset.key = key;
+  const rows = [];
+  const makeRow = (label, type, param, value, hint) => {
+    const row = document.createElement("div");
+    row.className = "rust-entry-row";
+    const name = document.createElement("label");
+    name.className = "rust-entry-name";
+    name.textContent = label;
+    const typeEl = document.createElement("code");
+    typeEl.className = "rust-entry-type";
+    typeEl.textContent = type;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.spellcheck = false;
+    input.dataset.param = param;
+    input.value = value ?? "";
+    input.placeholder = hint;
+    input.setAttribute("aria-label", `${label} 값`);
+    input.addEventListener("input", () => {
+      if (param === "\u0000self") tab.rustEntry.self = input.value;
+      else tab.rustEntry.values[param] = input.value;
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); runPlainFile(tab.path); }
+    });
+    const dice = document.createElement("button");
+    dice.type = "button";
+    dice.className = "quiet rust-entry-dice";
+    dice.textContent = "🎲";
+    dice.title = `${label}에 무작위 값`;
+    dice.addEventListener("click", () => {
+      rerollRustEntry(tab, param === "\u0000self" ? "self" : param);
+      renderRustEntryPanel(tab);
+    });
+    row.append(name, typeEl, input, dice);
+    rows.push(row);
+  };
+  if (fn.selfKind) makeRow("self", `${fn.selfKind} (${fn.implType})`, "\u0000self", state.self, `${fn.implType}::new(…)`);
+  for (const p of fn.params) makeRow(p.name, p.type, p.name, state.values[p.name], "Rust 식");
+  if (!rows.length) {
+    const none = document.createElement("p");
+    none.className = "rust-entry-hint";
+    none.textContent = "매개변수가 없는 함수입니다. 실행하면 이 함수만 단계 실행합니다.";
+    rows.push(none);
+  }
+  $("rust-entry-params").replaceChildren(...rows);
+}
+
+$("rust-entry")?.addEventListener("change", (event) => {
+  const tab = activeTab();
+  if (!tab) return;
+  const fn = (tab.rustFns || []).find((f) => window.QNBRustFn.key(f) === event.target.value);
+  if (!fn) tab.rustEntry = null;
+  else if (tab.rustEntry?.key !== event.target.value) {
+    const keep = tab.rustEntry?.reroll;
+    tab.rustEntry = null;
+    adoptRustEntry(tab, fn);
+    tab.rustEntry.reroll = Boolean(keep);
+  }
+  renderRustEntryPanel(tab);
+});
+$("rust-entry-random")?.addEventListener("click", () => {
+  const tab = activeTab();
+  if (!currentRustFn(tab)) return;
+  rerollRustEntry(tab);
+  renderRustEntryPanel(tab);
+});
+$("rust-entry-reroll")?.addEventListener("change", (event) => {
+  const tab = activeTab();
+  if (tab?.rustEntry) tab.rustEntry.reroll = event.target.checked;
+});
+
+/* The function-level debugging request for a Rust tab, or null to run main. */
+function rustEntryRequest(tab) {
+  if (fileLanguage(tab.path) !== "rust" || !window.QNBRustFn) return null;
+  tab.rustFns = window.QNBRustFn.parse(tab.text || "");
+  const fn = currentRustFn(tab);
+  if (!fn) return null;
+  if (tab.rustEntry.reroll) {
+    rerollRustEntry(tab);
+    if (activeTab() === tab) renderRustEntryPanel(tab);
+  }
+  return {
+    name: fn.name, line: fn.line, implType: fn.implType,
+    self: fn.selfKind ? (tab.rustEntry.self || "") : null,
+    args: fn.params.map((p) => [p.name, tab.rustEntry.values[p.name] ?? ""]),
+  };
+}
+
 async function runPlainFile(targetPath = active) {
   const tab = tabs.get(targetPath);
   if (!tab) return;
@@ -2100,7 +2504,12 @@ async function runPlainFile(targetPath = active) {
   const jobId = beginParallelJob(`${tab.path.split("/").pop()} (${language})`);
   try {
     status(`${tab.path.split("/").pop()} 병렬 실행 및 시각화 중…`);
-    const result = await api("visualize", { path: tab.path, language, code: tab.text });
+    const entry = language === "rust" ? rustEntryRequest(tab) : null;
+    if (entry) {
+      const missing = [...(entry.self === "" ? ["self"] : []), ...entry.args.filter(([, v]) => !String(v).trim()).map(([n]) => n)];
+      if (missing.length) throw new Error(`매개변수 값을 입력하세요: ${missing.join(", ")}`);
+    }
+    const result = await api("visualize", { path: tab.path, language, code: tab.text, ...(entry ? { entry } : {}) });
     tab.plainResult = result;
     if (!graphVisible) {
       if (isMultiColumn()) {
@@ -2242,6 +2651,16 @@ function createColumnUI(col) {
   const dirtyBadge = element("span", "●", "col-dirty");
   dirtyBadge.title = "미저장 변경";
   dirtyBadge.hidden = true;
+  const colHistory = (kind) => {
+    const editor = editors.get(col);
+    if (!editor || busy) return;
+    historyEditor = editor;
+    runHistoryCommand(kind);
+  };
+  const undoBtn = button("↶", () => colHistory("undo"), "quiet col-undo-btn", "이 열 실행 취소 (Ctrl+Z)");
+  const redoBtn = button("↷", () => colHistory("redo"), "quiet col-redo-btn", "이 열 다시 실행 (Ctrl+Shift+Z)");
+  undoBtn.setAttribute("aria-label", "이 열 실행 취소");
+  redoBtn.setAttribute("aria-label", "이 열 다시 실행");
   const runBtn = button("▶ 실행", () => col.path && runPlainFile(col.path), "primary col-run-btn", "이 열의 파일 실행 · 시각화 (Shift+Enter)");
   runBtn.hidden = true;
   const previewBtn = button("미리 보기", () => {
@@ -2269,7 +2688,7 @@ function createColumnUI(col) {
     renderWorkbench();
     renderEntries();
   }, "quiet col-close-btn", "이 열 닫기");
-  toolbar.append(badge, select, dirtyBadge, element("div", undefined, "spacer"), runBtn, previewBtn, saveBtn, closeBtn);
+  toolbar.append(badge, select, dirtyBadge, element("div", undefined, "spacer"), undoBtn, redoBtn, runBtn, previewBtn, saveBtn, closeBtn);
 
   const body = element("div", undefined, "editor-col-body");
   const editorWrap = element("div", undefined, "col-editor-wrap");
@@ -2295,7 +2714,7 @@ function createColumnUI(col) {
   colEl.append(toolbar, body, outputEl);
 
   const ui = {
-    el: colEl, toolbar, badge, select, dirtyBadge, runBtn, previewBtn, saveBtn, closeBtn,
+    el: colEl, toolbar, badge, select, dirtyBadge, undoBtn, redoBtn, runBtn, previewBtn, saveBtn, closeBtn,
     body, editorWrap, editorHost, previewEl, outputEl, outputStatus, outputBody,
   };
 
@@ -2487,6 +2906,7 @@ function renderMultiColumns(minimalDiff = false) {
         window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
       }
       mountEditor(col, ui.editorHost, {
+        historyKey: tab.path,
         text: tab.text,
         language: lang,
         label: `${idx + 1}열 파일 내용`,
@@ -2585,6 +3005,16 @@ function renderWorkbench() {
   $("editor-mode").textContent = "";
   showFileSyncNotice(tab);
   renderActiveCollabBanner(tab);
+  refreshRustEntry(tab);
+  queueMicrotask(() => {  // after this render mounts its editors
+    updateUndoButtons();
+    publishEditorContext();
+    for (const path of visibleCodePaths()) {
+      if (!verificationState.has(path) || verificationState.get(path).text !== studioHost.fileText(path)) {
+        scheduleVerificationRefresh(path, 50);
+      }
+    }
+  });
   if (graphVisible) {
     retainEditors(new Set());
     return;
@@ -3554,6 +3984,28 @@ const studioHost = {
     editorInstanceForPath(norm)?.setHighlightLine(line, kind, scroll);
   },
   runPlainFile,
+  /* Branch analysis → function debugging: pick a Rust function as the entry, fill its parameters with a
+   * witness input found by Z3 and run it step by step. */
+  async debugRustFunction(filePath, name, values) {
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    if (graphVisible) { graphVisible = false; renderWorkbench(); renderEntries(); }
+    if (active !== norm) await openFile(norm);
+    const tab = tabs.get(norm);
+    if (!tab || !rustEntryIsVisible(tab)) return false;
+    refreshRustEntry(tab);
+    const fn = (tab.rustFns || []).find((f) => !f.isMain && f.name === name);
+    if (!fn) return false;
+    adoptRustEntry(tab, fn);
+    for (const [param, value] of Object.entries(values || {})) {
+      if (Object.hasOwn(tab.rustEntry.values, param)) tab.rustEntry.values[param] = value;
+    }
+    tab.rustEntry.reroll = false;
+    refreshRustEntry(tab);
+    await runPlainFile(norm);
+    return true;
+  },
+  verificationFor: (filePath) => verificationState.get(filePath) || null,
+  refreshVerification: (filePath) => refreshVerification(filePath),
   /* Tutorial helpers: the editor text, a line's on-screen box and in-place text replacement. */
   fileText(filePath) {
     const norm = filePath.startsWith("/") ? filePath : "/" + filePath;

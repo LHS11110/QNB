@@ -102,6 +102,22 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
     last_used_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS mcp_tokens_account ON mcp_tokens (account_id);
+CREATE TABLE IF NOT EXISTS function_verifications (
+    owner_id INTEGER NOT NULL REFERENCES accounts(id),
+    path TEXT NOT NULL,
+    function_key TEXT NOT NULL,
+    function_name TEXT NOT NULL,
+    function_hash TEXT NOT NULL,
+    lean_path TEXT NOT NULL,
+    lean_decl TEXT NOT NULL,
+    lean_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('verified', 'failed')),
+    message TEXT NOT NULL DEFAULT '',
+    verified_by INTEGER REFERENCES accounts(id),
+    checked_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (owner_id, path, function_key),
+    UNIQUE (owner_id, lean_path, lean_decl)
+);
 """
 
 PROOF_SCHEMA = """
@@ -1071,3 +1087,72 @@ def dependency_graph(owner, page):
             nodes.setdefault(dependency["id"], dependency)
             edges.append({"from": node["id"], "to": dependency["id"]})
     return {"nodes": list(nodes.values()), "edges": edges, "hasMore": len(records) > 25}
+
+
+# ---------- function ↔ Lean theorem verification (one theorem per function, one function per theorem) ----------
+
+VERIFICATION_COLUMNS = """path, function_key AS functionKey, function_name AS functionName, function_hash AS functionHash,
+    lean_path AS leanPath, lean_decl AS leanDecl, lean_hash AS leanHash, status, message,
+    verified_by AS verifiedBy, checked_at AS checkedAt"""
+
+
+def verifications_for_path(owner_id, path):
+    with database() as db:
+        rows = db.execute(f"SELECT {VERIFICATION_COLUMNS} FROM function_verifications WHERE owner_id = ? AND path = ?",
+                          (owner_id, path)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def verifications_for_lean(owner_id, lean_path):
+    with database() as db:
+        rows = db.execute(f"SELECT {VERIFICATION_COLUMNS} FROM function_verifications "
+                          "WHERE owner_id = ? AND lean_path = ?", (owner_id, lean_path)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_verifications(owner_id, limit=500):
+    with database() as db:
+        rows = db.execute(f"SELECT {VERIFICATION_COLUMNS} FROM function_verifications WHERE owner_id = ? "
+                          "ORDER BY path, function_key LIMIT ?", (owner_id, limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_verification(owner_id, record):
+    """Bind a function to a Lean theorem and store the outcome of the check.
+
+    The pair is exclusive both ways: the function's previous theorem is released, and a theorem already
+    bound to another function is refused."""
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        other = db.execute("""
+            SELECT path, function_name FROM function_verifications
+            WHERE owner_id = ? AND lean_path = ? AND lean_decl = ? AND NOT (path = ? AND function_key = ?)
+        """, (owner_id, record["leanPath"], record["leanDecl"], record["path"], record["functionKey"])).fetchone()
+        if other:
+            raise RequestError(
+                f"Lean 정리 {record['leanDecl']}는 이미 {other['path']}의 {other['function_name']} 함수와 연결되어 "
+                "있습니다. 함수와 Lean 정리는 1대1로만 연결할 수 있습니다.", 409)
+        db.execute("""
+            INSERT INTO function_verifications
+                (owner_id, path, function_key, function_name, function_hash, lean_path, lean_decl, lean_hash,
+                 status, message, verified_by, checked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+            ON CONFLICT (owner_id, path, function_key) DO UPDATE SET
+                function_name = excluded.function_name, function_hash = excluded.function_hash,
+                lean_path = excluded.lean_path, lean_decl = excluded.lean_decl, lean_hash = excluded.lean_hash,
+                status = excluded.status, message = excluded.message, verified_by = excluded.verified_by,
+                checked_at = excluded.checked_at
+        """, (owner_id, record["path"], record["functionKey"], record["functionName"], record["functionHash"],
+              record["leanPath"], record["leanDecl"], record["leanHash"], record["status"],
+              record.get("message", "")[:4000], record.get("verifiedBy")))
+    return record
+
+
+def delete_verification(owner_id, path, function_key):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        deleted = db.execute("DELETE FROM function_verifications WHERE owner_id = ? AND path = ? AND function_key = ?",
+                             (owner_id, path, function_key)).rowcount
+    if not deleted:
+        raise RequestError("이 함수에는 연결된 Lean 정리가 없습니다.", 404)
+    return {"deleted": function_key}
