@@ -17,3 +17,8 @@ class PlotLanguageTests(unittest.TestCase):
         result = subprocess.run(["node", str(ROOT / "tests/js/structviz.test.cjs")], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("all checks passed", result.stdout)
+
+    def test_tutorial_content_and_task_context(self):
+        result = subprocess.run(["node", str(ROOT / "tests/js/tutorial.test.cjs")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("all checks passed", result.stdout)

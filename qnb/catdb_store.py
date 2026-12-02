@@ -37,6 +37,11 @@ class StoreError(Exception):
 
 
 def dsn():
+    """The categorical databases live on the same relational backend as everything else."""
+    from . import dbbackend
+    backend = dbbackend.active()
+    if backend is not None:
+        return backend.catdb_dsn
     return os.environ.get("QNB_CATDB_DSN", "").strip()
 
 

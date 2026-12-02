@@ -35,7 +35,7 @@ ALTER ROLE qnb_catalog WITH LOGIN NOCREATEDB NOCREATEROLE PASSWORD :'catalog_pas
 GRANT qnb TO CURRENT_USER;
 GRANT qnb_catalog TO CURRENT_USER;
 
--- Proof journal (persistence worker). The owner creates its tables on start-up and during pg_restore.
+-- App database (qnb_store schema: the in-memory store's write-behind mirror). The owner creates its tables on start-up and during pg_restore.
 SELECT 'CREATE DATABASE qnb OWNER qnb ENCODING ''UTF8'' TEMPLATE template0'
   WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'qnb') \gexec
 

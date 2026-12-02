@@ -1,9 +1,14 @@
-"""Line-by-line C++ / Java execution for learning, driven by real debuggers in the VM.
+"""Line-by-line C++ / Java / Rust execution for learning, driven by real debuggers in the VM.
 
 C++  : Multi-file g++ -g -O0 compile, then gdb (Python API) steps line by line,
        stepping out of library code, dereferencing pointers/structs, hiding
        uninitialized declaration slots, catching fatal signals, and expanding
        STL containers via libstdc++ pretty printers.
+Rust : rustc -g (debug assertions + overflow checks) builds the crate from main.rs (mod files
+       resolved by rustc), then the same gdb driver steps it with rustc's pretty printers for
+       String/Vec/VecDeque/HashMap/HashSet/BTreeMap/BTreeSet/Rc/Arc/RefCell, plus its own handling of
+       enums (Option/Result/user enums), tuples, Box, Weak, BinaryHeap and LinkedList; panics
+       become an exception step with the panic message.
 Java : Multi-file javac -g compile, then JDI debugger (QnbJdi) steps line by
        line (excluding JDK classes), captures method return values, collections,
        object graphs, and uncaught exception locations.
@@ -35,6 +40,9 @@ FILE_MAP = json.loads(os.environ.get("QNB_FILE_MAP", "{}"))
 TRACE = open(os.environ["QNB_TRACE"], "w", encoding="utf-8")
 OUT = os.environ["QNB_OUT"]
 MAX_STEPS = int(os.environ["QNB_MAX_STEPS"])
+RUST = os.environ.get("QNB_LANG") == "rust"
+MAX_DEPTH = 12 if RUST else 6
+RUST_ETC = os.environ.get("QNB_RUST_ETC", "")
 
 state = {"exit": None, "signal": None, "seq": 0, "steps": 0, "done_signal": False}
 seen_vars = set()
@@ -90,9 +98,7 @@ def new_id():
 def collect_addr_names(frames):
     names = {}
     for idx, (frame, sal, _, _) in enumerate(frames):
-        fn = frame.function()
-        fname = fn.name if fn is not None else (frame.name() or "?")
-        fname = re.sub(r"\(.*\)$", "", fname)
+        fname = func_name(frame)
         try:
             block = frame.block()
         except RuntimeError:
@@ -114,6 +120,240 @@ def collect_addr_names(frames):
             block = block.superblock
     return names
 
+RUST_PATH = re.compile(r"\b(?:[a-z_][a-z0-9_]*::)+")
+RUST_NOISE = re.compile(r",\s*(?:alloc::alloc::Global|std::collections::hash::map::RandomState)\b")
+TUPLE_FIELD = re.compile(r"^__\d+$")
+RUST_WRAPPERS = re.compile(r"^(?:core::cell::(?:RefCell|Cell|UnsafeCell)|std::sync::(?:mutex::Mutex|rwlock::RwLock))<")
+
+def rust_name(name):
+    return RUST_PATH.sub("", RUST_NOISE.sub("", name or ""))
+
+def rust_brief(info):
+    kind = info.get("kind")
+    if kind == "prim":
+        value = info.get("value")
+        if info.get("type") == "str":
+            return json.dumps(value, ensure_ascii=False)
+        if info.get("type") == "char":
+            return "'%s'" % value
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    if kind == "repr":
+        return info.get("text", "")
+    return "…"
+
+def rust_children(val):
+    viz = gdb.default_visualizer(val)
+    if viz is None or not hasattr(viz, "children"):
+        return None
+    return dict((str(k), v) for k, v in itertools.islice(viz.children(), 8))
+
+def rust_unwrap_cells(val):
+    """RefCell<T> / Cell<T> / Mutex<T> → T, collecting wrapper names for the label."""
+    wrappers = []
+    for _ in range(4):
+        name = str(val.type.strip_typedefs())
+        if not RUST_WRAPPERS.match(name):
+            break
+        wrappers.append(rust_name(name).split("<", 1)[0])
+        inner = None
+        try:
+            inner = (rust_children(val) or {}).get("value")
+        except (gdb.error, RuntimeError):
+            inner = None
+        if inner is None:
+            try:
+                inner = val["value"]
+            except (gdb.error, RuntimeError):
+                try:
+                    inner = val["data"]
+                except (gdb.error, RuntimeError):
+                    break
+        val = inner
+        try:
+            while str(val.type.strip_typedefs()).startswith("core::cell::UnsafeCell<"):
+                val = val["value"]
+        except (gdb.error, RuntimeError):
+            break
+    return val, wrappers
+
+def rust_shared(val, heap, depth, ptr_seen, addr_names, wrappers, strong=None):
+    """Rc / Arc / RefCell payloads: refs keep their identity, so nodes shared by two owners connect."""
+    info = fmt(val, heap, depth + 1, ptr_seen, addr_names)
+    if info.get("kind") == "ref":
+        entry = heap.get(info["id"])
+        if entry is not None and wrappers and "wrap" not in entry:
+            entry["wrap"] = wrappers
+            if strong is not None:
+                entry["strong"] = strong
+        return dict(info, ptr=True) if strong is not None else info
+    text = rust_brief(info)
+    for name in reversed(wrappers):
+        text = "%s(%s)" % (name, text)
+    if strong is not None:
+        text += " ×%d" % strong
+    return {"kind": "repr", "type": "<".join(wrappers), "text": clip(text)}
+
+def rust_linked_list(val, name, heap, depth, ptr_seen, addr_names):
+    items, count = [], 0
+    try:
+        count = int(val["len"])
+        node = val["head"]
+        for _ in range(min(count, 12)):
+            fields = node.type.strip_typedefs().fields()
+            if len(fields) < 2 or fields[1].name != "Some":
+                break
+            ptr = node[fields[1]]["__0"]["pointer"]
+            target = ptr.dereference()
+            items.append(fmt(target["element"], heap, depth + 1, ptr_seen, addr_names))
+            node = target["next"]
+    except (gdb.error, gdb.MemoryError, RuntimeError):
+        pass
+    oid = new_id()
+    heap[oid] = {"id": oid, "type": rust_name(name), "length": count, "items": items, "truncated": count > len(items)}
+    return {"kind": "ref", "id": oid}
+
+def fmt_rust(val, t, name, heap, depth, ptr_seen, addr_names):
+    """Rust-only shapes; None falls through to the shared C++ logic (pretty printers, structs)."""
+    code = t.code
+    if code == gdb.TYPE_CODE_CHAR:
+        n = int(val)
+        try:
+            return {"kind": "prim", "type": "char", "value": chr(n) if n >= 32 and n != 127 else "\\u{%x}" % n}
+        except (ValueError, OverflowError):
+            return {"kind": "repr", "type": "char", "text": str(val)}
+    if code == gdb.TYPE_CODE_PTR:
+        target = t.target().strip_typedefs()
+        addr = int(val)
+        if addr == 0 or target.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_PTR):
+            return None
+        if depth >= MAX_DEPTH + 2 or len(heap) >= 90:
+            return {"kind": "repr", "type": "pointer", "text": hex(addr)}
+        try:
+            target_val = val.dereference()
+            target_val.fetch_lazy()
+        except (gdb.error, gdb.MemoryError, RuntimeError):
+            return {"kind": "repr", "type": "pointer", "text": "%s (접근 불가)" % hex(addr)}
+        info = fmt(target_val, heap, depth + 1, ptr_seen, addr_names)
+        return dict(info, ptr=True) if info.get("kind") == "ref" else info
+    if code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+        return None
+    fields = t.fields()
+    if depth >= MAX_DEPTH or len(heap) >= 90:
+        return {"kind": "repr", "type": name, "text": "…"}
+    # enum: an artificial discriminant field, then the active variant
+    if len(fields) == 2 and fields[0].name is None and fields[1].name:
+        variant = fields[1].name
+        inner = val[fields[1]]
+        vfields = [f for f in inner.type.strip_typedefs().fields() if f.name]
+        short = rust_name(name)
+        base = short.split("<", 1)[0]
+        if base == "Option" and not vfields:
+            return {"kind": "repr", "type": short, "text": "None"}
+        if base in ("Option", "Result") and len(vfields) == 1:
+            payload = fmt(inner[vfields[0]], heap, depth + 1, ptr_seen, addr_names)
+            if base == "Option" and payload.get("kind") == "ref":
+                return payload  # Some(node) is drawn as an arrow to the node; None as an empty slot
+            if payload.get("kind") == "ref":
+                oid = new_id()
+                heap[oid] = {"id": oid, "type": "%s::%s" % (base, variant), "length": 1, "fields": [["0", payload]], "truncated": False}
+                return {"kind": "ref", "id": oid}
+            return {"kind": "repr", "type": short, "text": clip("%s(%s)" % (variant, rust_brief(payload)))}
+        if not vfields:
+            return {"kind": "repr", "type": short, "text": "%s::%s" % (base, variant)}
+        try:
+            saddr = int(val.address) if val.address is not None else None
+        except (gdb.error, RuntimeError, ValueError):
+            saddr = None
+        if saddr is not None and (saddr, name) in ptr_seen:
+            return {"kind": "ref", "id": ptr_seen[(saddr, name)]}
+        oid = new_id()
+        if saddr is not None:
+            ptr_seen[(saddr, name)] = oid
+        out = []
+        for f in vfields[:12]:
+            label = f.name[2:] if TUPLE_FIELD.match(f.name) else f.name
+            try:
+                out.append([label, fmt(inner[f], heap, depth + 1, ptr_seen, addr_names)])
+            except (gdb.error, gdb.MemoryError):
+                continue
+        heap[oid] = {"id": oid, "type": "%s::%s" % (base, variant), "length": len(out), "fields": out, "truncated": False}
+        return {"kind": "ref", "id": oid}
+    if re.match(r"^alloc::(?:rc::Rc|sync::Arc)<", name):
+        try:
+            kids = rust_children(val) or {}
+            inner, wrappers = rust_unwrap_cells(kids["value"])
+            strong = int(kids.get("strong", 0))
+        except (gdb.error, gdb.MemoryError, RuntimeError, KeyError):
+            return {"kind": "repr", "type": name, "text": clip(str(val))}
+        kind = "Arc" if "::Arc<" in name else "Rc"
+        return rust_shared(inner, heap, depth, ptr_seen, addr_names, [kind] + wrappers, strong)
+    if re.match(r"^alloc::(?:rc|sync)::Weak<", name):
+        try:
+            ptr = val["ptr"]["pointer"]
+            addr = int(ptr)
+            if addr in (0, (1 << 64) - 1):
+                return {"kind": "repr", "type": "Weak", "text": "Weak(비어 있음)"}
+            box = ptr.dereference()
+            strong_field = box["strong"]
+            try:
+                strong = int(strong_field["value"]["value"])
+            except (gdb.error, RuntimeError):
+                strong = int(strong_field["v"]["value"])
+            if strong == 0:
+                return {"kind": "repr", "type": "Weak", "text": "Weak(해제됨)"}
+            inner, _ = rust_unwrap_cells(box["value"] if "rc::" in name else box["data"])
+        except (gdb.error, gdb.MemoryError, RuntimeError, KeyError):
+            return {"kind": "repr", "type": "Weak", "text": "Weak"}
+        info = fmt(inner, heap, depth + 1, ptr_seen, addr_names)
+        if info.get("kind") == "ref":
+            return dict(info, ptr=True, weak=True)
+        return {"kind": "repr", "type": "Weak", "text": clip("Weak(%s)" % rust_brief(info))}
+    if RUST_WRAPPERS.match(name):
+        inner, wrappers = rust_unwrap_cells(val)
+        return rust_shared(inner, heap, depth, ptr_seen, addr_names, wrappers)
+    if re.match(r"^core::cell::(?:Ref|RefMut)<", name):
+        # a live borrow from RefCell::borrow()/borrow_mut(): show the borrowed value itself
+        try:
+            inner = val["value"]
+            itype = inner.type.strip_typedefs()
+            if itype.code == gdb.TYPE_CODE_STRUCT and [f.name for f in itype.fields()] == ["pointer"]:
+                inner = inner["pointer"]  # NonNull<T>
+            info = fmt(inner, heap, depth + 1, ptr_seen, addr_names)
+        except (gdb.error, gdb.MemoryError, RuntimeError):
+            return {"kind": "repr", "type": rust_name(name), "text": rust_name(name).split("<", 1)[0]}
+        if info.get("kind") == "ref":
+            return info
+        return {"kind": "repr", "type": rust_name(name), "text": clip("%s(%s)" % (rust_name(name).split("<", 1)[0], rust_brief(info)))}
+    if name.startswith("core::cmp::Reverse<"):
+        try:
+            info = fmt(val["__0"], heap, depth, ptr_seen, addr_names)
+        except (gdb.error, RuntimeError):
+            return None
+        if info.get("kind") == "ref" and info["id"] in heap:
+            heap[info["id"]]["type"] = "Reverse<%s>" % rust_name(str(val["__0"].type.strip_typedefs()))
+            return info
+        return {"kind": "repr", "type": rust_name(name), "text": clip("Reverse(%s)" % rust_brief(info))}
+    if name.startswith("alloc::collections::binary_heap::BinaryHeap<"):
+        try:
+            info = fmt(val["data"], heap, depth + 1, ptr_seen, addr_names)
+        except (gdb.error, RuntimeError):
+            return None
+        if info.get("kind") == "ref" and info["id"] in heap:
+            heap[info["id"]]["type"] = rust_name(name)
+            heap[info["id"]]["rustHeap"] = True
+        return info
+    if name.startswith("alloc::collections::linked_list::LinkedList<"):
+        return rust_linked_list(val, name, heap, depth, ptr_seen, addr_names)
+    if gdb.default_visualizer(val) is not None:
+        return None
+    named = [f for f in fields if f.name and hasattr(f, "bitpos")]
+    if named and name.startswith("(") and all(TUPLE_FIELD.match(f.name) for f in named):
+        oid = new_id()
+        heap[oid] = {"id": oid, "type": rust_name(name), "length": len(named), "truncated": len(named) > 12,
+                     "items": [fmt(val[f], heap, depth + 1, ptr_seen, addr_names) for f in named[:12]]}
+        return {"kind": "ref", "id": oid}
+    return None
+
 def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
     if ptr_seen is None:
         ptr_seen = {}
@@ -125,6 +365,10 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
             val = val.referenced_value()
             t = val.type.strip_typedefs()
         name = str(t)
+        if RUST:
+            special = fmt_rust(val, t, name, heap, depth, ptr_seen, addr_names)
+            if special is not None:
+                return special
         viz = gdb.default_visualizer(val)
         if viz is not None:
             hint = viz.display_hint() if hasattr(viz, "display_hint") else None
@@ -133,20 +377,35 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
                 if hint == "string" and len(text) >= 2 and text[0] == text[-1] == '"':
                     return {"kind": "prim", "type": "str", "value": clip(text[1:-1])}
                 return {"kind": "repr", "type": name, "text": clip(text)}
-            if depth >= 6 or len(heap) >= 90:
+            if depth >= MAX_DEPTH or len(heap) >= 90:
                 return {"kind": "repr", "type": name, "text": "…"}
             header = str(viz.to_string() or "")
-            length = re.search(r"(?:length|with) (\d+)", header)
+            length = re.search(r"(?:length|with) (\d+)|size=(\d+)", header)
+            if RUST and hint not in ("array", "map"):
+                # Ref / RefMut and other wrapper printers: show their value, not a one-item list
+                kids = dict((str(k), v) for k, v in itertools.islice(viz.children(), 4))
+                if "value" in kids:
+                    return fmt(kids["value"], heap, depth, ptr_seen, addr_names)
+            vkey = None
+            if RUST:
+                try:
+                    vkey = (int(val.address), name) if val.address is not None else None
+                except (gdb.error, RuntimeError, ValueError):
+                    vkey = None
+                if vkey is not None and vkey in ptr_seen:
+                    return {"kind": "ref", "id": ptr_seen[vkey]}
             children = list(itertools.islice(viz.children(), 26 if hint == "map" else 13))
             oid = new_id()
+            if vkey is not None:
+                ptr_seen[vkey] = oid
             entry = {"id": oid, "type": name, "truncated": False}
             if hint == "map":
                 pairs = [(children[i][1], children[i + 1][1]) for i in range(0, len(children) - 1, 2)][:12]
                 entry["fields"] = [[clip(str(k).strip('"'), 40), fmt(v, heap, depth + 1, ptr_seen, addr_names)] for k, v in pairs]
-                count = int(length.group(1)) if length else len(pairs)
+                count = int(length.group(1) or length.group(2)) if length else len(pairs)
             else:
                 entry["items"] = [fmt(v if isinstance(v, gdb.Value) else gdb.Value(v), heap, depth + 1, ptr_seen, addr_names) for _, v in children[:12]]
-                count = int(length.group(1)) if length else len(children)
+                count = int(length.group(1) or length.group(2)) if length else len(children)
             entry["length"] = count
             entry["truncated"] = count > 12
             heap[oid] = entry
@@ -171,7 +430,7 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
             addr = int(val)
             if addr == 0:
                 return {"kind": "repr", "type": "pointer", "text": "nullptr"}
-            if target.code == gdb.TYPE_CODE_INT and target.sizeof == 1:
+            if not RUST and target.code == gdb.TYPE_CODE_INT and target.sizeof == 1:
                 try:
                     return {"kind": "prim", "type": "str", "value": clip(val.string(length=200))}
                 except (gdb.error, gdb.MemoryError):
@@ -221,13 +480,13 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
             if addr in addr_names:
                 return {"kind": "repr", "type": "pointer", "text": "&" + addr_names[addr]}
             return {"kind": "repr", "type": "pointer", "text": hex(addr)}
-        if depth >= 6 or len(heap) >= 90:
+        if depth >= MAX_DEPTH or len(heap) >= 90:
             return {"kind": "repr", "type": name, "text": "…"}
         if code == gdb.TYPE_CODE_ARRAY:
             low, high = t.range()
             count = high - low + 1
             target = t.target().strip_typedefs()
-            if target.code == gdb.TYPE_CODE_INT and target.sizeof == 1:
+            if not RUST and target.code == gdb.TYPE_CODE_INT and target.sizeof == 1:
                 try:
                     return {"kind": "prim", "type": "str", "value": clip(val.string())}
                 except (gdb.error, gdb.MemoryError):
@@ -254,8 +513,9 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
                     continue
                 if len(fields) >= 12:
                     break
+                label = field.name[2:] if RUST and TUPLE_FIELD.match(field.name) else field.name
                 try:
-                    fields.append([field.name, fmt(val[field.name], heap, depth + 1, ptr_seen, addr_names)])
+                    fields.append([label, fmt(val[field.name], heap, depth + 1, ptr_seen, addr_names)])
                 except (gdb.error, gdb.MemoryError):
                     continue
             heap[oid] = {"id": oid, "type": name, "length": len(fields), "fields": fields, "truncated": False}
@@ -263,6 +523,47 @@ def fmt(val, heap, depth=0, ptr_seen=None, addr_names=None):
         return {"kind": "repr", "type": name, "text": clip(str(val))}
     except (gdb.error, gdb.MemoryError, RuntimeError, ValueError, OverflowError) as error:
         return {"kind": "repr", "type": "?", "text": clip("<%s>" % error, 60)}
+
+LET_DEST = re.compile(r"^\s*let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=[^=]")
+
+def rust_return_place(frame, sym):
+    """rustc describes a local that is the function's return place (`let mut v = Vec::new(); … v`)
+    through the hidden return pointer, which gdb loses after the prologue ("optimized out"). When the
+    caller is `let x = f(…);`, that return place is x's own slot: read the value there."""
+    caller = frame.older()
+    if caller is None:
+        return None
+    sal, _, real = user_sal(caller)
+    if sal is None:
+        return None
+    m = LET_DEST.match(read_line_text(real, sal.line))
+    if not m:
+        return None
+    name = m.group(1)
+    try:
+        dest = None
+        # x's scope only begins after the call returns: probe the blocks just past the return address
+        for offset in range(0, 256):
+            block = gdb.block_for_pc(caller.pc() + offset)
+            while block is not None and dest is None:
+                for candidate in block:
+                    if candidate.name == name and candidate.is_variable:
+                        dest = candidate
+                        break
+                if block.function is not None:
+                    break
+                block = block.superblock
+            if dest is not None:
+                break
+        if dest is None:
+            return None
+        value = dest.value(caller)
+        if str(value.type.strip_typedefs()) != str(sym.type.strip_typedefs()):
+            return None
+        value.fetch_lazy()
+        return value
+    except (gdb.error, gdb.MemoryError, RuntimeError):
+        return None
 
 def frame_locals(frame, depth_idx, fname, line, heap, ptr_seen, addr_names):
     out = {}
@@ -280,6 +581,12 @@ def frame_locals(frame, depth_idx, fname, line, heap, ptr_seen, addr_names):
         for sym in scope:
             if not (sym.is_variable or sym.is_argument) or sym.name.startswith("__"):
                 continue
+            if RUST and sym.name == "iter" and sym.is_variable:
+                try:
+                    if re.match(r"^(?:core|alloc|std)::", str(sym.type.strip_typedefs())):
+                        continue  # desugared `for` loop iterator
+                except (gdb.error, RuntimeError):
+                    pass
             if sym.is_variable and sym.line:
                 vkey = (depth_idx, fname, sym.name, sym.line)
                 if line < sym.line:
@@ -290,12 +597,25 @@ def frame_locals(frame, depth_idx, fname, line, heap, ptr_seen, addr_names):
                     continue
                 seen_vars.add(vkey)
             try:
-                out[sym.name] = fmt(sym.value(frame), heap, 0, ptr_seen, addr_names)
+                value = sym.value(frame)
+                if RUST and value.is_optimized_out:
+                    value = rust_return_place(frame, sym) or value
+                out[sym.name] = fmt(value, heap, 0, ptr_seen, addr_names)
             except (gdb.error, RuntimeError):
                 continue
             if len(out) >= 32:
                 return out
     return out
+
+def func_name(frame):
+    fn = frame.function()
+    name = fn.name if fn is not None else (frame.name() or "?")
+    if RUST:
+        name = re.sub(r"^qnb_main::", "", name)
+        name = re.sub(r"\{impl#\d+\}::", "", name)
+        name = re.sub(r"\{closure#(\d+)\}", r"{closure}", name)
+        return rust_name(name) or name
+    return re.sub(r"\(.*\)$", "", name)
 
 def snapshot():
     frames = []
@@ -311,27 +631,51 @@ def snapshot():
     ptr_seen = {}
     addr_names = collect_addr_names(frames)
     for idx, (frame, sal, ws_file, _) in enumerate(frames):
-        fn = frame.function()
-        name = fn.name if fn is not None else (frame.name() or "?")
-        name = re.sub(r"\(.*\)$", "", name)
+        name = func_name(frame)
         stack.append({"file": ws_file, "func": name, "line": sal.line,
                       "locals": frame_locals(frame, idx, name, sal.line, heap, ptr_seen, addr_names)})
     return stack, heap, frames
 
 RETURN_EXPR = re.compile(r"^\s*return\s+([^;]+?)\s*;")
+RUST_RETURN = re.compile(r"^\s*(?:return\s+)?([A-Za-z_][\w.]*(?:\s*[-+*/%]\s*[\w.]+)*)\s*;?\s*$")
+RUST_KEYWORDS = {"break", "continue", "loop", "else", "true", "false", "None", "return"}
+
+def rust_return_expr(real_path, line):
+    text = read_line_text(real_path, line).split("//", 1)[0]
+    following = ""
+    for ahead in range(line + 1, line + 4):
+        following = read_line_text(real_path, ahead).strip()
+        if following:
+            break
+    stripped = text.strip()
+    if not stripped.startswith("return ") and (stripped.endswith(";") or not following.startswith("}")):
+        return None
+    m = RUST_RETURN.match(text)
+    if not m or m.group(1) in RUST_KEYWORDS:
+        return None
+    return m.group(1).strip()
 
 def eval_return_hint(frame, real_path, line):
-    text = read_line_text(real_path, line)
-    m = RETURN_EXPR.match(text)
-    if not m:
-        return None
-    expr = m.group(1).strip()
+    if RUST:
+        expr = rust_return_expr(real_path, line)
+        if not expr:
+            return None
+    else:
+        text = read_line_text(real_path, line)
+        m = RETURN_EXPR.match(text)
+        if not m:
+            return None
+        expr = m.group(1).strip()
     if any(tok in expr for tok in ("(", "++", "--", "=")):
         return None
     try:
         frame.select()
         val = gdb.parse_and_eval(expr)
+        if val.is_optimized_out:
+            return None
         info = fmt(val, {})
+        if RUST and info.get("kind") == "prim":
+            return clip(rust_brief(info), 60)
         if info.get("kind") == "prim":
             return clip(json.dumps(info["value"], ensure_ascii=False) if info.get("type") == "str" else str(info["value"]), 60)
         if info.get("kind") == "repr":
@@ -363,9 +707,22 @@ def alive():
     except gdb.error:
         return False
 
+if RUST and RUST_ETC and os.path.isdir(RUST_ETC):
+    # rustc ships pretty printers for String / Vec / VecDeque / HashMap / BTreeMap / Rc / RefCell …
+    import sys
+    sys.path.insert(0, RUST_ETC)
+    try:
+        import gdb_lookup
+        gdb_lookup.register_printers(gdb.current_progspace())
+    except Exception:
+        pass
+
+# Rust: no gdb "skip" — stepping over a skipped, partly inlined std call (array into_iter) can lose
+# the step and run to the next breakpoint. Library frames are left with "finish" in the loop instead.
+# "finish" printing a Rust enum return value can crash gdb 13 ("Recursive internal problem").
+SKIPS = ("set print finish off",) if RUST else ("skip -rfu ^std::", "skip -rfu ^__gnu_cxx::", "skip -gfi /usr/include/*")
 for command in ("set pagination off", "set confirm off", "set disable-randomization off",
-                "set print thread-events off", "set startup-with-shell on",
-                "skip -rfu ^std::", "skip -rfu ^__gnu_cxx::", "skip -gfi /usr/include/*"):
+                "set print thread-events off", "set startup-with-shell on") + SKIPS:
     try:
         gdb.execute(command, to_string=True)
     except gdb.error:
@@ -374,11 +731,137 @@ if os.path.exists("/usr/libexec/coreutils/libstdbuf.so"):
     # Unbuffered stdio so output written by a line shows up at that step, not at exit.
     gdb.execute("set environment LD_PRELOAD /usr/libexec/coreutils/libstdbuf.so", to_string=True)
     gdb.execute("set environment _STDBUF_O 0", to_string=True)
-gdb.execute("break main", to_string=True)
+if RUST:
+    gdb.execute("break qnb_main::main", to_string=True)
+    for symbol in ("rust_panic", "std::panicking::rust_panic"):
+        try:
+            out = gdb.execute("break %s" % symbol, to_string=True)
+            if "Breakpoint" in out:
+                break
+        except gdb.error:
+            continue
+else:
+    gdb.execute("break main", to_string=True)
 gdb.execute("run < /dev/null > %s 2> %s" % (OUT, os.environ["QNB_ERR"]), to_string=True)
+
+def return_type(frame):
+    try:
+        fn = frame.function()
+        return fn.type.target().strip_typedefs() if fn is not None else None
+    except (gdb.error, RuntimeError, AttributeError):
+        return None
+
+def returned_scalar(rtype):
+    """Just after `ret`, a scalar result is still in rax / xmm0: read it as the callee's return type."""
+    if rtype is None or rtype.sizeof > 8:
+        return None
+    try:
+        if rtype.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_BOOL, gdb.TYPE_CODE_CHAR):
+            val = gdb.parse_and_eval("$rax").cast(rtype)
+        elif rtype.code == gdb.TYPE_CODE_FLT:
+            val = gdb.parse_and_eval("$xmm0.v2_double[0]" if rtype.sizeof == 8 else "$xmm0.v4_float[0]")
+        else:
+            return None
+        info = fmt(val, {})
+    except (gdb.error, RuntimeError):
+        return None
+    return clip(rust_brief(info), 60) if info.get("kind") in ("prim", "repr") else None
+
+def called_from(frame, anchor):
+    """True when `anchor` is an older frame of `frame` (a call), False after anchor returned."""
+    try:
+        probe = frame.older()
+        for _ in range(400):
+            if probe is None:
+                return False
+            if probe == anchor:
+                return True
+            probe = probe.older()
+    except (gdb.error, RuntimeError):
+        pass
+    return False
+
+def rust_step():
+    """gdb's own `step` runs away in rustc output: returning into the middle of a line that continues
+    into compiler-generated "line 0" code makes it step out of the whole function. Step instructions in
+    user code instead, stop at the start of a different source line, and `finish` out of library code."""
+    anchor = gdb.newest_frame()
+    anchor_line = anchor.find_sal().line
+    anchor_rtype = return_type(anchor)
+    state["rust_ret"] = None
+    for _ in range(60000):
+        try:
+            gdb.execute("stepi", to_string=True)
+        except gdb.error:
+            return
+        if not alive() or state["signal"] or panicking():
+            return
+        frame = gdb.newest_frame()
+        sal, _, _ = user_sal(frame)
+        if sal is None:
+            if frame.older() is None:
+                return
+            try:
+                gdb.execute("finish", to_string=True)  # library / runtime code: run it to its return
+            except gdb.error:
+                return
+            if not alive() or state["signal"] or panicking():
+                return
+            continue
+        if frame != anchor:
+            # Entered a user function (anchor = its header line, stop once the body starts) or returned
+            # to the caller (anchor = the calling line, stop at the next line).
+            if not called_from(frame, anchor):
+                state["rust_ret"] = returned_scalar(anchor_rtype)
+            anchor, anchor_line, anchor_rtype = frame, sal.line, return_type(frame)
+            continue
+        if sal.line == 0 or frame.pc() != sal.pc:
+            continue
+        if sal.line != anchor_line:
+            return
+
+def panicking():
+    if not RUST:
+        return False
+    try:
+        frame = gdb.newest_frame()
+        for _ in range(4):
+            if frame is None:
+                break
+            fn = frame.function()
+            name = fn.name if fn is not None else (frame.name() or "")
+            if name.endswith("rust_panic"):  # reached after the panic hook printed its message
+                return True
+            frame = frame.older()
+    except gdb.error:
+        pass
+    return False
+
+def panic_message():
+    try:
+        with open(os.environ["QNB_ERR"], encoding="utf-8", errors="replace") as fp:
+            text = fp.read()
+    except OSError:
+        return "panic"
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    for index, ln in enumerate(lines):
+        if "panicked at" in ln:
+            m = re.search(r"panicked at '(.*)', (\S+)$", ln)  # Rust < 1.73: message on the same line
+            if m:
+                return clip("%s (%s)" % (m.group(1), m.group(2)), 200)
+            nxt = lines[index + 1] if index + 1 < len(lines) and not lines[index + 1].startswith("note:") else ""
+            return clip(("%s (%s)" % (nxt.strip(), ln.split("panicked at", 1)[1].strip().rstrip(":"))) if nxt else ln, 200)
+    return "panic"
 
 previous = last_stack = last_heap = pending_ret = None
 while alive() and state["steps"] < MAX_STEPS:
+    if panicking():
+        stack, heap, _ = snapshot()
+        state["panic"] = panic_message()
+        if stack:
+            emit("exception", stack, heap)
+        state["done_signal"] = True
+        break
     if state["signal"]:
         stack, heap, _ = snapshot()
         if stack:
@@ -409,8 +892,13 @@ while alive() and state["steps"] < MAX_STEPS:
         emit("call" if depth > prev_depth else "line", stack, heap)
         previous, last_stack, last_heap = key, stack, heap
     hint_ret = eval_return_hint(user_frames[-1][0], real, sal.line) if user_frames else None
-    if hint_ret is not None:
-        pending_ret = hint_ret
+    if hint_ret is not None or RUST:
+        pending_ret = hint_ret  # Rust: only the line right before the return may name the returned value
+    if RUST:
+        rust_step()
+        if state.get("rust_ret") is not None:
+            pending_ret = state["rust_ret"]
+        continue
     try:
         gdb.execute("step", to_string=True)
     except gdb.error:
@@ -433,6 +921,8 @@ if alive() and not state["signal"]:
 meta = {"exit": state["exit"]}
 if state["signal"]:
     meta["signal"] = state["signal"]
+if state.get("panic"):
+    meta["panic"] = state["panic"]
 TRACE.write(json.dumps(meta) + "\n")
 TRACE.close()
 '''
@@ -755,7 +1245,7 @@ public class QnbJdi {
 
 RUNNER = r'''
 import base64, hashlib, json, os, re, shutil, subprocess, tempfile, zlib
-cfg = json.loads(base64.b64decode(%(cfg)r).decode())
+cfg = json.loads(zlib.decompress(base64.b64decode(%(cfg)r)).decode())
 lang = cfg["language"]
 temp_base = "/tmp" if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK) else tempfile.gettempdir()
 work = tempfile.mkdtemp(prefix="qnb-step-", dir=temp_base)
@@ -783,7 +1273,7 @@ def stage_project():
     ws_base = cfg.get("projectWs") or "/"
     if not ws_base.endswith("/"):
         ws_base += "/"
-    allowed = CPP_EXTS if lang == "cpp" else {".java"}
+    allowed = CPP_EXTS if lang == "cpp" else {".rs"} if lang == "rust" else {".java"}
     total_bytes, count = 0, 0
     if os.path.isdir(project_dir):
         for root, dirs, files in os.walk(project_dir):
@@ -811,7 +1301,7 @@ def stage_project():
                 file_map[rel] = ws_path
                 result["sources"][ws_path] = data
                 total_bytes += sz; count += 1
-    entry_rel = cfg["fileName"] if lang == "cpp" else (cfg["className"] + ".java")
+    entry_rel = cfg["fileName"] if lang in ("cpp", "rust") else (cfg["className"] + ".java")
     entry_ws = cfg.get("filePath") or (ws_base + entry_rel)
     entry_dst = os.path.join(stage, entry_rel)
     os.makedirs(os.path.dirname(entry_dst), exist_ok=True)
@@ -819,6 +1309,20 @@ def stage_project():
     file_map[entry_rel] = entry_ws
     result["sources"][entry_ws] = cfg["source"]
     return file_map, entry_rel, entry_dst
+
+RUST_MAIN = re.compile(r"(?m)^\s*(?:pub\s+)?fn\s+main\s*\(")
+RUST_NOISE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
+
+def rust_crate_root(entry_rel):
+    """A module file (graph.rs) has no main: build the crate from main.rs beside it instead."""
+    if RUST_MAIN.search(RUST_NOISE.sub(" ", cfg["source"])):
+        return entry_rel
+    folder = os.path.dirname(entry_rel)
+    for name in ("main.rs", "lib.rs"):
+        rel = (folder + "/" + name) if folder else name
+        if name == "main.rs" and rel != entry_rel and os.path.exists(os.path.join(stage, rel)):
+            return rel
+    return entry_rel
 
 def has_main_fn(src_text):
     cleaned = STRIP_COMMENTS.sub(" ", src_text)
@@ -856,6 +1360,29 @@ try:
         env = dict(os.environ, QNB_STAGE_ROOT=stage, QNB_ENTRY_REL=entry_rel, QNB_FILE_MAP=json.dumps(file_map),
                    QNB_TRACE=paths["trace.jsonl"], QNB_OUT=paths["stdout.txt"], QNB_ERR=paths["stderr.txt"],
                    QNB_MAX_STEPS=str(cfg["maxSteps"]))
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        cmd = ["timeout", str(cfg["timeout"]), "gdb", "-q", "-batch", "-nx", "-x", driver, exe]
+    elif lang == "rust":
+        need("rustc", UPGRADE + " (rustc)")
+        need("gdb", UPGRADE + " (gdb)")
+        root_rel = rust_crate_root(entry_rel)
+        exe = os.path.join(work, "program")
+        p = subprocess.run(["rustc", "--edition", "2021", "-g", "-C", "opt-level=0", "-C", "debug-assertions=on",
+                            "-C", "overflow-checks=on", "--crate-name", "qnb_main", "--crate-type", "bin",
+                            "-A", "dead_code", "-A", "unused", "-o", exe, os.path.join(stage, root_rel)],
+                           capture_output=True, text=True, timeout=120, cwd=stage)
+        if p.returncode:
+            err_msg = p.stderr.replace(stage + "/", cfg.get("projectWs", "/") + ("" if cfg.get("projectWs", "/").endswith("/") else "/"))
+            err_msg = err_msg.replace(work + "/", "")
+            result["stderr"] = clip(err_msg); result["note"] = "compile"; raise SystemExit
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, timeout=30).stdout.strip()
+        driver = os.path.join(work, "driver.py")
+        open(driver, "w").write(cfg["driver"])
+        env = dict(os.environ, QNB_STAGE_ROOT=stage, QNB_ENTRY_REL=root_rel, QNB_FILE_MAP=json.dumps(file_map),
+                   QNB_TRACE=paths["trace.jsonl"], QNB_OUT=paths["stdout.txt"], QNB_ERR=paths["stderr.txt"],
+                   QNB_MAX_STEPS=str(cfg["maxSteps"]), QNB_LANG="rust",
+                   QNB_RUST_ETC=os.path.join(sysroot, "lib", "rustlib", "etc"), RUST_BACKTRACE="0")
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
         cmd = ["timeout", str(cfg["timeout"]), "gdb", "-q", "-batch", "-nx", "-x", driver, exe]
@@ -903,6 +1430,8 @@ try:
                     exit_code = item["exit"]
                     if "signal" in item:
                         result["signal"] = item["signal"]
+                    if "panic" in item:
+                        result["panic"] = item["panic"]
                 elif "exception" in item:
                     result["exception"] = item["exception"]
                 else:
@@ -911,6 +1440,10 @@ try:
                     result["trace"].append(item)
     raw = open(paths["stdout.txt"], "rb").read() if os.path.exists(paths["stdout.txt"]) else b""
     err = open(paths["stderr.txt"], encoding="utf-8", errors="replace").read() if os.path.exists(paths["stderr.txt"]) else ""
+    ws_base = cfg.get("projectWs", "/") + ("" if cfg.get("projectWs", "/").endswith("/") else "/")
+    err = err.replace(stage + "/", ws_base)
+    if result.get("panic"):
+        result["panic"] = result["panic"].replace(stage + "/", ws_base)
     if timed_out:
         err += "\n[QNB] 실행 시간 제한(%%d초)을 초과해 중단했습니다." %% cfg["timeout"]
         exit_code = 124
@@ -936,6 +1469,7 @@ JAVA_CLASS = re.compile(r"\bpublic\s+(?:(?:final|abstract|sealed|strictfp)\s+)*(
 JAVA_DECL = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)[^{;]*\{")
 JAVA_NOISE = re.compile(r'//[^\n]*|/\*.*?\*/|"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)
 DIAG_PATTERN = re.compile(r"^([^\s:][^:\n]*):(\d+):(?:(\d+):)?\s*(?:fatal\s+)?error:\s*(.+)$", re.M)
+RUST_DIAG = re.compile(r"^error(?:\[(E\d+)\])?:\s*(.+)\n\s*--> ([^\n]+?):(\d+):(\d+)\s*$", re.M)
 
 
 def _decode_runner_output(text):
@@ -975,11 +1509,18 @@ def _java_names(source, file_path):
     return class_name, "$".join(name for _, _, name in owners)
 
 
+def _diagnostics(stderr):
+    for match in DIAG_PATTERN.finditer(stderr or ""):
+        yield match.group(1), match.group(2), match.group(3), match.group(4).strip()
+    for match in RUST_DIAG.finditer(stderr or ""):
+        code = f"[{match.group(1)}] " if match.group(1) else ""
+        yield match.group(3).strip(), match.group(4), match.group(5), code + match.group(2).strip()
+
+
 def _parse_compile_errors(stderr, primary_path):
     errors = []
     seen = set()
-    for match in DIAG_PATTERN.finditer(stderr or ""):
-        raw_file, line_str, col_str, msg = match.group(1), match.group(2), match.group(3), match.group(4).strip()
+    for raw_file, line_str, col_str, msg in _diagnostics(stderr):
         if raw_file.startswith("/workspace/"):
             raw_file = raw_file[10:]
         elif not raw_file.startswith("/"):
@@ -1053,7 +1594,40 @@ def compute_step_changes(prev_step, cur_step):
     return changes
 
 
-def explain(event, func, line, code, *, stack=None, ret=None, sig=None):
+RUST_EXPLAIN = (
+    (re.compile(r"^for\s+.+\s+in\s+"), "반복자에서 다음 값을 꺼내 반복"),
+    (re.compile(r"^while\s+let\b"), "패턴이 맞는 동안 반복 (while let)"),
+    (re.compile(r"^(?:while|loop)\b"), "반복문 조건/진행 확인"),
+    (re.compile(r"^(?:if\s+let|let\s+.+\belse\s*\{)"), "패턴 매칭으로 값 꺼내기 (if let)"),
+    (re.compile(r"^(?:\}\s*else\s+)?if\b"), "조건 분기 판별"),
+    (re.compile(r"^match\b|=\s*match\b"), "match로 enum/패턴 분기"),
+    (re.compile(r"\b(?:Rc|Arc)::clone\b|\.clone\(\)"), "값 복제 또는 참조 카운트 증가 (clone)"),
+    (re.compile(r"\b(?:Rc|Arc)::new\b"), "참조 카운트로 공유되는 힙 값 생성"),
+    (re.compile(r"\bBox::new\b"), "Box로 힙 메모리에 값 할당"),
+    (re.compile(r"\.borrow_mut\(\)"), "RefCell 내부 값을 가변으로 빌림 (런타임 대여 검사)"),
+    (re.compile(r"\.borrow\(\)"), "RefCell 내부 값을 불변으로 빌림"),
+    (re.compile(r"\.take\(\)"), "Option에서 값을 꺼내고 None을 남김 (take)"),
+    (re.compile(r"\b(?:vec!|Vec::new|HashMap::new|HashSet::new|VecDeque::new|BTreeMap::new|BTreeSet::new|BinaryHeap::new|LinkedList::new|String::new|with_capacity)"), "표준 라이브러리 컬렉션 생성"),
+    (re.compile(r"\.(?:push|push_back|push_front|insert|entry|extend)\b"), "컬렉션에 원소 추가"),
+    (re.compile(r"\.(?:pop|pop_front|pop_back|remove|clear|drain)\b"), "컬렉션에서 원소 제거"),
+    (re.compile(r"^let\s+mut\b"), "가변(mut) 변수 바인딩"),
+    (re.compile(r"^let\b"), "불변 변수 바인딩 (소유권 획득)"),
+    (re.compile(r"&mut\s"), "가변 참조(&mut)로 빌려 줌"),
+    (re.compile(r"^return\b"), "값을 반환"),
+)
+
+
+def explain_rust(line, code):
+    snippet = code.strip()
+    for pattern, text in RUST_EXPLAIN:
+        if pattern.search(snippet):
+            return f"{line}행 {text}: {snippet[:64]}"
+    return f"{line}행 실행: {snippet[:64]}" if snippet else f"{line}행 실행"
+
+
+def explain(event, func, line, code, *, stack=None, ret=None, sig=None, language=None):
+    if event == "exception" and language == "rust" and not sig:
+        return "panic! 발생: 스레드가 되감기(unwind)를 시작합니다"
     if event == "exception":
         if sig:
             return f"치명적 시그널({sig})로 프로그램이 중단되었습니다 (메모리 접근 또는 연산 오류를 확인하세요)"
@@ -1068,6 +1642,8 @@ def explain(event, func, line, code, *, stack=None, ret=None, sig=None):
         if ret is not None:
             return f"{func}() 실행을 마치고 {ret} 반환"
         return f"{func}() 실행을 마치고 반환합니다"
+    if language == "rust":
+        return explain_rust(line, code)
     snippet = code.strip()
     if re.match(r"^(?:for|while)\s*\(", snippet):
         return f"{line}행 반복문 조건/진행 확인: {snippet[:64]}"
@@ -1101,33 +1677,57 @@ def pretty_type(name):
     return name.replace("basic_string<char>", "string")
 
 
-def _stable_ids(stack, heap):
-    """Debuggers create fresh object ids at every step; renumber them in frame/variable order so the
-    same variable keeps the same id and the visualizer only flags values that really changed."""
-    mapping = {}
+RUST_PATH = re.compile(r"\b(?:[a-z_][a-z0-9_]*::)+")
+RUST_NOISE = re.compile(r",\s*(?:alloc::alloc::Global|std::collections::hash::map::RandomState)\b")
 
-    def visit(value):
-        if not isinstance(value, dict) or value.get("kind") != "ref":
-            return
-        old = value.get("id")
-        if old in mapping:
-            value["id"] = mapping[old]
-            return
-        mapping[old] = value["id"] = f"obj_{len(mapping) + 1}"
+
+def rust_type(name):
+    """alloc::vec::Vec<qnb_main::Node, alloc::alloc::Global> → Vec<Node>."""
+    return RUST_PATH.sub("", RUST_NOISE.sub("", name or ""))
+
+
+def _decorate_rust(entry):
+    entry["type"] = rust_type(entry.get("type", ""))
+    wrappers = entry.pop("wrap", None)
+    if wrappers:
+        entry["type"] = "".join(w + "<" for w in wrappers) + entry["type"] + ">" * len(wrappers)
+    if entry.pop("rustHeap", False):
+        entry["heapOrder"] = True
+
+
+def _stable_ids(stack, heap):
+    """Debuggers create fresh object ids at every step; renumber them breadth-first from the variables
+    (all direct variables first) so the same variable keeps the same id and a growing structure doesn't
+    renumber the next one — the visualizer then only flags values that really changed."""
+    is_ref = lambda value: isinstance(value, dict) and value.get("kind") == "ref"
+    mapping = {}
+    pending = [value for frame in stack for value in frame.get("locals", {}).values()]
+    while pending:
+        value = pending.pop(0)
+        if not is_ref(value) or value.get("id") in mapping:
+            continue
+        old = value["id"]
+        mapping[old] = f"obj_{len(mapping) + 1}"
         entry = heap.get(old)
         if entry:
-            for item in entry.get("items") or []:
-                visit(item)
-            for _, item in entry.get("fields") or []:
-                visit(item)
+            pending.extend(entry.get("items") or [])
+            pending.extend(item for _, item in entry.get("fields") or [])
+
+    def rename(value):
+        if is_ref(value) and value.get("id") in mapping:
+            value["id"] = mapping[value["id"]]
 
     for frame in stack:
         for value in frame.get("locals", {}).values():
-            visit(value)
+            rename(value)
     renamed = {}
     for old, new in mapping.items():
         if old in heap:
             entry = dict(heap[old], id=new)
+            for item in entry.get("items") or []:
+                rename(item)
+            for _, item in entry.get("fields") or []:
+                rename(item)
             renamed[new] = entry
     return renamed
 
@@ -1157,8 +1757,8 @@ def _drop_cleanup_bounces(steps):
 
 
 def _build_pipeline(language, note, exit_code, steps, compile_errors):
-    compiler_label = "g++ -g 컴파일" if language == "cpp" else "javac -g 컴파일"
-    debugger_label = "GDB 한 줄 추적" if language == "cpp" else "JDI 한 줄 추적"
+    compiler_label = {"cpp": "g++ -g 컴파일", "rust": "rustc -g 컴파일"}.get(language, "javac -g 컴파일")
+    debugger_label = "JDI 한 줄 추적" if language == "java" else "GDB 한 줄 추적"
     if note == "nodebugger":
         return [
             {"id": "compile", "label": compiler_label, "status": "error", "detail": "도구 없음"},
@@ -1207,12 +1807,15 @@ def build_result(data, code, file_path, language):
         if language == "cpp":
             for entry in heap.values():
                 entry["type"] = pretty_type(entry.get("type", ""))
+        elif language == "rust":
+            for entry in heap.values():
+                _decorate_rust(entry)
         ret_val = item.get("ret")
         sig = item.get("signal")
         steps.append({
             "index": index, "event": item.get("event", "line"), "file": step_file, "func": item.get("func", "?"),
             "line": line, "code": text,
-            "explain": explain(item.get("event"), item.get("func"), line, text, stack=stack, ret=ret_val, sig=sig),
+            "explain": explain(item.get("event"), item.get("func"), line, text, stack=stack, ret=ret_val, sig=sig, language=language),
             "stack": stack, "heap": heap, "stdout": out, "returnValue": ret_val,
             "error": sig if sig else None,
         })
@@ -1222,7 +1825,13 @@ def build_result(data, code, file_path, language):
     stderr = data.get("stderr", "")
     compile_errors = _parse_compile_errors(stderr, file_path) if note == "compile" else []
 
-    if data.get("signal"):
+    if data.get("panic"):
+        stderr = (f"panic: {data['panic']}\n" + stderr).strip() if data["panic"] not in stderr else stderr
+        if steps:
+            steps[-1]["error"] = f"panic: {data['panic']}"
+            if steps[-1]["event"] == "exception":
+                steps[-1]["explain"] = f"panic! 발생 — {data['panic']}"
+    elif data.get("signal"):
         sig_msg = f"치명적 시그널 감지: {data['signal']}"
         stderr = (sig_msg + ("\n" + stderr if stderr else "")).strip()
         if steps:
@@ -1278,8 +1887,8 @@ def build_result(data, code, file_path, language):
 
 
 def trace(vm_id, file_path, code, language):
-    if language not in ("cpp", "java"):
-        raise RequestError("C++ 또는 Java 파일만 단계 실행할 수 있습니다.")
+    if language not in ("cpp", "java", "rust"):
+        raise RequestError("C++ · Java · Rust 파일만 단계 실행할 수 있습니다.")
     class_name, main_class = _java_names(code, file_path) if language == "java" else ("", "")
     project_ws = file_path.rsplit("/", 1)[0] or "/"
     cfg = {
@@ -1288,9 +1897,10 @@ def trace(vm_id, file_path, code, language):
         "projectDir": "/workspace" + ("" if project_ws == "/" else project_ws),
         "className": class_name, "mainClass": main_class, "timeout": RUN_TIMEOUT, "maxSteps": MAX_STEPS,
         "cwd": "/workspace" + ("" if project_ws == "/" else project_ws),
-        "driver": GDB_DRIVER if language == "cpp" else "", "jdi": JDI_DEBUGGER if language == "java" else "",
+        "driver": GDB_DRIVER if language in ("cpp", "rust") else "", "jdi": JDI_DEBUGGER if language == "java" else "",
     }
-    script = RUNNER % {"cfg": base64.b64encode(json.dumps(cfg).encode()).decode()}
+    # The VM accepts at most 64 KiB of code: ship the debugger driver and sources compressed.
+    script = RUNNER % {"cfg": base64.b64encode(zlib.compress(json.dumps(cfg).encode(), 9)).decode()}
     res = runtime.vm(vm_id, {"language": "python", "code": script, "stateless": True})
     if "exitCode" not in res:
         raise RequestError(f"실행 실패 ({res.get('error', 'VM 응답 오류')}).", 503)

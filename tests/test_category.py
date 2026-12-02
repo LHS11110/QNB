@@ -136,6 +136,39 @@ class CategoryProverTests(unittest.TestCase):
         self.assertEqual(runtime.language(doc, {"cell_type": "code", "metadata": {"qnb_language": "category"}, "source": "category C"}), "category")
         self.assertEqual(runtime.code_cell_source({"source": "%%category\ncategory C"}, "category"), "category C")
 
+    def test_adjunction_naturality_hom_bijection_and_monad_assoc(self):
+        src = "\n".join([
+            "category C, D",
+            "object A : C",
+            "object B : D",
+            "adjunction F -| G : C <-> D unit eta counit eps",
+            "morphism g : F(A) -> B",
+            "morphism h : A -> G(B)",
+            "theorem hom_left_inv : eps(B) ∘ F(G(g) ∘ eta(A)) = g by",
+            "  functor_comp",
+            "  naturality <- eps",
+            "  assoc",
+            "  zig",
+            "  simp_id",
+            "  rfl",
+            "theorem hom_right_inv : G(eps(B) ∘ F(h)) ∘ eta(A) = h by",
+            "  functor_comp",
+            "  assoc",
+            "  naturality eta",
+            "  zag",
+            "  simp_id",
+            "  rfl",
+            "theorem monad_assoc : G(eps(F(A))) ∘ G(F(G(eps(F(A))))) = G(eps(F(A))) ∘ G(eps(F(G(F(A))))) by",
+            "  functor_merge",
+            "  naturality <- eps",
+            "  functor_comp",
+            "  rfl",
+        ])
+        res = category.verify_and_visualize("/adj_naturality.cat", src)
+        self.assertEqual(res["exitCode"], 0, res["visualization"].get("error"))
+        self.assertEqual(len(res["visualization"]["theorems"]), 3)
+        self.assertTrue(all(t["verified"] for t in res["visualization"]["theorems"]))
+
 
 if __name__ == "__main__":
     unittest.main()

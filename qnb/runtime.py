@@ -371,7 +371,7 @@ def language(doc, cell):
     if not isinstance(metadata, dict):
         raise RequestError("노트북 셀 메타데이터가 올바르지 않습니다.")
     explicit = metadata.get("qnb_language")
-    if explicit in ("lean4", "python", "cpp", "java", "category"):
+    if explicit in ("lean4", "python", "cpp", "java", "rust", "category"):
         return explicit
     first_line = source(cell).split("\n", 1)[0].strip()
     if first_line == "%%lean4" or first_line.startswith("%%lean4 "):
@@ -380,6 +380,8 @@ def language(doc, cell):
         return "cpp"
     if first_line == "%%java":
         return "java"
+    if first_line in ("%%rust", "%%rs"):
+        return "rust"
     if first_line in ("%%category", "%%cat") or first_line.startswith(("%%category ", "%%cat ")):
         return "category"
     metadata = doc.get("metadata") or {}
@@ -394,6 +396,8 @@ def language(doc, cell):
         return "cpp"
     if lower == "java":
         return "java"
+    if lower in ("rust", "evcxr"):
+        return "rust"
     if lower in ("category", "cat"):
         return "category"
     if lower.startswith("python"):
@@ -402,9 +406,9 @@ def language(doc, cell):
 
 
 def code_cell_source(cell, lang):
-    """Strip an optional %%cpp / %%java / %%python / %%category cell magic header line."""
+    """Strip an optional %%cpp / %%java / %%rust / %%python / %%category cell magic header line."""
     code = source(cell).replace("\r\n", "\n")
-    if re.match(r"^%%(?:cpp|c\+\+|java|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)", code):
+    if re.match(r"^%%(?:cpp|c\+\+|java|rust|rs|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)", code):
         return code.partition("\n")[2]
     return code
 

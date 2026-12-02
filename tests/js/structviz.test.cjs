@@ -1,4 +1,4 @@
-// node tests/js/structviz.test.cjs — graph detection on real C++, Java and Python
+// node tests/js/structviz.test.cjs — graph detection on real C++, Java, Python and Rust
 // tracer output (one step each, see fixtures/stdlib_steps.json).
 const assert = require("node:assert/strict");
 global.window = {};
@@ -51,4 +51,19 @@ const po = graphs("objects:python");
 assert.equal(summary(po.a), "objects 3v 3e");                                              // Vertex.neighbors
 assert.equal(summary(po["g.adj"]), "adjacency 3v 2e");                                     // self.adj
 assert.equal(SV.traversal(steps["objects:python"], po.wadj).dist.get("1"), "∞");           // float("inf")
+
+// Rust (gdb + rustc pretty printers): HashMap<u32, Vec<u32>> + VecDeque + HashSet, Vec<Vec<(usize, u32)>> +
+// BinaryHeap<Reverse<(u32, usize)>> + dist Vec<u32> holding u32::MAX, Rc<RefCell<Folder>> children
+const rb = graphs("rust:bfs");
+assert.equal(summary(rb.graph), "adjacency 5v 5e");
+const rbt = SV.traversal(steps["rust:bfs"], rb.graph);
+assert.deepEqual([...rbt.visited].sort(), ["1", "2", "3", "4"]);                           // HashSet<u32>
+assert.deepEqual([...rbt.frontier.keys()], ["3"]);                                          // VecDeque<u32>
+assert.deepEqual(rbt.current.get("2"), ["u"]);
+const rd = graphs("rust:dijkstra");
+assert.equal(summary(rd.adj), "adjacency-list 4v 5e W");
+const rdt = SV.traversal(steps["rust:dijkstra"], rd.adj);
+assert.deepEqual([...rdt.frontier.keys()], ["2"]);                                          // BinaryHeap<Reverse<(d, v)>>
+assert.deepEqual([...rdt.dist], [["0", "0"], ["1", "2"], ["2", "5"], ["3", "∞"]]);         // dist values that look like vertices
+assert.equal(summary(graphs("rust:rc").root), "objects 4v 3e");                             // Rc<RefCell<Folder>>.children
 console.log("structviz: all checks passed");

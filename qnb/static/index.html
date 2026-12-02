@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Cloud Hypervisor 격리 VM · Lean 4 & 범주론 증명 시각화 · Python·C++·Java 한 줄 디버거 · 실시간 Automerge 협업을 통합한 연구·학습 스튜디오 QNB">
+  <meta name="description" content="Cloud Hypervisor 격리 VM · Lean 4 & 범주론 증명 시각화 · Python·C++·Java·Rust 한 줄 디버거 · 실시간 Automerge 협업을 통합한 연구·학습 스튜디오 QNB">
   <title>QNB · Proof &amp; Visual Learning Workspace</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -19,6 +19,9 @@
   <script src="/static/plotview.js" defer></script>
   <script src="/static/structviz.js" defer></script>
   <script src="/static/visualizer.js" defer></script>
+  <script src="/static/tutorial-data.js" defer></script>
+  <script src="/static/tutorial.js" defer></script>
+  <script src="/static/vmmetrics.js" defer></script>
   <script src="/static/fileicons.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/terminal.js" defer></script>
@@ -59,6 +62,7 @@
         <button id="view-planner" type="button" class="view-pill">일정 · 프로젝트</button>
       </div>
       <button id="examples-open" type="button" class="quiet icon-btn examples-btn" title="대화형 학습 예제 열기" aria-label="학습 예제">✦<span class="btn-text"> 학습 예제</span></button>
+      <button id="tutorial-open" type="button" class="quiet icon-btn examples-btn" title="언어별 단계 튜토리얼 열기" aria-label="튜토리얼">🎓<span class="btn-text"> 튜토리얼</span></button>
       <div id="collab-presence" class="collab-presence" title="백엔드 Automerge 실시간 스테이징 연결 상태">
         <span id="collab-dot" class="collab-dot"></span>
         <span id="collab-label">동기화 대기</span>
@@ -79,6 +83,9 @@
     <div class="spacer"></div>
 
     <div class="top-actions">
+      <div class="layout-controls vmm-btn-wrap">
+        <button id="vm-metrics-open" type="button" class="layout-btn vmm-btn" title="가상 머신 리소스 지표 (CPU · 메모리 · 스토리지 · 네트워크)" aria-label="가상 머신 리소스 지표" aria-expanded="false" aria-controls="vm-metrics-pop" aria-haspopup="dialog" hidden><svg class="vmm-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="7" width="3" height="6.5" rx="1"/><rect x="6.5" y="4" width="3" height="9.5" rx="1"/><rect x="11" y="9" width="3" height="4.5" rx="1"/></svg><span class="vmm-btn-text">VM 리소스</span></button>
+      </div>
       <div id="layout-controls" class="layout-controls" role="group" aria-label="패널 레이아웃" hidden>
         <button id="sidebar-toggle" type="button" class="layout-btn" title="왼쪽 탐색기 (Ctrl+B)" aria-label="왼쪽 탐색기 패널" aria-expanded="true"><svg class="layout-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path class="panel-region" d="M3.95 2.25H6.2v11.5H3.95a2.2 2.2 0 0 1-2.2-2.2v-7.1a2.2 2.2 0 0 1 2.2-2.2Z"/><rect class="panel-frame" x="1.75" y="2.25" width="12.5" height="11.5" rx="2.2"/><path class="panel-divider" d="M6.2 2.25v11.5"/></svg></button>
         <button id="terminal-open" type="button" class="layout-btn" title="아래 터미널 패널 (Ctrl+`)" aria-label="아래 터미널 패널" aria-expanded="false" aria-controls="terminal-panel"><svg class="layout-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path class="panel-region" d="M1.75 9.4h12.5v2.15a2.2 2.2 0 0 1-2.2 2.2h-8.1a2.2 2.2 0 0 1-2.2-2.2Z"/><rect class="panel-frame" x="1.75" y="2.25" width="12.5" height="11.5" rx="2.2"/><path class="panel-divider" d="M1.75 9.4h12.5"/></svg><span id="terminal-count" class="layout-count" hidden></span></button>
@@ -126,7 +133,7 @@
     <!-- 1. Top Chrome: 34px Deep-Ink Announce Bar + Frosted Ivory Nav -->
     <div id="top-chrome">
       <div class="announce-bar">
-        <span class="announce-text">QNB Studio — Cloud Hypervisor VM 격리 · Lean 4 &amp; 범주론 증명 시각화 · Python·C++·Java 한 줄 디버거 · 실시간 협업</span>
+        <span class="announce-text">QNB Studio — Cloud Hypervisor VM 격리 · Lean 4 &amp; 범주론 증명 시각화 · Python·C++·Java·Rust 한 줄 디버거 · 실시간 협업</span>
         <a href="#interactive-lab" class="announce-link">스튜디오 랩 체험 →</a>
       </div>
 
@@ -146,7 +153,7 @@
             <span class="nav-divider"></span>
             <div class="nav-mode-tags">
               <span class="nav-mode-tag">Lean 4 · Category 𝒞</span>
-              <span class="nav-mode-tag">Py · C++ · Java Debug</span>
+              <span class="nav-mode-tag">Py · C++ · Java · Rust Debug</span>
               <span class="nav-mode-tag">Cloud Hypervisor VM</span>
             </div>
           </div>
@@ -193,7 +200,7 @@
         <h1 class="ch-heading">증명과 코드, 자료구조의 원리를<br><em>눈앞에서 바로 읽어내다.</em></h1>
         <p class="ch-body">
           <strong>"배움은 블랙박스 안이 아니라, 실행과 추론의 과정을 따라갈 때 깊어집니다."</strong><br>
-          좌측에서 <strong>Lean 4 · 범주론(.cat) · Python · C++17 · Java 17</strong>을 작성하고 병렬로 실행하면,
+          좌측에서 <strong>Lean 4 · 범주론(.cat) · Python · C++17 · Java 17 · Rust</strong>을 작성하고 병렬로 실행하면,
           우측 스튜디오에서 증명 계산과 디버거·자료구조 변화를 즉시 탐험할 수 있습니다.
         </p>
         <div class="ch-cta-row">
@@ -248,14 +255,14 @@
           <span class="eyebrow-rule"></span>
           <span>PYTHON · C++ GDB · JAVA JDI</span>
         </div>
-        <h2 class="ch-heading">Python · C++ · Java 코드를,<br><em>한 줄씩 되감으며 구조를 봅니다.</em></h2>
+        <h2 class="ch-heading">Python · C++ · Java · Rust 코드를,<br><em>한 줄씩 되감으며 구조를 봅니다.</em></h2>
         <p class="ch-body">
-          <strong>Python(sys.settrace) · C++17(GDB) · Java 17(JDI)</strong> 디버거가 매 실행 줄마다
+          <strong>Python(sys.settrace) · C++17(GDB) · Java 17(JDI) · Rust(GDB)</strong> 디버거가 매 실행 줄마다
           호출 스택, 변수 변화 칩(delta), 포인터·참조 링크, <strong>Heap 자료구조(BST · 그래프 · 리스트 · 맵)</strong>와
           멀티파일 호출 흐름을 실시간 추적해 알고리즘 동작 원리를 한눈에 드러냅니다.
         </p>
         <div class="ch-pills">
-          <span class="badge badge-pass">✓ Python · C++17 · Java 17 한 줄 디버거</span>
+          <span class="badge badge-pass">✓ Python · C++17 · Java 17 · Rust 한 줄 디버거</span>
           <span class="badge badge-neutral">○ 실시간 힙 · 포인터 · BST/그래프</span>
           <span class="badge badge-neutral">○ 커서 ↔ 실행 단계 즉시 동기화</span>
         </div>
@@ -270,7 +277,7 @@
         </div>
         <h2 class="ch-heading">다중 커널 셀을 병렬 실행하고,<br><em>검증된 정리만 가볍게 복원.</em></h2>
         <p class="ch-body">
-          하나의 <code>.ipynb</code> 노트북 안에서 Lean 4, Category Theory, Python, C++, Java 셀을
+          하나의 <code>.ipynb</code> 노트북 안에서 Lean 4, Category Theory, Python, C++, Java, Rust 셀을
           <code>⇉ 병렬 전체 실행</code>으로 동시에 검증하고, <code>sorry</code> 없이 통과한 정리만
           <strong>SHA-256 내용 주소 DB</strong>에 보존해 후속 셀에서 재컴파일 없이 즉시 복원합니다.
         </p>
@@ -381,8 +388,8 @@
                 <span class="badge badge-pass">LINE DEBUGGER</span>
               </div>
               <h3>다중 언어 한 줄 코드 디버깅</h3>
-              <p>Python(<code>sys.settrace</code>), C++17(<code>GDB</code>), Java 17(<code>JDI</code>) 코드를 한 줄씩 실행·되감기하며 호출 스택, 반환값, 변수 변화 칩(delta), 컴파일 오류 점프를 즉시 추적합니다.</p>
-              <div class="cap-tags"><span>Python 3.12</span><span>C++17 GDB</span><span>Java 17 JDI</span></div>
+              <p>Python(<code>sys.settrace</code>), C++17(<code>GDB</code>), Java 17(<code>JDI</code>), Rust(<code>GDB</code>) 코드를 한 줄씩 실행·되감기하며 호출 스택, 반환값, 변수 변화 칩(delta), 컴파일 오류 점프를 즉시 추적합니다.</p>
+              <div class="cap-tags"><span>Python 3.12</span><span>C++17 GDB</span><span>Java 17 JDI</span><span>Rust GDB</span></div>
             </article>
 
             <article class="card-white cap-card">
@@ -1044,7 +1051,7 @@
         <p>가입 즉시 격리된 Cloud Hypervisor KVM VM, 병렬 노트북 실행기, 범주론·Lean 증명 시각화 및 실시간 협업 공간이 생성됩니다.</p>
         <ul class="auth-highlights">
           <li><strong>증명 과정 · 명제 계산 &amp; 범주론</strong> — Lean 4 전술·치환식(<code>redex → contractum</code>)과 <code>.cat</code> Quiver/String 도식 검증</li>
-          <li><strong>다중 언어 한 줄 디버거 · 힙 구조</strong> — Python · C++17(GDB) · Java 17(JDI) 스택·변수·BST/그래프 시각화</li>
+          <li><strong>다중 언어 한 줄 디버거 · 힙 구조</strong> — Python · C++17(GDB) · Java 17(JDI) · Rust(GDB) 스택·변수·BST/그래프 시각화</li>
           <li><strong>협업 · 채널 · 플래너 · MCP</strong> — Automerge CRDT 스테이징, 다중 PTY 터미널, 채팅/음성 채널, 칸반 보드, CLI MCP 지원</li>
         </ul>
         <div class="auth-mini-tree" aria-hidden="true">
@@ -1208,6 +1215,12 @@
     <section class="workbench" aria-label="편집기">
       <div class="workspace-toolbar">
         <div class="tab-bar" id="tabs" aria-label="열린 파일"></div>
+        <div id="editor-columns-bar" class="editor-columns-bar" role="group" aria-label="편집기 열 배치">
+          <button id="col-mode-1" type="button" class="col-mode-btn" data-cols="1" aria-pressed="true" title="1열로 보기">1열</button>
+          <button id="col-mode-2" type="button" class="col-mode-btn" data-cols="2" aria-pressed="false" title="2열로 파일 나란히 보기">2열</button>
+          <button id="col-mode-3" type="button" class="col-mode-btn" data-cols="3" aria-pressed="false" title="3열로 파일 나란히 보기">3열</button>
+          <button id="col-mode-add" type="button" class="col-mode-btn" title="열 추가 (최대 6열)" aria-label="열 추가">＋</button>
+        </div>
       </div>
 
       <div id="workbench-split" class="workbench-split">
@@ -1292,6 +1305,7 @@
               <div id="cells"></div>
             </div>
           </section>
+          <section id="multi-editor" class="multi-editor" aria-label="다중 열 편집기" hidden></section>
         </div>
 
         <div id="split-resizer" class="split-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="좌우 패널 너비 조절"></div>
@@ -1307,6 +1321,7 @@
             </div>
             <span id="viz-parallel-badge" class="viz-parallel-badge" hidden></span>
             <button id="viz-examples-shortcut" type="button" class="quiet viz-head-btn" title="학습 예제">✦ 예제</button>
+            <button id="viz-tutorial-shortcut" type="button" class="quiet viz-head-btn" title="언어별 튜토리얼">🎓 튜토리얼</button>
             <button id="viz-close" type="button" class="quiet viz-head-btn" aria-label="시각화 패널 닫기" title="시각화 패널 접기">×</button>
           </div>
 

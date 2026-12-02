@@ -18,10 +18,25 @@ services:
       QNB_SMTP_FROM: "${QNB_SMTP_FROM:-}"
       QNB_SMTP_SECURITY: "${QNB_SMTP_SECURITY:-starttls}"
       QNB_SECRET_KEY: "${QNB_SECRET_KEY:-}"
-      # Categorical database instances (`instance I : S in <db>` in .cat sources) are materialized here.
-      QNB_CATDB_DSN: "${QNB_CATDB_DSN:-host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog}"
+      # Relational data: an in-memory SQLite database (tmpfs below) written behind to exactly one
+      # PostgreSQL backend — the cloud (RDS) when configured and reachable at startup, otherwise the
+      # local containers. The categorical databases follow the same choice. See qnb/dbbackend.py.
+      QNB_PERSISTENCE: postgres
+      QNB_DATABASE: /var/lib/qnb-memory/qnb.sqlite3
+      QNB_LEGACY_DATABASE: /data/qnb.sqlite3
+      QNB_CHAT_FILES: /data/chat-files
+      QNB_FLUSH_INTERVAL: "${QNB_FLUSH_INTERVAL:-0.5}"
+      QNB_CLOUD_POSTGRES_DSN: "${QNB_CLOUD_POSTGRES_DSN:-${QNB_POSTGRES_DSN:-}}"
+      QNB_CLOUD_CATDB_DSN: "${QNB_CLOUD_CATDB_DSN:-${QNB_CATDB_DSN:-}}"
+      QNB_LOCAL_POSTGRES_DSN: "${QNB_LOCAL_POSTGRES_DSN:-host=/var/run/postgresql dbname=qnb user=qnb}"
+      QNB_LOCAL_CATDB_DSN: "${QNB_LOCAL_CATDB_DSN:-host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog}"
+      QNB_DB_ALLOW_STALE: "${QNB_DB_ALLOW_STALE:-0}"
+      QNB_DB_RESOLVE: "${QNB_DB_RESOLVE:-}"
+    tmpfs:
+      - /var/lib/qnb-memory:size=512m,uid=10001,gid=10001,mode=0700
     volumes:
       - qnb-data:/data
+      - postgres-socket:/var/run/postgresql
       - catdb-socket:/var/run/catdb
       - type: bind
         source: ./deploy/rds/global-bundle.pem
@@ -33,27 +48,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    networks: [frontend, graph]
-    depends_on: [neo4j, catdb]
-  persistence:
-    image: qnb-web
-    build: .
-    command: ["python", "-m", "qnb.persistence"]
-    restart: unless-stopped
-    environment:
-      QNB_POSTGRES_DSN: "${QNB_POSTGRES_DSN:-host=/var/run/postgresql dbname=qnb user=qnb}"
-      QNB_BATCH_SIZE: "${QNB_BATCH_SIZE:-100}"
-      QNB_BATCH_INTERVAL: "${QNB_BATCH_INTERVAL:-30}"
-    volumes:
-      - qnb-data:/data
-      - postgres-socket:/var/run/postgresql
-      - type: bind
-        source: ./deploy/rds/global-bundle.pem
-        target: /etc/ssl/rds/global-bundle.pem
-        read_only: true
     # rds: outbound access to an external PostgreSQL such as AWS RDS (graph is internal-only).
-    networks: [graph, rds]
-    depends_on: [postgres, neo4j]
+    networks: [frontend, graph, rds]
+    depends_on: [neo4j, postgres, catdb]
+    # Let the write-behind flush finish before the container is killed.
+    stop_grace_period: 30s
   postgres:
     image: postgres:16
     command: ["postgres", "-c", "listen_addresses="]

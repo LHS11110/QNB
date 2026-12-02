@@ -187,8 +187,59 @@ const categoryLang = StreamLanguage.define({
   languageData: { commentTokens: { line: "--", block: { open: "/-", close: "-/" } } },
 });
 
+const rustKeywords = new Set(("as async await break const continue crate dyn else enum extern false fn for if impl " +
+  "in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while").split(" "));
+const rustTypes = new Set(("i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec " +
+  "VecDeque HashMap HashSet BTreeMap BTreeSet BinaryHeap LinkedList Option Some None Result Ok Err Box Rc Arc Weak " +
+  "RefCell Cell Mutex RwLock Reverse").split(" "));
+
+/* Rust: nested block comments, raw strings r#"…"#, lifetimes vs char literals, macros (println!). */
+const rust = StreamLanguage.define({
+  startState: () => ({ commentDepth: 0, rawHashes: -1 }),
+  token(stream, state) {
+    if (state.rawHashes >= 0) {
+      const end = '"' + "#".repeat(state.rawHashes);
+      while (!stream.eol()) {
+        if (stream.match(end)) { state.rawHashes = -1; return "string"; }
+        stream.next();
+      }
+      return "string";
+    }
+    if (state.commentDepth || stream.match("/*")) {
+      if (!state.commentDepth) state.commentDepth = 1;
+      while (!stream.eol() && state.commentDepth) {
+        if (stream.match("/*")) state.commentDepth++;
+        else if (stream.match("*/")) state.commentDepth--;
+        else stream.next();
+      }
+      return "comment";
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match("//")) { stream.skipToEnd(); return "comment"; }
+    const raw = stream.match(/^b?r(#*)"/);
+    if (raw) { state.rawHashes = raw[1].length; return "string"; }
+    if (stream.match(/^b?"(?:[^"\\]|\\.)*(?:"|$)/)) return "string";
+    if (stream.match(/^b?'(?:[^'\\]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.))'/)) return "string";
+    if (stream.match(/^'[A-Za-z_]\w*/)) return "meta"; // lifetime
+    if (stream.match(/^#!?\[[^\]]*\]?/)) return "meta";
+    if (stream.match(/^(?:0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?:[iu](?:8|16|32|64|128|size)|f32|f64)?/)) return "number";
+    if (stream.match(/^[A-Za-z_]\w*!/)) return "keyword"; // macro: println!, vec!
+    if (stream.match(/^[A-Za-z_]\w*/)) {
+      const word = stream.current();
+      if (rustKeywords.has(word)) return "keyword";
+      if (rustTypes.has(word) || /^[A-Z]/.test(word)) return "typeName";
+      return "variableName";
+    }
+    if (stream.match(/^(?:::|->|=>|[-+*\/%=<>!&|^?.]+)/)) return "operator";
+    stream.next();
+    return null;
+  },
+  languageData: { commentTokens: { line: "//", block: { open: "/*", close: "*/" } }, indentOnInput: /^\s*\}$/ },
+});
+
 const languages = {
   lean4: lean,
+  rust,
   category: categoryLang,
   python: python(),
   markdown: markdown(),
@@ -357,7 +408,7 @@ export class CodeEditor {
   extensions(options) {
     return [
       languages[options.language] || [],
-      indentUnit.of(options.language === "python" ? "    " : "  "),
+      indentUnit.of(options.language === "python" || options.language === "rust" ? "    " : "  "),
       EditorState.readOnly.of(options.readOnly),
       EditorView.editable.of(!options.readOnly),
       EditorView.contentAttributes.of({ "aria-label": options.label, spellcheck: "false" }),

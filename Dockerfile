@@ -6,6 +6,9 @@ COPY frontend/editor.js frontend/graph.js frontend/crdt_daemon.cjs frontend/buil
 RUN mkdir -p /qnb/static/vendor && QNB_OUT_ROOT=/ node build.mjs
 
 FROM python:3.13-slim
+# pg_dump / pg_restore (PostgreSQL 17) copy data when the relational backend moves local → cloud.
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/* && pg_dump --version
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -20,8 +23,9 @@ COPY --from=frontend-assets /assets/node_modules/@xterm/xterm/css/xterm.css /app
 COPY --from=frontend-assets /assets/node_modules/@xterm/addon-fit/lib/addon-fit.js /app/qnb/static/vendor/addon-fit.js
 COPY --from=frontend-assets /assets/node_modules/@xterm/xterm/LICENSE /app/qnb/static/vendor/xterm.LICENSE
 COPY --from=frontend-assets /assets/node_modules/@xterm/addon-fit/LICENSE /app/qnb/static/vendor/addon-fit.LICENSE
-RUN mkdir /data && chown 10001:10001 /data
+RUN mkdir /data /var/lib/qnb-memory && chown 10001:10001 /data /var/lib/qnb-memory
 USER 10001:10001
 ENV QNB_DATABASE=/data/qnb.sqlite3 PYTHONUNBUFFERED=1
+# --graceful-timeout lets the in-memory store flush to PostgreSQL on shutdown.
 EXPOSE 8080
-CMD ["gunicorn", "--bind=0.0.0.0:8080", "--workers=1", "--threads=160", "--timeout=280", "qnb.app:app"]
+CMD ["gunicorn", "--bind=0.0.0.0:8080", "--workers=1", "--threads=160", "--timeout=280", "--graceful-timeout=25", "qnb.app:app"]

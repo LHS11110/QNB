@@ -86,6 +86,40 @@ int main() {
 '''
 
 HAS_GDB = shutil.which("gdb") is not None and HAS_GPP
+HAS_RUST_GDB = shutil.which("gdb") is not None and shutil.which("rustc") is not None
+
+RUST_SAMPLE = r'''use std::collections::{BinaryHeap, HashMap, VecDeque};
+
+struct Node {
+    val: i32,
+    next: Option<Box<Node>>,
+}
+
+fn total(head: &Option<Box<Node>>) -> i32 {
+    let mut sum = 0;
+    let mut cur = head;
+    while let Some(node) = cur {
+        sum += node.val;
+        cur = &node.next;
+    }
+    sum
+}
+
+fn main() {
+    let list = Some(Box::new(Node { val: 1, next: Some(Box::new(Node { val: 2, next: None })) }));
+    let mut counts: HashMap<&str, i32> = HashMap::new();
+    counts.insert("a", 1);
+    let mut queue = VecDeque::new();
+    queue.push_back(7);
+    let mut heap = BinaryHeap::new();
+    heap.push(3);
+    heap.push(9);
+    let t = total(&list);
+    let v = vec![1, 2, 3];
+    println!("{} {} {} {}", t, counts["a"], queue.len(), heap.len());
+    println!("{}", v[t as usize]);
+}
+'''
 
 
 def run_locally(vm_id, payload):
@@ -191,6 +225,82 @@ class StepperTests(unittest.TestCase):
                 self.assertNotEqual(res_crash["exitCode"], 0)
                 self.assertEqual(res_crash["visualization"]["steps"][-1]["event"], "exception")
 
+    def test_runner_script_fits_vm_code_limit(self):
+        sent = []
+
+        def capture(vm_id, payload):
+            sent.append(payload["code"])
+            return {"exitCode": 0, "output": "QNBZ:" + base64.b64encode(zlib.compress(b'{"exitCode": 0, "trace": []}')).decode()}
+
+        source = "// " + "x" * 16000 + "\n"
+        with patch.object(runtime, "vm", capture):
+            for language, path in (("cpp", "/a/main.cpp"), ("java", "/a/Main.java"), ("rust", "/a/main.rs")):
+                stepper.trace(1, path, source, language)
+        # the VM runtime manager rejects code over 64 KiB ("Invalid code")
+        self.assertTrue(all(len(code.encode()) <= 65536 for code in sent), [len(code) for code in sent])
+
+    def test_rust_result_types_explanations_and_panic(self):
+        code = "fn main() {\n    let mut v = Vec::new();\n    while let Some(x) = v.pop() {\n    }\n}\n"
+        trace = [step(1, event="call"), step(2), step(3), step(3, event="exception")]
+        trace[2]["heap"] = {
+            "obj_7": {"id": "obj_7", "type": "alloc::vec::Vec<qnb_main::Node, alloc::alloc::Global>", "length": 0, "items": []},
+            "obj_8": {"id": "obj_8", "type": "qnb_main::Folder", "length": 0, "fields": [], "wrap": ["Rc", "RefCell"], "strong": 2},
+            "obj_9": {"id": "obj_9", "type": "alloc::vec::Vec<i32, alloc::alloc::Global>", "length": 0, "items": [], "rustHeap": True},
+        }
+        trace[2]["stack"] = [{"func": "main", "line": 3, "locals": {
+            "v": {"kind": "ref", "id": "obj_7"}, "f": {"kind": "ref", "id": "obj_8"}, "h": {"kind": "ref", "id": "obj_9"}}}]
+        data = {"exitCode": 101, "stdout": "", "trace": trace, "panic": "attempt to add with overflow (/m/main.rs:3:9)",
+                "stderr": "thread 'main' panicked at 'attempt to add with overflow', /m/main.rs:3:9"}
+        viz = stepper.build_result(data, code, "/m/main.rs", "rust")["visualization"]
+        heap = viz["steps"][2]["heap"]
+        self.assertEqual(heap["obj_1"]["type"], "Vec<Node>")
+        self.assertEqual((heap["obj_2"]["type"], heap["obj_2"]["strong"]), ("Rc<RefCell<Folder>>", 2))
+        self.assertTrue(heap["obj_3"]["heapOrder"])
+        self.assertNotIn("wrap", heap["obj_2"])
+        self.assertIn("while let", viz["steps"][2]["explain"])
+        self.assertIn("panic! 발생", viz["steps"][-1]["explain"])
+        self.assertTrue(viz["steps"][-1]["error"].startswith("panic: attempt to add with overflow"))
+        self.assertEqual(viz["pipeline"][0]["label"], "rustc -g 컴파일")
+        self.assertEqual(viz["pipeline"][1]["label"], "GDB 한 줄 추적")
+        self.assertEqual(stepper.rust_type("std::collections::hash::map::HashMap<&str, i32, "
+                                           "std::collections::hash::map::RandomState>"), "HashMap<&str, i32>")
+
+    def test_rust_compile_errors_are_parsed(self):
+        stderr = ("error[E0308]: mismatched types\n --> /demo/rs/main.rs:3:18\n  |\n3 |     let x: i32 = \"a\";\n"
+                  "  |            ---   ^^^ expected `i32`, found `&str`\n\nerror: aborting due to previous error\n")
+        viz = stepper.build_result({"exitCode": 1, "note": "compile", "stdout": "", "trace": [], "stderr": stderr},
+                                   "fn main() {\n\n    let x: i32 = \"a\";\n}\n", "/demo/rs/main.rs", "rust")["visualization"]
+        self.assertEqual(viz["compileErrors"], [{"file": "/demo/rs/main.rs", "line": 3, "column": 18,
+                                                 "message": "[E0308] mismatched types"}])
+        self.assertEqual(viz["steps"][0]["line"], 3)
+
+    @unittest.skipUnless(HAS_RUST_GDB, "rustc and gdb are required")
+    def test_rust_trace_std_collections_and_panic(self):
+        with patch.object(runtime, "vm", run_locally):
+            result = stepper.trace(1, "/demo/rs/main.rs", RUST_SAMPLE, "rust")
+        viz = result["visualization"]
+        self.assertEqual(result["exitCode"], 101)
+        self.assertEqual(result["outputs"][0]["text"], "3 1 1 2\n")
+        self.assertEqual(viz["steps"][-1]["event"], "exception")
+        self.assertEqual(viz["steps"][-1]["line"], 30)
+        self.assertIn("index out of bounds", viz["steps"][-1]["error"])
+        self.assertIn("/demo/rs/main.rs:30", result["outputs"][-1]["text"])
+        self.assertEqual([s["func"] for s in viz["steps"] if s["event"] == "call"], ["main", "total"])
+        last = viz["steps"][-1]
+        types = {e["type"]: e for e in last["heap"].values()}
+        self.assertEqual([i["value"] for i in types["Vec<i32>"]["items"]], [1, 2, 3])
+        self.assertEqual(types["HashMap<&str, i32>"]["fields"][0][0], "a")
+        self.assertEqual([i["value"] for i in types["VecDeque<i32>"]["items"]], [7])
+        self.assertTrue(types["BinaryHeap<i32>"]["heapOrder"])
+        self.assertEqual(types["BinaryHeap<i32>"]["items"][0]["value"], 9)
+        # Option<Box<Node>>: Some(node) is a pointer to the node, None is an empty slot
+        nodes = [e for e in last["heap"].values() if e["type"] == "Node"]
+        self.assertEqual(len(nodes), 2)
+        tail = [e for e in nodes if dict(e["fields"])["next"].get("kind") == "repr"][0]
+        self.assertEqual(dict(tail["fields"])["next"]["text"], "None")
+        returns = [s for s in viz["steps"] if s["event"] == "return" and s["func"] == "total"]
+        self.assertEqual(returns[0]["returnValue"], "3")
+
     @unittest.skipUnless(HAS_JDK, "javac and java are required")
     def test_jdi_trace_recursion_and_exception(self):
         java_code = (
@@ -270,6 +380,9 @@ class StepperTests(unittest.TestCase):
                 }
                 self.assertEqual(runtime.language(doc, doc["cells"][0]), "java")
                 self.assertTrue(runtime.code_cell_source(doc["cells"][0], "java").startswith("public class Main"))
+                rust_cell = {"cell_type": "code", "metadata": {}, "source": "%%rust\nfn main() {}\n"}
+                self.assertEqual(runtime.language(doc, rust_cell), "rust")
+                self.assertEqual(runtime.code_cell_source(rust_cell, "rust"), "fn main() {}\n")
 
 
 if __name__ == "__main__":

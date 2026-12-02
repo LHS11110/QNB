@@ -17,19 +17,29 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 | `QNB_VM_ID_BASE`, `QNB_VM_ID_COUNT` | 계정에 할당할 전용 VM ID 범위 |
 | `QNB_VM_DISK_GIB` | VM 최소 디스크 크기. Lean이 포함된 게스트 기본값은 12 GiB |
 | `QNB_SECURE_COOKIE` | HTTPS 프록시 뒤에서 실행할 때 `1` 설정 |
-| `QNB_BATCH_SIZE` | 증명 관련 레코드를 PostgreSQL에 보낼 배치 크기. 기본값 100건 |
-| `QNB_BATCH_INTERVAL` | 미반영 레코드가 배치 크기보다 적을 때 가장 오래된 레코드의 대기 시간(초). 기본값 30초 |
-| `QNB_POSTGRES_DSN` | 증명 기록을 배치로 보낼 PostgreSQL(libpq 연결 문자열). 기본값은 Compose `postgres` 서비스의 Unix 소켓 |
-| `QNB_CATDB_DSN` | 범주형 데이터베이스 테이블을 만들 PostgreSQL. 기본값은 Compose `catdb` 서비스의 Unix 소켓 |
+| `QNB_CLOUD_POSTGRES_DSN`, `QNB_CLOUD_CATDB_DSN` | 클라우드(RDS)의 앱 DB와 범주형 DB 연결 문자열. 둘 다 설정하거나 둘 다 비웁니다 |
+| `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 PostgreSQL. 기본값은 Compose `postgres`, `catdb` 서비스의 Unix 소켓 |
+| `QNB_FLUSH_INTERVAL` | 메모리 DB의 변경을 PostgreSQL에 쓰는 간격(초). 기본값 0.5 |
+| `QNB_DB_ALLOW_STALE` | `1`이면 최신 데이터가 있는 클라우드에 연결할 수 없어도 로컬로 시작합니다 |
+| `QNB_DB_RESOLVE` | 양쪽 데이터의 선후를 알 수 없을 때 `local`(로컬→클라우드 복사) 또는 `cloud`(클라우드 유지)로 결정합니다 |
 
-계정, 세션, 정리 원본, VM ID 할당은 `qnb-data` 볼륨에 저장됩니다. 파일은 호스트 런타임이 보관하는 VM 디스크에 저장되며 그래프는 `neo4j-data` 볼륨에 저장됩니다. 증명 레코드와 Lean 복원용 아카이브는 `postgres-data` 볼륨에도 배치로 영속화됩니다. 기존 VM을 유지하거나 복구할 때는 동일한 SQLite 볼륨과 ID 범위를 함께 사용하세요. Neo4j는 내부 Compose 네트워크에서 접근하며 PostgreSQL은 배치 워커와 공유하는 Unix 소켓에서 접근합니다. 주어진 호스트에서 동시에 실행하거나 보관할 수 있는 VM 수는 관리자 한도를 따릅니다.
+## 데이터 저장 구조
 
-## AWS RDS로 이전
+관계형 데이터(계정, 세션, 채팅, 일정, 정리 원본, Lean 복원 아카이브)는 웹 컨테이너의 tmpfs에 있는 **인메모리 SQLite**에서 읽고 씁니다. 모든 변경은 트리거로 기록되어 약 0.5초마다 PostgreSQL의 `qnb_store` 스키마에 쓰이고(write-behind), 컨테이너가 새로 시작하면 PostgreSQL에서 메모리를 다시 채웁니다. 정상 종료 시에는 남은 변경을 모두 쓴 뒤 종료합니다. 컨테이너 전체가 비정상 종료되면 마지막 쓰기 간격 안의 변경은 잃을 수 있습니다.
+
+관계형 DB는 **한쪽에만** 둡니다. 시작할 때 클라우드(RDS)가 설정되어 있고 연결되면 앱 DB와 범주형 DB 모두 클라우드를, 아니면 모두 로컬 PostgreSQL을 사용합니다. 각 쪽의 `qnb_store.backend_meta`가 어느 쪽에 최신 데이터가 있는지 기록합니다.
+
+- 로컬이 더 최신인데 클라우드에 다시 연결되면 로컬 데이터를 `pg_dump`/`pg_restore`로 클라우드에 복사한 뒤 클라우드로 전환합니다.
+- 최신 데이터가 클라우드에 있는데 연결할 수 없으면, 오래된 로컬 데이터로 서비스하지 않고 연결될 때까지 기다립니다(`QNB_DB_ALLOW_STALE=1`로 예외).
+- 실행 중 PostgreSQL이 끊기면 메모리에서 계속 동작하고, 쓰지 못한 변경은 다시 연결될 때 씁니다.
+
+현재 상태는 로그인 후 `GET /api/storage/status`로 확인합니다(사용 중인 쪽, 대기 중인 변경 수, 마지막 쓰기). 증명 그래프는 Neo4j(`neo4j-data` 볼륨), 채팅 첨부 파일은 `qnb-data` 볼륨의 `/data/chat-files`, 작업 파일은 VM 디스크에 저장됩니다. 예전의 디스크 SQLite(`/data/qnb.sqlite3`)는 처음 시작할 때 한 번 가져온 뒤 `qnb.sqlite3.imported-<시각>`으로 이름을 바꿔 백업으로 남깁니다.
+
+## AWS RDS 사용
 
 1. RDS(PostgreSQL 17 이상, Aurora 포함)를 만들고 보안 그룹에서 이 호스트의 5432 접근을 허용합니다. 마스터 사용자로 [`deploy/rds/init.sql`](deploy/rds/init.sql)을 실행해 `qnb`, `qnb_catalog` 사용자와 데이터베이스를 만듭니다(실행 방법은 파일 머리말 참고).
-2. `.env`의 `QNB_POSTGRES_DSN`, `QNB_CATDB_DSN` 주석을 해제하고 엔드포인트와 비밀번호를 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되어 `sslmode=verify-full`로 서버 인증서를 검증합니다.
-3. `deploy/rds/migrate.sh check`로 연결을 확인한 뒤 `deploy/rds/migrate.sh`로 데이터를 옮깁니다. 스크립트는 `web`과 `persistence`를 멈추고 두 데이터베이스를 덤프해 RDS에 복원합니다. 덤프는 `deploy/rds/dumps/`에 남습니다.
-4. `docker compose up -d web persistence`로 RDS를 사용해 다시 시작합니다. 확인 후 `postgres`, `catdb` 서비스는 정지할 수 있습니다.
+2. `.env`에 `QNB_CLOUD_POSTGRES_DSN`, `QNB_CLOUD_CATDB_DSN`을 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되어 `sslmode=verify-full`로 서버 인증서를 검증합니다.
+3. `docker compose up -d --build web`으로 다시 시작합니다. 로컬 데이터가 더 최신이면 시작할 때 자동으로 RDS로 복사됩니다. RDS를 쓰는 동안에도 `postgres`, `catdb` 서비스는 RDS가 내려간 상태에서 시작할 때를 위해 실행해 둡니다.
 
 ## qnb.p-e.kr HTTPS 배포
 

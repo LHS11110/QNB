@@ -1,6 +1,6 @@
 "use strict";
 
-/* Data structure and graph views of one execution step (Python / C++ / Java).
+/* Data structure and graph views of one execution step (Python / C++ / Java / Rust).
  *
  * Input is a stepper step: { stack: [{ func, locals: {name: value} }], heap: {id: obj} } where a
  * value is {kind: "prim"|"ref"|"repr"} and a heap object has items (sequences) or fields
@@ -129,6 +129,9 @@ window.QNBStructViz = (() => {
    *         HashMap/TreeMap/LinkedHashMap → fields; List.of/Map.of → List12/ListN/Map1/MapN;
    *         records & classes → fields
    *   Python list/tuple/set/frozenset/deque/namedtuple → items; dict/defaultdict/OrderedDict/Counter → fields
+   *   Rust  Vec/VecDeque/HashSet/BTreeSet/LinkedList/slices/tuples → items (BinaryHeap: items + heapOrder);
+   *         HashMap/BTreeMap → fields; structs/enum variants → fields; Option<Box<T>> / Rc<RefCell<T>> → ref
+   *         (None is an empty slot); Rc objects carry `strong`, Weak pointers `weak: true`
    * normalise() renames the oddities and unwraps wrappers so detection sees one shape. */
   const JAVA_ALIASES = [
     [/^(List12|ListN|SubList|ArrayList\$SubList|UnmodifiableRandomAccessList|UnmodifiableList|SynchronizedRandomAccessList|SynchronizedList|CopyOnWriteArrayList)$/, "List"],
@@ -403,7 +406,10 @@ window.QNBStructViz = (() => {
       if (items) {
         const keys = items.map(vertexOf);
         const hits = keys.filter((k) => k !== null && ids.has(k));
-        if (!hits.length || hits.length < keys.length * 0.5) {
+        // dist[v] stays a distance array even when some distances look like vertex ids (0, 2, …)
+        const distArray = DIST_RE.test(name) && items.every((x) => !isRef(x)) && items.length >= graph.nodes.length * 0.8 &&
+          items.length <= graph.nodes.length + 1 && graph.nodes.every((n) => /^\d+$/.test(n.id));
+        if (distArray || !hits.length || hits.length < keys.length * 0.5) {
           // arrays indexed by vertex: visited[], dist[], parent[]
           const prims = items.every((x) => !isRef(x));
           if (VISITED_RE.test(name) && prims && items.every((x) => typeof x.value === "boolean" || [0, 1].includes(numberOf(x)))) {
@@ -443,11 +449,19 @@ window.QNBStructViz = (() => {
 
   /* ------------------------------ layout ------------------------------ */
 
-  const layoutCache = new Map(); // graph name -> Map(node id -> {x, y})
+  const layoutCache = new Map(); // graph name -> { sig, positions: Map(node id -> {x, y, fixed}) }
+  /* The force layout lives in a fixed virtual space; drawGraph fits it to the canvas. It runs only
+     when the vertex/edge set changes, so redraws (zoom, pan, hover, stepping) never move vertices. */
+  const LAYOUT_W = 640, LAYOUT_H = 420;
+  const graphSignature = (graph) => graph.nodes.map((n) => n.id).sort().join("\u0001") + "\u0002" +
+    graph.edges.map((e) => e.from + "\u0000" + e.to).sort().join("\u0001");
 
-  function forceLayout(graph, w, h) {
+  function forceLayout(graph, w = LAYOUT_W, h = LAYOUT_H) {
     const key = graph.name;
-    const known = layoutCache.get(key) || new Map();
+    const sig = graphSignature(graph);
+    const cached = layoutCache.get(key);
+    if (cached && cached.sig === sig) return cached.positions;
+    const known = cached?.positions || new Map();
     const nodes = graph.nodes.map((n, i) => {
       const prev = known.get(n.id);
       if (prev) return { id: n.id, x: prev.x, y: prev.y, fixed: prev.fixed };
@@ -496,7 +510,7 @@ window.QNBStructViz = (() => {
       });
     }
     const out = new Map(nodes.map((n) => [n.id, { x: n.x, y: n.y, fixed: n.fixed }]));
-    layoutCache.set(key, out);
+    layoutCache.set(key, { sig, positions: out });
     return out;
   }
 
@@ -547,7 +561,7 @@ window.QNBStructViz = (() => {
   const clip = (s, n = 14) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
   /* pair / tuple / Map.Entry values are shown inside their cell as (a, b) instead of as a box. */
-  const INLINE_TYPE = /^(pair|tuple)(<|$)|^tuple$|Entry$|^Pair(<|$)/;
+  const INLINE_TYPE = /^(pair|tuple)(<|$)|^tuple$|Entry$|^Pair(<|$)|^\(|^Reverse<\(/;
   function inlineText(v, heap) {
     if (!isRef(v)) return null;
     const o = heap[v.id];
@@ -573,6 +587,13 @@ window.QNBStructViz = (() => {
     }
     return t.length > 34 ? t.slice(0, 33) + "…" : t;
   }
+
+  /* Box header: type #id, plus Rust's Rc strong count. */
+  const headText = (obj, id) => `${displayType(obj.type)} #${String(id).replace("obj_", "")}` + (obj.strong ? ` · strong ${obj.strong}` : "");
+
+  /* BinaryHeap: its Vec is a complete binary tree in array order (children of i at 2i+1, 2i+2). */
+  const heapLevels = (n) => (n > 1 ? Math.floor(Math.log2(n)) + 1 : 0);
+  const HEAP_NODE_W = 44, HEAP_LEVEL_H = 38;
 
   /* ------------------------------ view ------------------------------ */
 
@@ -690,7 +711,7 @@ window.QNBStructViz = (() => {
         const graphs = this.candidates();
         const graph = graphs.find((g) => g.name === this.target) || graphs[0];
         if (!graph) message = "그래프로 볼 수 있는 변수가 없습니다. dict→list 인접 리스트, 리스트의 리스트, 0/1 인접 행렬, (u, v[, w]) 간선 목록, neighbors 필드를 가진 노드 객체를 인식합니다.";
-        else this.drawGraph(ctx, pal, w / this.zoom, h / this.zoom, graph);
+        else this.drawGraph(ctx, pal, w, h, graph);
       }
       ctx.restore();
       if (message) {
@@ -867,7 +888,7 @@ window.QNBStructViz = (() => {
       for (const [id, b] of placed) this.drawObject(ctx, pal, b, heap, prevHeap, pointers, id);
       ctx.lineWidth = 1.5;
       for (const a of anchors) this.pointer(ctx, pal, a, placed.get(a.id), a.changed);
-      for (const p of pointers) this.pointer(ctx, pal, p, placed.get(p.id), p.changed, p.treeEdge);
+      for (const p of pointers) this.pointer(ctx, pal, p, placed.get(p.id), p.changed, p.treeEdge, p.weak);
       if (!placed.size && !anchors.length) return "";
       void w; void h; void objW;
       return "";
@@ -886,13 +907,15 @@ window.QNBStructViz = (() => {
       if (items) {
         const text = (v) => inlineText(v, heap) ?? primText(v);
         const cellW = items.map((v) => (isRef(v) && !inlineText(v, heap) ? 24 : Math.min(130, Math.max(24, ctx.measureText(clip(text(v), 16)).width + 12))));
-        const head = ctx.measureText(`${displayType(obj.type)} #${obj.id.replace("obj_", "")}`).width + 16;
-        return { w: Math.max(head, cellW.reduce((s, x) => s + x, 0) + (obj.truncated ? 22 : 0)), h: 46, cellW };
+        const head = ctx.measureText(headText(obj, obj.id)).width + 16;
+        const levels = obj.heapOrder ? heapLevels(items.length) : 0;
+        const treeW = levels ? 2 ** (levels - 1) * HEAP_NODE_W : 0;
+        return { w: Math.max(head, treeW, cellW.reduce((s, x) => s + x, 0) + (obj.truncated ? 22 : 0)), h: 46 + levels * HEAP_LEVEL_H, cellW, heapLevels: levels };
       }
       const fields = fieldsOf(obj);
       const keyW = Math.max(24, ...fields.map(([k]) => ctx.measureText(clip(k, 14)).width + 12));
       const valW = Math.max(24, ...fields.map(([, v]) => (isRef(v) && !inlineText(v, heap) ? 24 : Math.min(130, ctx.measureText(clip(inlineText(v, heap) ?? primText(v), 16)).width + 12))));
-      const head = ctx.measureText(`${displayType(obj.type)} #${obj.id.replace("obj_", "")}`).width + 16;
+      const head = ctx.measureText(headText(obj, obj.id)).width + 16;
       return { w: Math.max(head, keyW + valW), h: 20 + Math.max(1, fields.length) * 20 + (obj.truncated ? 14 : 0), keyW, valW };
     }
 
@@ -935,7 +958,7 @@ window.QNBStructViz = (() => {
       ctx.fillStyle = pal.soft;
       ctx.font = "600 10.5px ui-monospace, Menlo, monospace";
       ctx.textAlign = "left";
-      ctx.fillText(`${displayType(obj.type)} #${id.replace("obj_", "")}`, b.x + 7, b.y + 9.5);
+      ctx.fillText(headText(obj, id), b.x + 7, b.y + 9.5);
       ctx.font = "12px ui-monospace, Menlo, monospace";
       const items = itemsOf(obj);
       if (items) {
@@ -949,17 +972,17 @@ window.QNBStructViz = (() => {
             ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(x, b.y + 18);
-            ctx.lineTo(x, b.y + b.h);
+            ctx.lineTo(x, b.y + 46);
             ctx.stroke();
           }
           if (changed) {
             ctx.fillStyle = pal.changed + "33";
-            ctx.fillRect(x + 1, b.y + 19, cw - 2, b.h - 20);
+            ctx.fillRect(x + 1, b.y + 19, cw - 2, 46 - 20);
           }
           ctx.fillStyle = pal.soft;
           ctx.font = "9.5px ui-monospace, Menlo, monospace";
           ctx.textAlign = "center";
-          if (!/set/i.test(obj.type)) ctx.fillText(String(i), x + cw / 2, b.y + b.h - 7);
+          if (!/set/i.test(obj.type)) ctx.fillText(String(i), x + cw / 2, b.y + 46 - 7);
           ctx.font = "12px ui-monospace, Menlo, monospace";
           const inline = inlineText(v, heap);
           if (isRef(v) && !inline) {
@@ -976,6 +999,7 @@ window.QNBStructViz = (() => {
           x += cw;
         });
         if (obj.truncated) { ctx.fillStyle = pal.soft; ctx.fillText("…", x + 11, b.y + 29); }
+        if (b.heapLevels) this.drawHeapTree(ctx, pal, b, items, heap);
         return;
       }
       const fields = fieldsOf(obj);
@@ -999,7 +1023,7 @@ window.QNBStructViz = (() => {
           ctx.beginPath();
           ctx.arc(b.x + b.keyW + 12, ry + 10, 3.5, 0, Math.PI * 2);
           ctx.fill();
-          pointers.push({ x: b.x + b.keyW + 12, y: ry + 10, id: v.id, changed });
+          pointers.push({ x: b.x + b.keyW + 12, y: ry + 10, id: v.id, changed, weak: Boolean(v.weak) });
         } else {
           ctx.fillStyle = changed && !inline ? pal.changed : isNullish(v) ? pal.soft : pal.text;
           ctx.fillText(clip(inline ?? primText(v), 16), b.x + b.keyW + 6, ry + 10);
@@ -1008,7 +1032,43 @@ window.QNBStructViz = (() => {
       if (obj.truncated) { ctx.fillStyle = pal.soft; ctx.fillText("…", b.x + 7, b.y + b.h - 8); }
     }
 
-    pointer(ctx, pal, from, box, changed, treeEdge = false) {
+    /* BinaryHeap's array drawn again as the binary tree it encodes; the root is the heap's top. */
+    drawHeapTree(ctx, pal, b, items, heap) {
+      const n = items.length;
+      const top = b.y + 46 + 8;
+      const pos = items.map((_, i) => {
+        const level = Math.floor(Math.log2(i + 1));
+        const slots = 2 ** level;
+        const slotW = b.w / slots;
+        return { x: b.x + slotW * (i + 1 - slots) + slotW / 2, y: top + level * HEAP_LEVEL_H + 12 };
+      });
+      ctx.strokeStyle = pal.tree;
+      ctx.lineWidth = 1.2;
+      for (let i = 1; i < n; i++) {
+        const p = pos[(i - 1) >> 1], c = pos[i];
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y + 11);
+        ctx.lineTo(c.x, c.y - 11);
+        ctx.stroke();
+      }
+      ctx.font = "11px ui-monospace, Menlo, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      items.forEach((v, i) => {
+        const label = clip(inlineText(v, heap) ?? primText(v), 9);
+        const half = Math.max(14, Math.min(HEAP_NODE_W / 2 - 2, ctx.measureText(label).width / 2 + 6));
+        ctx.fillStyle = pal.box;
+        ctx.strokeStyle = i === 0 ? pal.accent : pal.tree;
+        ctx.lineWidth = i === 0 ? 2 : 1.4;
+        roundRect(ctx, pos[i].x - half, pos[i].y - 11, half * 2, 22, 11);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = pal.text;
+        ctx.fillText(label, pos[i].x, pos[i].y);
+      });
+    }
+
+    pointer(ctx, pal, from, box, changed, treeEdge = false, weak = false) {
       if (!box) return;
       let tx, ty;
       if (box.tree) {
@@ -1021,6 +1081,7 @@ window.QNBStructViz = (() => {
       ctx.strokeStyle = changed ? pal.changed : treeEdge ? pal.tree : pal.pointer;
       ctx.fillStyle = ctx.strokeStyle;
       ctx.lineWidth = changed ? 2 : 1.4;
+      ctx.setLineDash(weak ? [4, 4] : []); // Rust Weak<T>: a non-owning link
       ctx.beginPath();
       ctx.moveTo(from.x, from.y);
       let angle;
@@ -1034,6 +1095,7 @@ window.QNBStructViz = (() => {
         angle = Math.atan2(ty - c2.y, tx - c2.x);
       }
       ctx.stroke();
+      ctx.setLineDash([]);
       arrowHead(ctx, tx, ty, angle, 7);
     }
 
@@ -1041,11 +1103,14 @@ window.QNBStructViz = (() => {
 
     drawGraph(ctx, pal, w, h, graph) {
       const state = traversal(this.step, graph);
-      const layout = forceLayout(graph, w, h);
+      const layout = forceLayout(graph);
       this.positions = layout;
-      // Fit the layout into the canvas below the legend; keep the fit fixed while a vertex is dragged.
+      // Fit the layout into the canvas below the legend. The fit changes only with the layout or the
+      // canvas size — never with zoom / pan (a view transform on top) or while a vertex is dragged.
       const TOP = 74, PAD = 34;
-      if (!this.drag || !this.fitFrame) {
+      const fitKey = `${graph.name}|${layoutCache.get(graph.name)?.sig}|${Math.round(w)}x${Math.round(h)}`;
+      if (!this.fitFrame || (this.fitKey !== fitKey && !this.drag)) {
+        this.fitKey = fitKey;
         const pts = [...layout.values()];
         const minX = Math.min(...pts.map((q) => q.x)), maxX = Math.max(...pts.map((q) => q.x));
         const minY = Math.min(...pts.map((q) => q.y)), maxY = Math.max(...pts.map((q) => q.y));

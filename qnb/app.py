@@ -1,5 +1,6 @@
 import json
 import os
+import logging
 import queue as _queue
 import re
 import secrets
@@ -17,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, visualize
+from . import auth, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -34,9 +35,15 @@ VM_BASE = int(os.environ.get("QNB_VM_ID_BASE", "1900000000"))
 VM_LIMIT = int(os.environ.get("QNB_VM_ID_COUNT", "32"))
 if VM_BASE < 1 or VM_LIMIT < 1 or VM_BASE + VM_LIMIT > 2147483648:
     raise RuntimeError("Invalid reserved VM ID range")
+if memdb.enabled():
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("qnb").setLevel(logging.INFO)
+    memdb.bootstrap()  # pick RDS or local PostgreSQL and load the in-memory database
 store.initialize()
 channels.initialize()
 planner.initialize()
+if memdb.enabled():
+    memdb.start()  # capture every change and write it behind to PostgreSQL
 collab.staging.recover_orphaned_staging()
 
 
@@ -972,6 +979,16 @@ def mcp_messages():
     return res
 
 
+@app.get("/api/storage/status")
+def storage_status_route():
+    return jsonify(memdb.status())
+
+
+@app.get("/api/vm/metrics")
+def vm_metrics_route():
+    return jsonify(vmmetrics.metrics(g.workspace["vm_id"], want_spec=request.args.get("spec") == "1"))
+
+
 @app.get("/api/file-info")
 def file_info():
     return read_workspace("stat", request.args.get("path"))
@@ -1655,7 +1672,7 @@ def kernel_operation(data):
     want_viz = bool(data.get("visualize"))
     if "code" in data or "language" in data:
         lang = data.get("language")
-        if lang not in ("lean4", "python", "cpp", "java", "category"):
+        if lang not in ("lean4", "python", "cpp", "java", "rust", "category"):
             raise RequestError("지원하지 않는 노트북 커널입니다. 셀의 커널을 선택하세요.")
         raw_code = data.get("code")
         if not isinstance(raw_code, str):
@@ -1688,12 +1705,12 @@ def kernel_operation(data):
         if want_viz:
             return visualize.jupyter_with_trace(vm_id, file_path, code)
         return runtime.jupyter(vm_id, "execute", file_path, code)
-    if selected_language in ("cpp", "java"):
+    if selected_language in ("cpp", "java", "rust"):
         code = runtime.code_cell_source(cell, selected_language)
         if len(code.encode("utf-8")) > 65536:
             raise RequestError("셀 코드가 64 KiB를 초과했습니다.", 413)
         nb_dir = file_path.rsplit("/", 1)[0] or ""
-        virtual_path = f"{nb_dir}/Main.java" if selected_language == "java" else f"{nb_dir}/cell.cpp"
+        virtual_path = {"java": f"{nb_dir}/Main.java", "rust": f"{nb_dir}/cell.rs"}.get(selected_language, f"{nb_dir}/cell.cpp")
         return stepper.trace(vm_id, virtual_path, code, selected_language)
     document = runtime.lean_cell_source(cell)
     return _run_lean_document(vm_id, g.workspace["owner_id"], file_path, document, want_viz=want_viz)
@@ -1702,8 +1719,8 @@ def kernel_operation(data):
 def visualize_operation(data):
     file_path = runtime.path(data.get("path"))
     lang = data.get("language")
-    if lang not in ("lean4", "python", "cpp", "java", "category"):
-        raise RequestError("시각화 실행은 Lean 4 · Python · C++ · Java · Category 파일만 지원합니다.")
+    if lang not in ("lean4", "python", "cpp", "java", "rust", "category"):
+        raise RequestError("시각화 실행은 Lean 4 · Python · C++ · Java · Rust · Category 파일만 지원합니다.")
     code = data.get("code")
     if not isinstance(code, str):
         raise RequestError("실행할 코드 문자열이 필요합니다.")
@@ -1715,7 +1732,7 @@ def visualize_operation(data):
     runtime.configure_disk(vm_id)
     if lang == "python":
         return visualize.trace_python_script(vm_id, file_path, code)
-    if lang in ("cpp", "java"):
+    if lang in ("cpp", "java", "rust"):
         return stepper.trace(vm_id, file_path, code, lang)
     return _run_lean_document(vm_id, g.workspace["owner_id"], file_path, code, want_viz=True)
 

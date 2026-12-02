@@ -829,6 +829,386 @@ window.QNBVisualizer = (() => {
       },
     },
     {
+      id: "rust-linked-list",
+      langGroup: "rust",
+      badge: "Rust · Option<Box<Node>> 연결 리스트",
+      title: "Box와 Option::take()로 연결 리스트 뒤집기",
+      description: "Option<Box<Node>>로 이어진 힙 노드를 take()로 떼어 내 prev 쪽으로 다시 잇는 과정을, 노드와 화살표로 한 줄씩 봅니다. None은 빈 칸, Some(node)는 화살표로 그려집니다.",
+      entryPath: "/examples/rust_linked_list/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_linked_list",
+      files: {
+        "/examples/rust_linked_list/main.rs": [
+          "// Option<Box<Node>>로 만든 단일 연결 리스트: 앞에 넣기와 제자리 뒤집기",
+          "#[derive(Debug)]",
+          "struct Node {",
+          "    val: i32,",
+          "    next: Option<Box<Node>>,",
+          "}",
+          "",
+          "fn push_front(head: Option<Box<Node>>, val: i32) -> Option<Box<Node>> {",
+          "    Some(Box::new(Node { val, next: head }))",
+          "}",
+          "",
+          "fn reverse(mut head: Option<Box<Node>>) -> Option<Box<Node>> {",
+          "    let mut prev: Option<Box<Node>> = None;",
+          "    while let Some(mut node) = head {",
+          "        head = node.next.take();",
+          "        node.next = prev;",
+          "        prev = Some(node);",
+          "    }",
+          "    prev",
+          "}",
+          "",
+          "fn main() {",
+          "    let mut head = None;",
+          "    for v in [10, 20, 30] {",
+          "        head = push_front(head, v);",
+          "    }",
+          "    head = reverse(head);",
+          "    let mut sum = 0;",
+          "    let mut cur = &head;",
+          "    while let Some(node) = cur {",
+          "        sum += node.val;",
+          "        print!(\"{} \", node.val);",
+          "        cur = &node.next;",
+          "    }",
+          "    println!(\"(sum={})\", sum);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-bst",
+      langGroup: "rust",
+      badge: "Rust · 재귀 BST & Vec",
+      title: "이진 탐색 트리 재귀 삽입·중위 순회·구간 합",
+      description: "match와 Option<Box<TreeNode>>로 만든 BST가 재귀 insert로 자라고, &mut Vec<i32>에 중위 순회 결과가 쌓이며, range_sum의 반환값이 호출 스택을 따라 돌아오는 모습을 봅니다.",
+      entryPath: "/examples/rust_bst/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_bst",
+      files: {
+        "/examples/rust_bst/main.rs": [
+          "// Option<Box<TreeNode>> 이진 탐색 트리: 재귀 삽입과 중위 순회, 재귀 구간 합의 반환값",
+          "struct TreeNode {",
+          "    key: i32,",
+          "    left: Option<Box<TreeNode>>,",
+          "    right: Option<Box<TreeNode>>,",
+          "}",
+          "",
+          "fn insert(node: Option<Box<TreeNode>>, key: i32) -> Option<Box<TreeNode>> {",
+          "    match node {",
+          "        None => Some(Box::new(TreeNode { key, left: None, right: None })),",
+          "        Some(mut n) => {",
+          "            if key < n.key {",
+          "                n.left = insert(n.left.take(), key);",
+          "            } else {",
+          "                n.right = insert(n.right.take(), key);",
+          "            }",
+          "            Some(n)",
+          "        }",
+          "    }",
+          "}",
+          "",
+          "fn inorder(node: &Option<Box<TreeNode>>, out: &mut Vec<i32>) {",
+          "    if let Some(n) = node {",
+          "        inorder(&n.left, out);",
+          "        out.push(n.key);",
+          "        inorder(&n.right, out);",
+          "    }",
+          "}",
+          "",
+          "fn range_sum(node: &Option<Box<TreeNode>>, low: i32, high: i32) -> i32 {",
+          "    let n = match node {",
+          "        Some(n) => n,",
+          "        None => return 0,",
+          "    };",
+          "    let mut sum = if n.key >= low && n.key <= high { n.key } else { 0 };",
+          "    if n.key > low {",
+          "        sum += range_sum(&n.left, low, high);",
+          "    }",
+          "    if n.key < high {",
+          "        sum += range_sum(&n.right, low, high);",
+          "    }",
+          "    sum",
+          "}",
+          "",
+          "fn main() {",
+          "    let mut root = None;",
+          "    for k in [10, 5, 15, 3, 7] {",
+          "        root = insert(root, k);",
+          "    }",
+          "    let mut sorted = Vec::new();",
+          "    inorder(&root, &mut sorted);",
+          "    let total = range_sum(&root, 5, 12);",
+          "    println!(\"inorder={:?} rangeSum(5..12)={}\", sorted, total);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-rc-refcell",
+      langGroup: "rust",
+      badge: "Rust · Rc<RefCell<T>> & Weak",
+      title: "공유 소유권 트리: Rc 참조 카운트와 Weak 부모",
+      description: "Rc::clone으로 strong 카운트가 늘고, borrow_mut()로 RefCell 내부를 바꾸며, Weak 부모 참조가 같은 노드를 가리키는 모습을 힙 그림의 ×N 표시와 화살표로 확인합니다.",
+      entryPath: "/examples/rust_rc_tree/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_rc_tree",
+      files: {
+        "/examples/rust_rc_tree/main.rs": [
+          "// Rc<RefCell<…>> 공유 소유권과 Weak 부모 참조: 참조 카운트(strong)가 바뀌는 모습",
+          "use std::cell::RefCell;",
+          "use std::rc::{Rc, Weak};",
+          "",
+          "struct Folder {",
+          "    name: String,",
+          "    size: u32,",
+          "    parent: Weak<RefCell<Folder>>,",
+          "    children: Vec<Rc<RefCell<Folder>>>,",
+          "}",
+          "",
+          "fn new_folder(name: &str, size: u32) -> Rc<RefCell<Folder>> {",
+          "    Rc::new(RefCell::new(Folder { name: name.to_string(), size, parent: Weak::new(), children: Vec::new() }))",
+          "}",
+          "",
+          "fn add_child(parent: &Rc<RefCell<Folder>>, child: Rc<RefCell<Folder>>) {",
+          "    child.borrow_mut().parent = Rc::downgrade(parent);",
+          "    parent.borrow_mut().children.push(child);",
+          "}",
+          "",
+          "fn total_size(folder: &Rc<RefCell<Folder>>) -> u32 {",
+          "    let node = folder.borrow();",
+          "    let mut total = node.size;",
+          "    for child in &node.children {",
+          "        total += total_size(child);",
+          "    }",
+          "    total",
+          "}",
+          "",
+          "fn main() {",
+          "    let root = new_folder(\"root\", 1);",
+          "    let src = new_folder(\"src\", 4);",
+          "    let docs = new_folder(\"docs\", 2);",
+          "    add_child(&root, Rc::clone(&src));",
+          "    add_child(&root, Rc::clone(&docs));",
+          "    add_child(&src, new_folder(\"lib\", 8));",
+          "    let shared = Rc::clone(&src);",
+          "    shared.borrow_mut().size += 1;",
+          "    let total = total_size(&root);",
+          "    let parent_name = src.borrow().parent.upgrade().map(|p| p.borrow().name.clone());",
+          "    println!(\"total={} src.parent={:?} strong(src)={}\", total, parent_name, Rc::strong_count(&src));",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-bfs",
+      langGroup: "rust",
+      badge: "Rust · HashMap · VecDeque · HashSet",
+      title: "표준 컬렉션으로 그래프 너비 우선 탐색",
+      description: "HashMap<u32, Vec<u32>> 인접 리스트가 그래프 G = (V, E)로 그려지고, VecDeque 큐와 HashSet 방문 집합의 상태가 정점 색으로 함께 표시됩니다.",
+      entryPath: "/examples/rust_bfs/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_bfs",
+      files: {
+        "/examples/rust_bfs/main.rs": [
+          "// HashMap 인접 리스트 + VecDeque 큐 + HashSet 방문 집합으로 너비 우선 탐색(BFS)",
+          "use std::collections::{HashMap, HashSet, VecDeque};",
+          "",
+          "fn bfs(graph: &HashMap<u32, Vec<u32>>, start: u32) -> Vec<u32> {",
+          "    let mut visited = HashSet::new();",
+          "    let mut queue = VecDeque::new();",
+          "    let mut order = Vec::new();",
+          "    visited.insert(start);",
+          "    queue.push_back(start);",
+          "    while let Some(u) = queue.pop_front() {",
+          "        order.push(u);",
+          "        for &v in &graph[&u] {",
+          "            if visited.insert(v) {",
+          "                queue.push_back(v);",
+          "            }",
+          "        }",
+          "    }",
+          "    order",
+          "}",
+          "",
+          "fn main() {",
+          "    let mut graph: HashMap<u32, Vec<u32>> = HashMap::new();",
+          "    let edges = [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)];",
+          "    for (a, b) in edges {",
+          "        graph.entry(a).or_insert_with(Vec::new).push(b);",
+          "        graph.entry(b).or_insert_with(Vec::new).push(a);",
+          "    }",
+          "    let order = bfs(&graph, 1);",
+          "    println!(\"BFS order = {:?}\", order);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-dijkstra",
+      langGroup: "rust",
+      badge: "Rust · BinaryHeap<Reverse<…>>",
+      title: "BinaryHeap 최소 힙으로 다익스트라 최단 거리",
+      description: "Vec<Vec<(usize, u32)>> 가중 인접 리스트와 BinaryHeap<Reverse<(거리, 정점)>> 우선순위 큐, dist 벡터가 갱신되는 과정을 그래프와 힙 트리로 봅니다.",
+      entryPath: "/examples/rust_dijkstra/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_dijkstra",
+      files: {
+        "/examples/rust_dijkstra/main.rs": [
+          "// BinaryHeap<Reverse<(거리, 정점)>> 최소 힙으로 다익스트라 최단 거리",
+          "use std::cmp::Reverse;",
+          "use std::collections::BinaryHeap;",
+          "",
+          "fn dijkstra(adj: &Vec<Vec<(usize, u32)>>, start: usize) -> Vec<u32> {",
+          "    let mut dist = vec![u32::MAX; adj.len()];",
+          "    let mut pq = BinaryHeap::new();",
+          "    dist[start] = 0;",
+          "    pq.push(Reverse((0, start)));",
+          "    while let Some(Reverse((d, u))) = pq.pop() {",
+          "        if d > dist[u] {",
+          "            continue;",
+          "        }",
+          "        for &(v, w) in &adj[u] {",
+          "            let nd = d + w;",
+          "            if nd < dist[v] {",
+          "                dist[v] = nd;",
+          "                pq.push(Reverse((nd, v)));",
+          "            }",
+          "        }",
+          "    }",
+          "    dist",
+          "}",
+          "",
+          "fn main() {",
+          "    let mut adj = vec![Vec::new(); 4];",
+          "    for &(u, v, w) in &[(0, 1, 2), (0, 2, 5), (1, 2, 1), (1, 3, 6), (2, 3, 2)] {",
+          "        adj[u].push((v, w));",
+          "    }",
+          "    let dist = dijkstra(&adj, 0);",
+          "    println!(\"dist = {:?}\", dist);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-module-project",
+      langGroup: "rust",
+      badge: "Rust · mod 멀티파일 & BTreeMap",
+      title: "모듈로 나눈 재고 관리 (struct · impl · Result)",
+      description: "main.rs와 inventory.rs(mod inventory)가 &mut self 메서드를 호출하며 BTreeMap<String, u32> 재고와 Vec<String> 로그가 바뀌고, Result의 Ok/Err로 분기하는 과정을 파일을 넘나들며 따라갑니다.",
+      entryPath: "/examples/rust_inventory_project/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_inventory_project",
+      files: {
+        "/examples/rust_inventory_project/inventory.rs": [
+          "use std::collections::BTreeMap;",
+          "",
+          "pub struct Order {",
+          "    pub item: String,",
+          "    pub qty: u32,",
+          "}",
+          "",
+          "impl Order {",
+          "    pub fn new(item: &str, qty: u32) -> Order {",
+          "        Order { item: item.to_string(), qty }",
+          "    }",
+          "}",
+          "",
+          "pub struct Inventory {",
+          "    pub stock: BTreeMap<String, u32>,",
+          "    pub log: Vec<String>,",
+          "}",
+          "",
+          "impl Inventory {",
+          "    pub fn new() -> Self {",
+          "        Inventory { stock: BTreeMap::new(), log: Vec::new() }",
+          "    }",
+          "",
+          "    pub fn restock(&mut self, item: &str, qty: u32) {",
+          "        *self.stock.entry(item.to_string()).or_insert(0) += qty;",
+          "        self.log.push(format!(\"+{} {}\", qty, item));",
+          "    }",
+          "",
+          "    pub fn fulfill(&mut self, order: &Order) -> Result<u32, String> {",
+          "        let have = self.stock.get(&order.item).copied().unwrap_or(0);",
+          "        if have < order.qty {",
+          "            return Err(format!(\"{} 재고 부족 ({} < {})\", order.item, have, order.qty));",
+          "        }",
+          "        let left = have - order.qty;",
+          "        self.stock.insert(order.item.clone(), left);",
+          "        self.log.push(format!(\"-{} {}\", order.qty, order.item));",
+          "        Ok(left)",
+          "    }",
+          "}",
+          "",
+        ].join("\n"),
+        "/examples/rust_inventory_project/main.rs": [
+          "// mod로 나눈 멀티파일 프로젝트: 구조체 메서드(&self / &mut self)와 BTreeMap · Vec 상태 변화",
+          "mod inventory;",
+          "",
+          "use inventory::{Inventory, Order};",
+          "",
+          "fn main() {",
+          "    let mut inv = Inventory::new();",
+          "    inv.restock(\"apple\", 5);",
+          "    inv.restock(\"pear\", 2);",
+          "    let orders = vec![Order::new(\"apple\", 3), Order::new(\"pear\", 4), Order::new(\"apple\", 1)];",
+          "    let mut shipped = 0;",
+          "    for order in &orders {",
+          "        match inv.fulfill(order) {",
+          "            Ok(left) => shipped += order.qty + left * 0,",
+          "            Err(msg) => println!(\"보류: {}\", msg),",
+          "        }",
+          "    }",
+          "    println!(\"shipped={} stock={:?}\", shipped, inv.stock);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
+      id: "rust-panic",
+      langGroup: "rust",
+      badge: "Rust · panic! 디버깅",
+      title: "인덱스 범위 초과 panic이 난 줄과 그때의 변수 찾기",
+      description: "디버그 빌드는 범위를 벗어난 인덱스와 정수 오버플로를 panic으로 잡습니다. 어느 줄에서 어떤 i, k 값으로 멈췄는지 마지막 단계의 스택과 변수로 확인합니다.",
+      entryPath: "/examples/rust_panic/main.rs",
+      runMode: "plain",
+      projectPath: "/examples/rust_panic",
+      files: {
+        "/examples/rust_panic/main.rs": [
+          "// 디버그 빌드의 panic!: 범위를 벗어난 인덱스가 어느 줄에서 프로그램을 멈추는지 확인",
+          "fn moving_average(values: &[i32], window: usize) -> Vec<i32> {",
+          "    let mut out = Vec::new();",
+          "    let mut i = 0;",
+          "    while i < values.len() {",
+          "        let mut sum = 0;",
+          "        for k in 0..window {",
+          "            sum += values[i + k]; // 마지막 창에서 i + k가 길이를 넘습니다",
+          "        }",
+          "        out.push(sum / window as i32);",
+          "        i += 1;",
+          "    }",
+          "    out",
+          "}",
+          "",
+          "fn main() {",
+          "    let data = vec![4, 8, 6, 2];",
+          "    let avg = moving_average(&data, 2);",
+          "    println!(\"{:?}\", avg);",
+          "}",
+          "",
+        ].join("\n"),
+      },
+    },
+    {
       id: "plot-2d",
       langGroup: "plot",
       badge: "좌표계 · 2D",
@@ -1209,6 +1589,7 @@ window.QNBVisualizer = (() => {
       nodes.push(el("p", "선언 헤더 또는 정의 줄입니다. 전술 줄을 선택하면 가정과 목표 변화를 볼 수 있습니다.", "viz-muted-note"));
     }
     goalsBox.replaceChildren(...nodes);
+    document.dispatchEvent(new CustomEvent("qnb:viz-step", { detail: { kind: "lean4", index: leanStepIdx, step: leanViz?.steps?.[leanStepIdx], viz: leanViz } }));
   }
 
   function renderInference(node) {
@@ -1417,6 +1798,7 @@ window.QNBVisualizer = (() => {
     const meta = {
       cpp: { badge: "C++17 · GDB 한 줄 추적", info: "g++ -g -O0" },
       java: { badge: "Java 17 · JDI 한 줄 추적", info: "javac -g" },
+      rust: { badge: "Rust · GDB 한 줄 추적", info: "rustc -g (debug assertions)" },
       python: { badge: "Python 3.12 · sys.settrace", info: "실시간 추적" },
     }[kind] || { badge: kind, info: "" };
     if (langBar) {
@@ -1618,6 +2000,7 @@ window.QNBVisualizer = (() => {
 
     $("viz-py-stdout").textContent = step.stdout || "(아직 출력 없음)";
     renderStruct();
+    document.dispatchEvent(new CustomEvent("qnb:viz-step", { detail: { kind: pyViz.kind, index: pyStepIdx, step: pyViz?.steps?.[pyStepIdx], viz: pyViz } }));
   }
 
   /* Data structure / graph view of the current execution step. */
@@ -1862,7 +2245,7 @@ window.QNBVisualizer = (() => {
           return opt;
         }),
       );
-      const preferred = candidates.find((n) => ["main", "main.cpp", "Main.java", "Main.main", "simulate.py"].includes(n.name)) || candidates[0];
+      const preferred = candidates.find((n) => ["main", "main.cpp", "Main.java", "Main.main", "main.rs", "simulate.py"].includes(n.name)) || candidates[0];
       if (preferred) {
         entrySelect.value = preferred.id;
         flowSteps = buildFlowSequence(preferred.id);
@@ -1910,13 +2293,13 @@ window.QNBVisualizer = (() => {
     { key: "proof", icon: "⊢", label: "증명 · 논리", hint: "Lean 4 전술이 가정과 목표를 한 줄씩 바꾸는 과정", ids: ["lean-induction", "lean-logic"] },
     { key: "category", icon: "𝒞", label: "범주론", hint: "가환 도식과 함자·자연변환·수반으로 보는 등식 증명", ids: ["category-naturality", "category-adjunction-product"] },
     { key: "catdb", icon: "⊞", label: "범주형 데이터베이스", hint: "스키마 = 범주, 인스턴스 = 함자 · 지정 DB에 저장되는 테이블과 Δ·Σ 데이터 이전", ids: ["catdb-university", "catdb-migration"] },
-    { key: "algorithm", icon: "↻", label: "알고리즘 · 재귀", hint: "호출 스택이 쌓이고 풀리며 값이 돌아오는 흐름", ids: ["python-mergesort", "java-recursion-bst"] },
-    { key: "structure", icon: "▤", label: "자료구조 · 포인터", hint: "노드와 포인터가 이어지는 모습을 상자와 화살표로", ids: ["cpp-pointers-list", "py-linked-tree"] },
-    { key: "graph", icon: "◉", label: "그래프", hint: "그래프 G = (V, E)와 가중 그래프 위의 탐색 상태(방문·큐·거리)", ids: ["py-bfs-graph", "py-dijkstra-graph", "cpp-stl-project"] },
-    { key: "project", icon: "⇄", label: "멀티파일 프로젝트", hint: "여러 파일이 import·호출로 협력하는 구조", ids: ["python-orbit-project", "java-oop-project"] },
+    { key: "algorithm", icon: "↻", label: "알고리즘 · 재귀", hint: "호출 스택이 쌓이고 풀리며 값이 돌아오는 흐름", ids: ["python-mergesort", "java-recursion-bst", "rust-bst", "rust-panic"] },
+    { key: "structure", icon: "▤", label: "자료구조 · 포인터", hint: "노드와 포인터가 이어지는 모습을 상자와 화살표로", ids: ["cpp-pointers-list", "py-linked-tree", "rust-linked-list", "rust-rc-refcell"] },
+    { key: "graph", icon: "◉", label: "그래프", hint: "그래프 G = (V, E)와 가중 그래프 위의 탐색 상태(방문·큐·거리)", ids: ["py-bfs-graph", "py-dijkstra-graph", "cpp-stl-project", "rust-bfs", "rust-dijkstra"] },
+    { key: "project", icon: "⇄", label: "멀티파일 프로젝트", hint: "여러 파일이 import·호출로 협력하는 구조", ids: ["python-orbit-project", "java-oop-project", "rust-module-project"] },
     { key: "plot", icon: "📐", label: "좌표계", hint: "식·부등식·배열·반복문을 2D · 3D 그래프로", ids: ["plot-2d", "plot-3d"] },
   ];
-  const LANG_LABEL = { lean4: "Lean 4", category: ".cat", python: "Python", cpp: "C++", java: "Java", plot: ".plot" };
+  const LANG_LABEL = { lean4: "Lean 4", category: ".cat", python: "Python", cpp: "C++", java: "Java", rust: "Rust", plot: ".plot" };
 
   function exampleCategories() {
     const placed = new Set(EXAMPLE_CATEGORIES.flatMap((c) => c.ids));
@@ -3140,6 +3523,7 @@ window.QNBVisualizer = (() => {
     }
     stepBox.replaceChildren(...children);
     renderPropCalcCard($("viz-cat-calc"), step.computation);
+    document.dispatchEvent(new CustomEvent("qnb:viz-step", { detail: { kind: "category", index: catStepIdx, step: catViz?.steps?.[catStepIdx], viz: catViz } }));
   }
 
   function renderCategoryViz(viz, context = {}) {
@@ -3332,7 +3716,7 @@ window.QNBVisualizer = (() => {
     if (!viz) return;
     if (viz.kind === "lean4") renderLeanViz(viz, context);
     else if (viz.kind === "category") renderCategoryViz(viz, context);
-    else if (viz.kind === "python" || viz.kind === "cpp" || viz.kind === "java") renderPythonViz(viz, context);
+    else if (["python", "cpp", "java", "rust"].includes(viz.kind)) renderPythonViz(viz, context);
   }
 
   function _findMatchingStepIndex(steps, line) {
@@ -3407,8 +3791,29 @@ window.QNBVisualizer = (() => {
     window.QNBPlot?.highlightLine(path, line);
   }
 
+  /* Tutorials: jump the visualizer to the first step (after `from`) that passes `test`. */
+  function jumpToStep(kind, test, from = 0) {
+    const pane = kind === "lean4" ? "lean" : kind === "category" ? "category" : "python";
+    const viz = pane === "lean" ? leanViz : pane === "category" ? catViz : pyViz;
+    const steps = viz?.steps || [];
+    for (let i = Math.max(0, from); i < steps.length; i++) {
+      if (!test(steps[i], i)) continue;
+      if (pane === "lean") { stopLeanPlay(); renderLeanStep(i); }
+      else if (pane === "category") { stopCatPlay(); renderCatStep(i); }
+      else { stopPyPlay(); renderPyStep(i); }
+      return i;
+    }
+    return -1;
+  }
+
+  function setStructMode(mode) {
+    $(mode === "graph" ? "viz-struct-mode-graph" : "viz-struct-mode-structure")?.click();
+  }
+
   return {
     init,
+    jumpToStep,
+    setStructMode,
     showPlot,
     syncPlotCursor,
     showExecutionResult,

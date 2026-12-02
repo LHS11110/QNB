@@ -605,6 +605,31 @@ def _naturality_rule(term: CatTerm, env, nat_name: str | None = None, *, reverse
                     if f_cod == left.arg:
                         rep = MorphComp(MorphFMap(ninfo["dst_f"], right.inner), MorphVar(left.name, f_dom))
                         return _fold_comp(parts[:i] + [rep] + parts[i + 2:]), True
+        # Adjunction unit (eta : Id_C => G ∘ F) and counit (eps : F ∘ G => Id_D) naturality
+        for adj in env["adjunctions"]:
+            F, G, eta, eps = adj["left"], adj["right"], adj["unit"], adj["counit"]
+            if nat_name in (None, eta):
+                if not reverse and isinstance(left, MorphFMap) and left.functor == G and isinstance(left.inner, MorphFMap) and left.inner.functor == F and isinstance(right, MorphVar) and right.name == eta and right.arg is not None:
+                    f_dom, f_cod, f_cat = infer_morphism(left.inner.inner, env)
+                    if f_cat == adj["src"] and f_dom == right.arg:
+                        rep = MorphComp(MorphVar(eta, f_cod), left.inner.inner)
+                        return _fold_comp(parts[:i] + [rep] + parts[i + 2:]), True
+                if reverse and isinstance(left, MorphVar) and left.name == eta and left.arg is not None and not isinstance(right, MorphId):
+                    f_dom, f_cod, f_cat = infer_morphism(right, env)
+                    if f_cat == adj["src"] and f_cod == left.arg:
+                        rep = MorphComp(MorphFMap(G, MorphFMap(F, right)), MorphVar(eta, f_dom))
+                        return _fold_comp(parts[:i] + [rep] + parts[i + 2:]), True
+            if nat_name in (None, eps):
+                if not reverse and isinstance(right, MorphVar) and right.name == eps and right.arg is not None and not isinstance(left, MorphId):
+                    g_dom, g_cod, g_cat = infer_morphism(left, env)
+                    if g_cat == adj["dst"] and g_dom == right.arg:
+                        rep = MorphComp(MorphVar(eps, g_cod), MorphFMap(F, MorphFMap(G, left)))
+                        return _fold_comp(parts[:i] + [rep] + parts[i + 2:]), True
+                if reverse and isinstance(left, MorphVar) and left.name == eps and left.arg is not None and isinstance(right, MorphFMap) and right.functor == F and isinstance(right.inner, MorphFMap) and right.inner.functor == G:
+                    g_dom, g_cod, g_cat = infer_morphism(right.inner.inner, env)
+                    if g_cat == adj["dst"] and g_cod == left.arg:
+                        rep = MorphComp(right.inner.inner, MorphVar(eps, g_dom))
+                        return _fold_comp(parts[:i] + [rep] + parts[i + 2:]), True
     return term, False
 
 

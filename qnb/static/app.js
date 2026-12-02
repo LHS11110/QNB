@@ -3,6 +3,11 @@
 const $ = (id) => document.getElementById(id);
 const tabs = new Map();
 let active = null;
+const MAX_EDITOR_COLUMNS = 6;
+let editorColumns = [];
+let activeColumnIdx = 0;
+let nextColumnId = 1;
+const isMultiColumn = () => editorColumns.length >= 2;
 let folder = "/";
 let cursor = null;
 let entries = [];
@@ -323,7 +328,9 @@ function applyRemoteStagePatch(msg) {
           tab.notebook = null;
         }
       }
-      if (activeTab() === tab && !graphVisible) {
+      if (isMultiColumn() && editorColumns.some((c) => c.path === tab.path) && !graphVisible) {
+        renderMultiColumns(true);
+      } else if (activeTab() === tab && !graphVisible) {
         if (isNotebook(tab.path) && !tab.jsonMode) {
           renderNotebook(tab);
         } else {
@@ -333,10 +340,13 @@ function applyRemoteStagePatch(msg) {
     }
     const who = msg.actor?.handle || msg.actor?.nickname || msg.actor?.email || "협업자";
     const kindLabel = msg.actor?.kind === "mcp" ? "[MCP 에이전트] " : "";
-    if (activeTab() === tab) status(`${kindLabel}${who}의 편집이 실시간 반영되었습니다.`);
+    if (activeTab() === tab || (isMultiColumn() && editorColumns.some((c) => c.path === tab.path))) {
+      status(`${kindLabel}${who}의 편집이 실시간 반영되었습니다.`);
+    }
   }
   renderTabs();
-  if (activeTab() === tab && !graphVisible) {
+  if (isMultiColumn()) updateMultiColHeaders(tab.path);
+  if (activeTab() === tab && !graphVisible && !isMultiColumn()) {
     $("editor-mode").textContent = tab.dirty ? "미저장 (스테이징)" : "저장됨";
     renderActiveCollabBanner(tab);
   }
@@ -415,7 +425,8 @@ function handleCollabEvent(msg) {
       tab.resourceId = msg.resourceId || tab.resourceId;
       tab.remoteChange = null;
       renderTabs();
-      if (activeTab() === tab && !graphVisible) {
+      if (isMultiColumn()) updateMultiColHeaders(tab.path);
+      if (activeTab() === tab && !graphVisible && !isMultiColumn()) {
         $("editor-mode").textContent = "저장됨";
         showFileSyncNotice(tab);
       }
@@ -441,7 +452,7 @@ function handleCollabEvent(msg) {
         if (opened === targetPath || opened.startsWith(prefix)) {
           clearTimeout(tabs.get(opened)?.editDebounce);
           tabs.delete(opened);
-          if (active === opened) active = [...tabs.keys()].at(-1) || null;
+          onTabClosedOrDeleted(opened);
         }
       }
       if (folder === targetPath || folder.startsWith(prefix)) {
@@ -461,7 +472,7 @@ function handleCollabEvent(msg) {
           tabs.delete(opened);
           tab.path = target + opened.slice(targetPath.length);
           tabs.set(tab.path, tab);
-          if (active === opened) active = tab.path;
+          onTabRenamed(opened, tab.path);
         }
       }
       if (folder === targetPath || folder.startsWith(prefix)) {
@@ -1472,6 +1483,12 @@ function openContextMenu(event, targetPath, type) {
     items.push(button("여기에 새 폴더", () => { hideContextMenu(); editEntry("folder", targetPath); }));
   } else {
     items.push(button("파일 열기", () => { hideContextMenu(); openFile(targetPath); }));
+    items.push(button("새 열에서 나란히 열기", () => { hideContextMenu(); openFileInColumn(targetPath, "new"); }));
+    if (isMultiColumn()) {
+      editorColumns.forEach((_, idx) => {
+        items.push(button(`${idx + 1}열에서 열기`, () => { hideContextMenu(); openFileInColumn(targetPath, idx); }));
+      });
+    }
   }
   if (targetPath !== "/") {
     items.push(document.createElement("hr"));
@@ -1498,17 +1515,19 @@ function renderEntries() {
     return a[0].localeCompare(b[0]);
   });
 
+  const visibleInCols = isMultiColumn() ? new Set(editorColumns.map((c) => c.path).filter(Boolean)) : null;
   const rows = sorted.map(([name, type]) => {
     const path = join(folder, name);
-    const row = element("div", undefined, "file-row" + (active === path && !graphVisible ? " active" : ""));
+    const inCol = visibleInCols ? visibleInCols.has(path) && path !== active : false;
+    const row = element("div", undefined, "file-row" + (active === path && !graphVisible ? " active" : "") + (inCol && !graphVisible ? " in-column" : ""));
     row.setAttribute("role", "button");
     row.tabIndex = 0;
     row.title = path;
 
-    const openAction = () => (type === "directory" ? showFolder(path) : openFile(path));
+    const openAction = (e) => (type === "directory" ? showFolder(path) : (e?.shiftKey ? openFileInColumn(path, "new") : openFile(path)));
     row.addEventListener("click", openAction);
     row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAction(); }
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAction(e); }
     });
     row.addEventListener("contextmenu", (e) => openContextMenu(e, path, type));
 
@@ -1516,6 +1535,9 @@ function renderEntries() {
     if (type === "directory") {
       const addBtn = button("+", (e) => { e.stopPropagation(); editEntry("file", path); }, "file-row-btn", "폴더 안에 새 파일");
       actions.append(addBtn);
+    } else {
+      const splitBtn = button("⫿", (e) => { e.stopPropagation(); openFileInColumn(path, "new"); }, "file-row-btn", "새 열에서 나란히 열기");
+      actions.append(splitBtn);
     }
     const renBtn = button("✎", (e) => { e.stopPropagation(); editEntry("manage", path); }, "file-row-btn", "이름 변경");
     const delBtn = button("✕", (e) => { e.stopPropagation(); editEntry("delete", path); }, "file-row-btn danger-btn", "삭제");
@@ -1585,21 +1607,22 @@ function showFileSyncNotice(tab) {
   $("reload-file").disabled = busy;
 }
 
-async function openFile(path) {
-  if (!tabs.has(path) && window.QNBFileIcons?.previewKind(path)) {
-    await window.QNBPreview.open(path);
-    return;
+async function ensureTabLoaded(path) {
+  const norm = path.startsWith("/") ? path : "/" + path;
+  if (!tabs.has(norm) && window.QNBFileIcons?.previewKind(norm)) {
+    await window.QNBPreview.open(norm);
+    return tabs.get(norm) || null;
   }
-  if (!tabs.has(path)) {
+  if (!tabs.has(norm)) {
     status("스테이징 영역에서 파일을 여는 중…");
     try {
-      const data = await collabRequest("stage_open", { path });
-      if (!tabs.has(path)) {
+      const data = await collabRequest("stage_open", { path: norm });
+      if (!tabs.has(norm)) {
         const collabSession = data.docBase64
           ? QNBEditing.CollabSession.fromBase64(data.docBase64)
-          : QNBEditing.CollabSession.create(data.fileId || path, data.text || "");
-        tabs.set(path, {
-          path,
+          : QNBEditing.CollabSession.create(data.fileId || norm, data.text || "");
+        tabs.set(norm, {
+          path: norm,
           text: data.text,
           fileId: data.fileId,
           etag: data.etag,
@@ -1615,14 +1638,160 @@ async function openFile(path) {
       status("");
     } catch (error) {
       status(error.message, true);
-      return;
+      return null;
     }
   }
-  selectFile(path);
+  return tabs.get(norm) || null;
+}
+
+async function openFile(path) {
+  const tab = await ensureTabLoaded(path);
+  if (!tab) return;
+  selectFile(tab.path);
+}
+
+function makeEditorColumn(path = null) {
+  return { id: nextColumnId++, path, flex: 1, markdownPreview: true, forceJson: false };
+}
+
+function onTabClosedOrDeleted(path) {
+  if (isMultiColumn()) {
+    for (const col of editorColumns) {
+      if (col.path !== path) continue;
+      col.path = [...tabs.keys()].find((p) => !editorColumns.some((c) => c !== col && c.path === p)) || null;
+    }
+    if (tabs.size === 0) {
+      editorColumns = [];
+      activeColumnIdx = 0;
+    } else {
+      activeColumnIdx = Math.max(0, Math.min(activeColumnIdx, editorColumns.length - 1));
+    }
+  }
+  if (active === path || (active && !tabs.has(active))) {
+    active = isMultiColumn()
+      ? (editorColumns[activeColumnIdx]?.path || editorColumns.find((c) => c.path)?.path || [...tabs.keys()].at(-1) || null)
+      : ([...tabs.keys()].at(-1) || null);
+  }
+}
+
+function onTabRenamed(oldPath, newPath) {
+  for (const col of editorColumns) {
+    if (col.path === oldPath) col.path = newPath;
+  }
+  if (active === oldPath) active = newPath;
+}
+
+function setEditorColumnCount(count) {
+  const n = Math.max(1, Math.min(MAX_EDITOR_COLUMNS, count));
+  if (n === 1) {
+    active = editorColumns[activeColumnIdx]?.path || editorColumns.find((c) => c.path)?.path || active || [...tabs.keys()].at(-1) || null;
+    editorColumns = [];
+    activeColumnIdx = 0;
+  } else {
+    if (editorColumns.length < 2) {
+      const assigned = new Set();
+      const first = active && tabs.has(active) ? active : ([...tabs.keys()][0] || null);
+      if (first) assigned.add(first);
+      editorColumns = [makeEditorColumn(first)];
+      for (let i = 1; i < n; i++) {
+        const nextPath = [...tabs.keys()].find((p) => !assigned.has(p)) || null;
+        if (nextPath) assigned.add(nextPath);
+        editorColumns.push(makeEditorColumn(nextPath));
+      }
+      activeColumnIdx = 0;
+    } else if (editorColumns.length < n) {
+      const assigned = new Set(editorColumns.map((c) => c.path).filter(Boolean));
+      while (editorColumns.length < n) {
+        const nextPath = [...tabs.keys()].find((p) => !assigned.has(p)) || null;
+        if (nextPath) assigned.add(nextPath);
+        editorColumns.push(makeEditorColumn(nextPath));
+      }
+    } else if (editorColumns.length > n) {
+      editorColumns = editorColumns.slice(0, n);
+      activeColumnIdx = Math.min(activeColumnIdx, editorColumns.length - 1);
+    }
+    for (const col of editorColumns) col.flex = 1;
+    if (editorColumns[activeColumnIdx]?.path) active = editorColumns[activeColumnIdx].path;
+  }
+  graphVisible = false;
+  renderWorkbench();
+  renderEntries();
+}
+
+async function openFileInColumn(path, colTarget = "new", { focus = true } = {}) {
+  const tab = await ensureTabLoaded(path);
+  if (!tab) return;
+  const norm = tab.path;
+  graphVisible = false;
+  let targetIdx;
+  if (colTarget === "new") {
+    if (!isMultiColumn()) {
+      if (!active || active === norm || !tabs.has(active)) {
+        const other = [...tabs.keys()].find((p) => p !== norm) || null;
+        editorColumns = [makeEditorColumn(norm), makeEditorColumn(other)];
+        targetIdx = 0;
+      } else {
+        editorColumns = [makeEditorColumn(active), makeEditorColumn(norm)];
+        targetIdx = 1;
+      }
+    } else {
+      const emptyIdx = editorColumns.findIndex((c) => !c.path);
+      if (emptyIdx >= 0) {
+        editorColumns[emptyIdx].path = norm;
+        targetIdx = emptyIdx;
+      } else if (editorColumns.length < MAX_EDITOR_COLUMNS) {
+        editorColumns.push(makeEditorColumn(norm));
+        for (const col of editorColumns) col.flex = 1;
+        targetIdx = editorColumns.length - 1;
+      } else {
+        targetIdx = editorColumns.length - 1;
+        editorColumns[targetIdx].path = norm;
+      }
+    }
+  } else {
+    targetIdx = Math.max(0, Math.min(editorColumns.length - 1, colTarget));
+    editorColumns[targetIdx].path = norm;
+  }
+  if (focus) {
+    activeColumnIdx = targetIdx;
+    active = norm;
+  }
+  renderWorkbench();
+  renderEntries();
+}
+
+async function openFilesInColumns(paths, { focusPath = null } = {}) {
+  const norms = [...new Set((paths || []).map((p) => (p.startsWith("/") ? p : "/" + p)))];
+  for (const p of norms) await ensureTabLoaded(p);
+  const loaded = norms.filter((p) => tabs.has(p)).slice(0, MAX_EDITOR_COLUMNS);
+  if (!loaded.length) return;
+  if (loaded.length === 1) {
+    editorColumns = [];
+    activeColumnIdx = 0;
+    selectFile(loaded[0]);
+    return;
+  }
+  editorColumns = loaded.map((p) => makeEditorColumn(p));
+  const focusNorm = focusPath ? (focusPath.startsWith("/") ? focusPath : "/" + focusPath) : loaded[loaded.length - 1];
+  activeColumnIdx = Math.max(0, loaded.indexOf(focusNorm));
+  active = editorColumns[activeColumnIdx].path;
+  graphVisible = false;
+  renderWorkbench();
+  renderEntries();
 }
 
 function selectFile(path) {
   graphVisible = false;
+  if (isMultiColumn()) {
+    const existingIdx = editorColumns.findIndex((c) => c.path === path);
+    if (existingIdx >= 0) {
+      activeColumnIdx = existingIdx;
+    } else {
+      const idx = Math.max(0, Math.min(activeColumnIdx, editorColumns.length - 1));
+      editorColumns[idx].path = path;
+      activeColumnIdx = idx;
+    }
+  }
   active = path;
   renderWorkbench();
   renderEntries();
@@ -1635,7 +1804,7 @@ async function closeFile(path, force = false) {
   if (tab.preview) {
     URL.revokeObjectURL(tab.preview.url);
     tabs.delete(path);
-    if (active === path) active = [...tabs.keys()].at(-1) || null;
+    onTabClosedOrDeleted(path);
     renderWorkbench();
     renderEntries();
     return;
@@ -1644,7 +1813,7 @@ async function closeFile(path, force = false) {
   tab.editDebounce = null;
   await flushLocalEdit(tab).catch(() => {});
   tabs.delete(path);
-  if (active === path) active = [...tabs.keys()].at(-1) || null;
+  onTabClosedOrDeleted(path);
   renderWorkbench();
   renderEntries();
   collabRequest("stage_close", { path }).then((res) => {
@@ -1654,14 +1823,39 @@ async function closeFile(path, force = false) {
   }).catch(() => {});
 }
 
+function updateColumnModeBar() {
+  const count = isMultiColumn() ? editorColumns.length : 1;
+  for (const n of [1, 2, 3]) {
+    const btn = $("col-mode-" + n);
+    if (btn) btn.setAttribute("aria-pressed", String(count === n));
+  }
+  const add = $("col-mode-add");
+  if (add) {
+    add.textContent = count >= 4 ? `${count}열 ＋` : "＋";
+    add.setAttribute("aria-pressed", String(count >= 4));
+    add.disabled = count >= MAX_EDITOR_COLUMNS;
+  }
+}
+
 function renderTabs() {
+  const visibleCols = isMultiColumn() ? new Set(editorColumns.map((c) => c.path).filter(Boolean)) : null;
   const items = [...tabs.values()].map((tab) => {
     const selected = tab.path === active && !graphVisible;
-    const wrapper = element("div", undefined, "tab" + (selected ? " active" : ""));
+    const inCol = visibleCols ? visibleCols.has(tab.path) && !selected : false;
+    const wrapper = element("div", undefined, "tab" + (selected ? " active" : "") + (inCol && !graphVisible ? " in-column" : ""));
+    wrapper.draggable = true;
+    wrapper.addEventListener("dragstart", (e) => {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData("application/x-qnb-path", tab.path);
+      e.dataTransfer.setData("text/plain", tab.path);
+    });
     const collabCnt = (tab.collaborators || []).length;
     const badge = collabCnt > 1 ? ` (${collabCnt})` : "";
-    const select = button(basename(tab.path) + (tab.dirty ? " ●" : "") + badge, () => selectFile(tab.path));
-    select.title = tab.path;
+    const select = button(basename(tab.path) + (tab.dirty ? " ●" : "") + badge, (e) => {
+      if (e?.shiftKey) openFileInColumn(tab.path, "new");
+      else selectFile(tab.path);
+    });
+    select.title = tab.path + " (Shift+클릭 또는 열로 드래그해 나란히 열기)";
     select.setAttribute("aria-pressed", selected);
     const close = button("×", () => closeFile(tab.path), "", basename(tab.path) + " 닫기");
     close.disabled = busy;
@@ -1678,6 +1872,7 @@ function renderTabs() {
     items.push(wrapper);
   }
   $("tabs").replaceChildren(...items);
+  updateColumnModeBar();
 }
 
 async function flushLocalEdit(tab) {
@@ -1696,6 +1891,7 @@ async function flushLocalEdit(tab) {
   if (typeof res?.dirty === "boolean") {
     tab.dirty = res.dirty;
     renderTabs();
+    if (isMultiColumn()) updateMultiColHeaders(tab.path);
   }
 }
 
@@ -1715,8 +1911,9 @@ function markDirty(tab) {
   if (!tab.dirty) {
     tab.dirty = true;
     renderTabs();
+    if (isMultiColumn()) updateMultiColHeaders(tab.path);
   }
-  if (activeTab() === tab && !graphVisible) {
+  if (activeTab() === tab && !graphVisible && !isMultiColumn()) {
     $("editor-mode").textContent = "미저장 (스테이징)";
   }
   scheduleEditSync(tab);
@@ -1751,7 +1948,7 @@ function fileLanguage(path) {
     lean: "lean4", cat: "category", py: "python", md: "markdown", markdown: "markdown", json: "json",
     ipynb: "json", js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
     cpp: "cpp", cc: "cpp", cxx: "cpp", "c++": "cpp", hpp: "cpp", hh: "cpp", hxx: "cpp", h: "cpp", c: "cpp",
-    java: "java", html: "html", htm: "html", tex: "latex", ltx: "latex", plot: "plot",
+    java: "java", rs: "rust", html: "html", htm: "html", tex: "latex", ltx: "latex", plot: "plot",
   }[path.split(".").at(-1).toLowerCase()] || "";
 }
 
@@ -1760,7 +1957,7 @@ function runLanguage(path) {
   const ext = path.split(".").at(-1).toLowerCase();
   if (["cpp", "cc", "cxx", "c++"].includes(ext)) return "cpp";
   const language = fileLanguage(path);
-  return ["lean4", "python", "java", "category", "plot"].includes(language) ? language : "";
+  return ["lean4", "python", "java", "rust", "category", "plot"].includes(language) ? language : "";
 }
 
 const RENDERABLE = { markdown: "Markdown", html: "HTML", latex: "LaTeX" };
@@ -1823,8 +2020,9 @@ function renderPlainFile(tab, minimalDiff = false) {
     onCursorLine(line, col, isUserClick) {
       if (language === "lean4") window.QNBVisualizer?.syncLeanCursor(tab.path, null, line, col, isUserClick);
       else if (language === "category") window.QNBVisualizer?.syncCategoryCursor(tab.path, null, line, col, isUserClick);
-      else if (["python", "cpp", "java"].includes(language)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, col, isUserClick);
+      else if (["python", "cpp", "java", "rust"].includes(language)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, col, isUserClick);
       else if (language === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
+      document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col, isUserClick } }));
       collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
     },
   });
@@ -1870,10 +2068,20 @@ function endParallelJob(id) {
 function updateRunButtonState() {
   const tab = activeTab();
   const runButton = $("run-file-viz");
-  if (!tab || !runButton) return;
-  const fileRunning = runningFiles.has(tab.path);
-  runButton.disabled = busy || fileRunning;
-  runButton.textContent = fileRunning ? "⏳ 실행 중…" : "▶ 실행 · 시각화";
+  if (tab && runButton) {
+    const fileRunning = runningFiles.has(tab.path);
+    runButton.disabled = busy || fileRunning;
+    runButton.textContent = fileRunning ? "⏳ 실행 중…" : "▶ 실행 · 시각화";
+  }
+  if (isMultiColumn()) {
+    for (const col of editorColumns) {
+      const ui = colNodes.get(col);
+      if (!ui) continue;
+      const fileRunning = Boolean(col.path && runningFiles.has(col.path));
+      ui.runBtn.disabled = busy || fileRunning;
+      ui.runBtn.textContent = fileRunning ? "⏳" : "▶ 실행";
+    }
+  }
 }
 
 async function runPlainFile(targetPath = active) {
@@ -1894,13 +2102,23 @@ async function runPlainFile(targetPath = active) {
     status(`${tab.path.split("/").pop()} 병렬 실행 및 시각화 중…`);
     const result = await api("visualize", { path: tab.path, language, code: tab.text });
     tab.plainResult = result;
-    if (activeTab() === tab && !graphVisible) renderPlainOutput(tab);
+    if (!graphVisible) {
+      if (isMultiColumn()) {
+        for (const col of editorColumns) {
+          if (col.path === tab.path && colNodes.has(col)) renderMultiColOutput(colNodes.get(col), tab);
+        }
+      } else if (activeTab() === tab) {
+        renderPlainOutput(tab);
+      }
+    }
     if (result.visualization) {
       window.QNBVisualizer?.showExecutionResult(result.visualization, { path: tab.path, cell: null });
     }
     status(result.exitCode === 0 ? "실행과 시각화를 완료했습니다." : "실행 중 오류가 발생했습니다.", result.exitCode !== 0);
+    document.dispatchEvent(new CustomEvent("qnb:run-result", { detail: { path: tab.path, result } }));
   } catch (error) {
     status(error.message, true);
+    document.dispatchEvent(new CustomEvent("qnb:run-result", { detail: { path: tab.path, result: null, error: error.message } }));
   } finally {
     runningFiles.delete(tab.path);
     endParallelJob(jobId);
@@ -1955,19 +2173,393 @@ function sourceOf(cell) {
 }
 function cellLanguage(doc, cell) {
   const explicit = cell.metadata?.qnb_language;
-  if (["lean4", "python", "cpp", "java", "category"].includes(explicit)) return explicit;
+  if (["lean4", "python", "cpp", "java", "rust", "category"].includes(explicit)) return explicit;
   const firstLine = sourceOf(cell).split("\n", 1)[0].trim();
   if (/^%%lean4(?:\s|$)/.test(firstLine)) return "lean4";
   if (/^%%(?:category|cat)(?:\s|$)/.test(firstLine)) return "category";
   if (firstLine === "%%cpp" || firstLine === "%%c++") return "cpp";
   if (firstLine === "%%java") return "java";
+  if (firstLine === "%%rust" || firstLine === "%%rs") return "rust";
   const kernel = String(doc.metadata?.kernelspec?.name || "python3").toLowerCase();
   if (["lean", "lean4"].includes(kernel)) return "lean4";
   if (["category", "cat"].includes(kernel)) return "category";
   if (["cpp", "c++"].includes(kernel)) return "cpp";
   if (kernel === "java") return "java";
+  if (["rust", "evcxr"].includes(kernel)) return "rust";
   return kernel.startsWith("python") ? "python" : "";
 }
+
+const colNodes = new Map();
+
+function updateMultiColActiveUI() {
+  editorColumns.forEach((col, idx) => {
+    const ui = colNodes.get(col);
+    if (!ui) return;
+    ui.el.classList.toggle("active", idx === activeColumnIdx);
+  });
+  renderTabs();
+  renderEntries();
+  const tab = activeTab();
+  if (tab && !graphVisible && isMultiColumn()) {
+    $("editor-mode").textContent = `${editorColumns.length}열 · ` + (tab.dirty ? "미저장 (스테이징)" : "저장됨");
+  }
+}
+
+function updateMultiColHeaders(path) {
+  for (const col of editorColumns) {
+    if (col.path !== path) continue;
+    const ui = colNodes.get(col);
+    const tab = tabs.get(path);
+    if (!ui || !tab) continue;
+    ui.dirtyBadge.hidden = !tab.dirty;
+    for (const opt of ui.select.options) {
+      if (opt.value === path) opt.textContent = basename(path) + (tab.dirty ? " ●" : "");
+    }
+  }
+}
+
+function renderMultiColOutput(ui, tab) {
+  const result = tab?.plainResult;
+  if (!result) {
+    ui.outputEl.hidden = true;
+    return;
+  }
+  ui.outputEl.hidden = false;
+  const ok = result.exitCode === 0;
+  ui.outputStatus.textContent = ok ? "✓ 실행 완료" : "✕ 실행 실패";
+  ui.outputStatus.classList.toggle("failed", !ok);
+  const text = (result.outputs || []).map((item) => item.text ?? item.evalue ?? "").filter(Boolean).join("\n").trim();
+  ui.outputBody.textContent = text || (ok ? "(출력 없음)" : "오류가 발생했습니다.");
+}
+
+function createColumnUI(col) {
+  const colEl = element("div", undefined, "editor-col");
+  const toolbar = element("div", undefined, "editor-col-toolbar");
+  const badge = element("span", "", "col-badge");
+  const select = document.createElement("select");
+  select.className = "col-file-select";
+  select.setAttribute("aria-label", "열에 표시할 파일");
+  const dirtyBadge = element("span", "●", "col-dirty");
+  dirtyBadge.title = "미저장 변경";
+  dirtyBadge.hidden = true;
+  const runBtn = button("▶ 실행", () => col.path && runPlainFile(col.path), "primary col-run-btn", "이 열의 파일 실행 · 시각화 (Shift+Enter)");
+  runBtn.hidden = true;
+  const previewBtn = button("미리 보기", () => {
+    col.markdownPreview = col.markdownPreview === false;
+    renderMultiColumns();
+  }, "quiet col-preview-btn");
+  previewBtn.hidden = true;
+  const saveBtn = button("저장", () => {
+    const t = col.path && tabs.get(col.path);
+    if (t && !t.preview) runTask(async () => { await saveTab(t); status("VM 파일시스템에 저장했습니다."); });
+  }, "quiet col-save-btn", "저장 (Ctrl+S)");
+  const closeBtn = button("×", () => {
+    const idx = editorColumns.indexOf(col);
+    if (idx < 0) return;
+    if (editorColumns.length <= 2) {
+      const remaining = editorColumns.find((c) => c !== col);
+      active = remaining?.path || col.path || [...tabs.keys()].at(-1) || null;
+      editorColumns = [];
+      activeColumnIdx = 0;
+    } else {
+      editorColumns.splice(idx, 1);
+      activeColumnIdx = Math.max(0, Math.min(activeColumnIdx, editorColumns.length - 1));
+      if (editorColumns[activeColumnIdx]?.path) active = editorColumns[activeColumnIdx].path;
+    }
+    renderWorkbench();
+    renderEntries();
+  }, "quiet col-close-btn", "이 열 닫기");
+  toolbar.append(badge, select, dirtyBadge, element("div", undefined, "spacer"), runBtn, previewBtn, saveBtn, closeBtn);
+
+  const body = element("div", undefined, "editor-col-body");
+  const editorWrap = element("div", undefined, "col-editor-wrap");
+  const editorHost = element("div", undefined, "col-editor-host");
+  const previewEl = document.createElement("article");
+  previewEl.className = "markdown-body col-markdown";
+  previewEl.hidden = true;
+  editorWrap.append(editorHost, previewEl);
+
+  const outputEl = element("div", undefined, "col-output");
+  outputEl.hidden = true;
+  const outHead = element("div", undefined, "col-output-head");
+  const outputStatus = element("strong", "실행 결과");
+  const outClose = button("×", () => {
+    const t = col.path && tabs.get(col.path);
+    if (t) t.plainResult = null;
+    outputEl.hidden = true;
+  }, "quiet", "출력 닫기");
+  outHead.append(outputStatus, outClose);
+  const outputBody = document.createElement("pre");
+  outputEl.append(outHead, outputBody);
+
+  colEl.append(toolbar, body, outputEl);
+
+  const ui = {
+    el: colEl, toolbar, badge, select, dirtyBadge, runBtn, previewBtn, saveBtn, closeBtn,
+    body, editorWrap, editorHost, previewEl, outputEl, outputStatus, outputBody,
+  };
+
+  colEl.addEventListener("pointerdown", () => {
+    const idx = editorColumns.indexOf(col);
+    if (idx >= 0 && activeColumnIdx !== idx) {
+      activeColumnIdx = idx;
+      if (col.path) active = col.path;
+      updateMultiColActiveUI();
+    }
+  });
+  colEl.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("application/x-qnb-path")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    colEl.dataset.drop = "1";
+  });
+  colEl.addEventListener("dragleave", (e) => {
+    if (!colEl.contains(e.relatedTarget)) delete colEl.dataset.drop;
+  });
+  colEl.addEventListener("drop", (e) => {
+    delete colEl.dataset.drop;
+    const droppedPath = e.dataTransfer?.getData("application/x-qnb-path");
+    if (!droppedPath) return;
+    e.preventDefault();
+    const idx = editorColumns.indexOf(col);
+    if (idx >= 0) openFileInColumn(droppedPath, idx);
+  });
+  select.addEventListener("change", () => {
+    const idx = editorColumns.indexOf(col);
+    if (idx < 0) return;
+    col.path = select.value || null;
+    col.forceJson = false;
+    activeColumnIdx = idx;
+    if (col.path) active = col.path;
+    renderWorkbench();
+    renderEntries();
+  });
+
+  colNodes.set(col, ui);
+  return ui;
+}
+
+function makeColumnResizer(leftCol, rightCol) {
+  const handle = element("div", undefined, "split-resizer col-resizer");
+  handle.setAttribute("role", "separator");
+  handle.setAttribute("aria-orientation", "vertical");
+  handle.tabIndex = 0;
+  handle.title = "드래그해서 열 너비 조절 (더블클릭 초기화)";
+  let dragging = false;
+  let startX = 0, startLeft = 1, startRight = 1, pairWidth = 400;
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const leftUi = colNodes.get(leftCol), rightUi = colNodes.get(rightCol);
+    if (!leftUi || !rightUi) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    const lw = leftUi.el.getBoundingClientRect().width;
+    const rw = rightUi.el.getBoundingClientRect().width;
+    pairWidth = Math.max(200, lw + rw);
+    const totalFlex = (leftCol.flex || 1) + (rightCol.flex || 1);
+    startLeft = totalFlex * (lw / pairWidth);
+    startRight = totalFlex * (rw / pairWidth);
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("active");
+    document.body.classList.add("resizing-col");
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const leftUi = colNodes.get(leftCol), rightUi = colNodes.get(rightCol);
+    if (!leftUi || !rightUi) return;
+    const totalFlex = startLeft + startRight;
+    const deltaFlex = ((e.clientX - startX) / pairWidth) * totalFlex;
+    const minFlex = totalFlex * 0.18;
+    const nextLeft = Math.max(minFlex, Math.min(totalFlex - minFlex, startLeft + deltaFlex));
+    const nextRight = totalFlex - nextLeft;
+    leftCol.flex = nextLeft;
+    rightCol.flex = nextRight;
+    leftUi.el.style.flex = `${nextLeft} 1 0`;
+    rightUi.el.style.flex = `${nextRight} 1 0`;
+  });
+  const finish = () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("active");
+    document.body.classList.remove("resizing-col");
+  };
+  handle.addEventListener("pointerup", finish);
+  handle.addEventListener("pointercancel", finish);
+  handle.addEventListener("dblclick", () => {
+    for (const col of editorColumns) {
+      col.flex = 1;
+      const ui = colNodes.get(col);
+      if (ui) ui.el.style.flex = "1 1 0";
+    }
+  });
+  return handle;
+}
+
+function renderMultiColumns(minimalDiff = false) {
+  const host = $("multi-editor");
+  if (!host) return;
+  const usedEditors = new Set();
+  const children = [];
+
+  editorColumns.forEach((col, idx) => {
+    if (col.path && !tabs.has(col.path)) col.path = null;
+    const ui = colNodes.get(col) || createColumnUI(col);
+    const tab = col.path ? tabs.get(col.path) : null;
+    ui.el.classList.toggle("active", idx === activeColumnIdx);
+    ui.el.style.flex = `${col.flex || 1} 1 0`;
+    ui.badge.textContent = `${idx + 1}열`;
+
+    // Sync select options cleanly without disrupting if unchanged
+    const openPaths = [...tabs.keys()];
+    const opts = [new Option("파일 선택…", "")];
+    for (const p of openPaths) {
+      const t = tabs.get(p);
+      opts.push(new Option(basename(p) + (t.dirty ? " ●" : ""), p));
+    }
+    ui.select.replaceChildren(...opts);
+    ui.select.value = col.path || "";
+
+    const lang = tab ? fileLanguage(tab.path) : "";
+    const isNb = Boolean(tab && !tab.preview && isNotebook(tab.path) && !tab.jsonMode && !col.forceJson);
+    const canRun = Boolean(tab && !tab.preview && !isNb && runLanguage(tab.path));
+    const markdownFile = Boolean(tab && !tab.preview && !isNb && RENDERABLE[lang]);
+
+    ui.dirtyBadge.hidden = !tab?.dirty;
+    ui.runBtn.hidden = !canRun;
+    ui.runBtn.disabled = busy || Boolean(tab && runningFiles.has(tab.path));
+    ui.runBtn.textContent = tab && runningFiles.has(tab.path) ? "⏳" : "▶ 실행";
+    ui.previewBtn.hidden = !markdownFile;
+    ui.previewBtn.setAttribute("aria-pressed", String(markdownFile && col.markdownPreview !== false));
+    ui.previewBtn.textContent = markdownFile ? `${RENDERABLE[lang]} 미리 보기` : "미리 보기";
+    ui.saveBtn.hidden = !tab || Boolean(tab.preview);
+    ui.saveBtn.disabled = busy;
+    ui.closeBtn.disabled = busy;
+
+    if (!tab) {
+      const empty = element("div", undefined, "col-empty");
+      empty.append(element("p", `${idx + 1}열이 비어 있습니다.`), element("small", "탐색기에서 파일을 열거나 위 드롭다운에서 열린 파일을 고르세요."));
+      if (openPaths.length) {
+        const picks = element("div", undefined, "col-empty-picks");
+        for (const p of openPaths.slice(0, 6)) {
+          picks.append(button(basename(p), () => openFileInColumn(p, idx), "quiet"));
+        }
+        empty.append(picks);
+      }
+      ui.body.replaceChildren(empty);
+      ui.outputEl.hidden = true;
+    } else if (tab.preview) {
+      const card = element("div", undefined, "col-empty");
+      card.append(element("strong", basename(tab.path)), element("p", tab.preview.label));
+      if (tab.preview.kind === "image") {
+        const img = document.createElement("img");
+        img.src = tab.preview.url;
+        img.alt = basename(tab.path);
+        img.className = "col-preview-img";
+        card.append(img);
+      }
+      card.append(button("1열에서 전체 보기", () => { setEditorColumnCount(1); selectFile(tab.path); }, "quiet"));
+      ui.body.replaceChildren(card);
+      ui.outputEl.hidden = true;
+    } else if (isNb) {
+      const doc = (() => { try { return readNotebook(tab); } catch { return null; } })();
+      const card = element("div", undefined, "col-empty");
+      card.append(
+        element("strong", basename(tab.path)),
+        element("p", doc ? `노트북 셀 ${doc.cells.length}개 · 다중 열에서는 JSON 소스 보기 또는 1열 전환을 지원합니다.` : "노트북 파일"),
+        element("div", undefined, "col-empty-picks"),
+      );
+      card.lastChild.append(
+        button("1열 노트북으로 열기", () => { setEditorColumnCount(1); selectFile(tab.path); }, "primary"),
+        button("JSON 소스로 보기", () => { col.forceJson = true; renderMultiColumns(); }, "quiet"),
+      );
+      ui.body.replaceChildren(card);
+      ui.outputEl.hidden = true;
+    } else {
+      usedEditors.add(col);
+      if (ui.body.firstElementChild !== ui.editorWrap || ui.body.childElementCount !== 1) {
+        ui.body.replaceChildren(ui.editorWrap);
+      }
+      ui.previewEl.hidden = !markdownFile || col.markdownPreview === false;
+      ui.previewEl.dataset.kind = lang;
+      if (!ui.previewEl.hidden) renderFilePreview(tab, ui.previewEl, tab.text);
+      if (lang === "plot" && idx === activeColumnIdx) {
+        window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
+      }
+      mountEditor(col, ui.editorHost, {
+        text: tab.text,
+        language: lang,
+        label: `${idx + 1}열 파일 내용`,
+        readOnly: busy,
+        minimalDiff,
+        onChange(text) {
+          tab.text = text;
+          tab.notebook = null;
+          markDirty(tab);
+          if (!ui.previewEl.hidden) {
+            clearTimeout(col.previewTimer);
+            col.previewTimer = setTimeout(() => renderFilePreview(tab, ui.previewEl, tab.text), lang === "markdown" ? 0 : 250);
+          }
+          if (lang === "plot") {
+            clearTimeout(col.plotTimer);
+            col.plotTimer = setTimeout(() => window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: false }), 120);
+          }
+          for (const otherCol of editorColumns) {
+            if (otherCol === col || otherCol.path !== tab.path) continue;
+            const otherEd = editors.get(otherCol);
+            if (otherEd) {
+              otherEd.update({ ...otherEd.options, text: tab.text, minimalDiff: true });
+              const oc = colNodes.get(otherCol);
+              if (oc && !oc.previewEl.hidden) renderFilePreview(tab, oc.previewEl, tab.text);
+            }
+          }
+        },
+        onRun() {
+          if (!canRun || busy || runningFiles.has(tab.path)) return false;
+          runPlainFile(tab.path);
+          return true;
+        },
+        onCursorLine(line, chCol, isUserClick) {
+          const curIdx = editorColumns.indexOf(col);
+          if (curIdx >= 0 && activeColumnIdx !== curIdx) {
+            activeColumnIdx = curIdx;
+            active = tab.path;
+            updateMultiColActiveUI();
+          }
+          if (lang === "lean4") window.QNBVisualizer?.syncLeanCursor(tab.path, null, line, chCol, isUserClick);
+          else if (lang === "category") window.QNBVisualizer?.syncCategoryCursor(tab.path, null, line, chCol, isUserClick);
+          else if (["python", "cpp", "java", "rust"].includes(lang)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, chCol, isUserClick);
+          else if (lang === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
+          document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col: chCol, isUserClick } }));
+          collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
+        },
+      });
+      renderMultiColOutput(ui, tab);
+    }
+
+    children.push(ui.el);
+    if (idx < editorColumns.length - 1) {
+      children.push(makeColumnResizer(col, editorColumns[idx + 1]));
+    }
+  });
+
+  for (const col of [...colNodes.keys()]) {
+    if (!editorColumns.includes(col)) colNodes.delete(col);
+  }
+  retainEditors(usedEditors);
+
+  const sameDom = host.childElementCount === children.length &&
+    children.every((node, i) => host.children[i] === node);
+  if (!sameDom) host.replaceChildren(...children);
+}
+
+for (const n of [1, 2, 3]) {
+  $("col-mode-" + n)?.addEventListener("click", () => setEditorColumnCount(n));
+}
+$("col-mode-add")?.addEventListener("click", () => {
+  const cur = isMultiColumn() ? editorColumns.length : 1;
+  setEditorColumnCount(cur + 1);
+});
 
 function renderWorkbench() {
   const tab = activeTab();
@@ -1985,13 +2577,26 @@ function renderWorkbench() {
   $("graph").hidden = !proofVisible;
   $("codegraph").hidden = !codeVisible;
   if ($("workbench-split")) $("workbench-split").hidden = graphVisible;
-  $("workspace-welcome").hidden = graphVisible || Boolean(tab);
-  $("editor").hidden = graphVisible || !tab;
+
+  const multi = !graphVisible && isMultiColumn();
+  if ($("multi-editor")) $("multi-editor").hidden = !multi;
+  $("workspace-welcome").hidden = graphVisible || multi || Boolean(tab);
+  $("editor").hidden = graphVisible || multi || !tab;
   $("editor-mode").textContent = "";
   showFileSyncNotice(tab);
   renderActiveCollabBanner(tab);
-  if (!tab || graphVisible) {
-    if (!tab) retainEditors(new Set());
+  if (graphVisible) {
+    retainEditors(new Set());
+    return;
+  }
+  if (multi) {
+    renderMultiColumns();
+    const curTab = activeTab();
+    $("editor-mode").textContent = `${editorColumns.length}열` + (curTab ? ` · ${curTab.dirty ? "미저장 (스테이징)" : "저장됨"}` : "");
+    return;
+  }
+  if (!tab) {
+    retainEditors(new Set());
     return;
   }
   $("file-path").textContent = tab.path;
@@ -2040,7 +2645,8 @@ async function saveTab(tab) {
     tab.remoteChange = null;
     renderTabs();
     renderEntries();
-    if (activeTab() === tab && !graphVisible) {
+    if (isMultiColumn()) updateMultiColHeaders(tab.path);
+    if (activeTab() === tab && !graphVisible && !isMultiColumn()) {
       $("editor-mode").textContent = "저장됨";
       showFileSyncNotice(tab);
     }
@@ -2159,8 +2765,10 @@ $("file-form").onsubmit = async (event) => {
           if (operation === "rename") {
             tab.path = target + opened.slice(path.length);
             tabs.set(tab.path, tab);
+            onTabRenamed(opened, tab.path);
+          } else {
+            onTabClosedOrDeleted(opened);
           }
-          if (active === opened) active = operation === "rename" ? tab.path : null;
         }
         if (folder === path || folder.startsWith(path + "/")) {
           folder = operation === "rename" ? target + folder.slice(path.length) : dirname(path);
@@ -2319,7 +2927,7 @@ function renderNotebook(tab, focusCell) {
       const chooser = element("select");
       chooser.setAttribute("aria-label", (index + 1) + "번 셀 커널");
       const current = kernelLang;
-      for (const [value, label] of [["", "커널 선택"], ["lean4", "Lean 4"], ["category", "Category Theory"], ["python", "Python"], ["cpp", "C++"], ["java", "Java"]]) {
+      for (const [value, label] of [["", "커널 선택"], ["lean4", "Lean 4"], ["category", "Category Theory"], ["python", "Python"], ["cpp", "C++"], ["java", "Java"], ["rust", "Rust"]]) {
         if (!value && current) continue;
         const opt = element("option", label); opt.value = value; chooser.append(opt);
       }
@@ -2327,8 +2935,8 @@ function renderNotebook(tab, focusCell) {
       chooser.disabled = busy;
       chooser.onchange = () => {
         const prior = sourceOf(cell);
-        if (/^%%(?:lean4|cpp|c\+\+|java|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)/.test(prior)) {
-          cell.source = prior.replace(/^%%(?:lean4|cpp|c\+\+|java|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)/, "");
+        if (/^%%(?:lean4|cpp|c\+\+|java|rust|rs|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)/.test(prior)) {
+          cell.source = prior.replace(/^%%(?:lean4|cpp|c\+\+|java|rust|rs|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)/, "");
         }
         cell.metadata = { ...(cell.metadata || {}), qnb_language: chooser.value };
         cell.outputs = []; cell.execution_count = null;
@@ -2342,7 +2950,7 @@ function renderNotebook(tab, focusCell) {
       header.append(chooser, run);
       if (current === "lean4") header.append(element("span", "독립 검증 · DB 저장", "cell-kernel-tag"));
       else if (current === "category") header.append(element("span", "범주 도식 · 등식 증명", "cell-kernel-tag"));
-      else if (current === "cpp" || current === "java") header.append(element("span", "한 줄 디버거 시각화", "cell-kernel-tag"));
+      else if (current === "cpp" || current === "java" || current === "rust") header.append(element("span", "한 줄 디버거 시각화", "cell-kernel-tag"));
     }
     if (markdown) {
       const toggle = button(editingMarkdown.has(cell) ? "문서 보기" : "편집", () => {
@@ -2413,7 +3021,7 @@ function renderNotebook(tab, focusCell) {
         onCursorLine(line, col, isUserClick) {
           if (code && kernelLang === "lean4") window.QNBVisualizer?.syncLeanCursor(tab.path, cell, line, col, isUserClick);
           else if (code && kernelLang === "category") window.QNBVisualizer?.syncCategoryCursor(tab.path, cell, line, col, isUserClick);
-          else if (code && ["python", "cpp", "java"].includes(kernelLang)) window.QNBVisualizer?.syncCodeCursor(tab.path, cell, line, col, isUserClick);
+          else if (code && ["python", "cpp", "java", "rust"].includes(kernelLang)) window.QNBVisualizer?.syncCodeCursor(tab.path, cell, line, col, isUserClick);
         },
       });
     }
@@ -2864,10 +3472,20 @@ function drawCodeNodeDetail() {
   section(outgoing, 0); section(incoming, 1);
   panel.replaceChildren(...children);
 }
+function editorInstanceForPath(filePath) {
+  const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+  if (isMultiColumn()) {
+    const activeCol = editorColumns[activeColumnIdx];
+    const col = (activeCol?.path === norm ? activeCol : null) || editorColumns.find((c) => c.path === norm);
+    return col ? editors.get(col) || null : null;
+  }
+  const tab = tabs.get(norm);
+  return tab ? editors.get(tab) || null : null;
+}
+
 async function openCodeLocation(path, line) {
   await openFile(path);
-  const tab = tabs.get(path);
-  const editor = tab && editors.get(tab);
+  const editor = editorInstanceForPath(path);
   if (!editor || !line) return;
   const { doc } = editor.view.state;
   const position = doc.line(Math.max(1, Math.min(doc.lines, line))).from;
@@ -2884,10 +3502,13 @@ $("code-graph-zoom-out").onclick = () => codeGraph.zoom(0.8);
 $("code-graph-fit").onclick = () => codeGraph.fit();
 $("code-graph-open").onclick = () => showCodeGraph();
 
-window.QNBVisualizer?.init({
+const studioHost = {
   api,
   runTask,
   openFile,
+  openFilesInColumns,
+  openFileInColumn,
+  setEditorColumnCount,
   openProofTree: (name) => showGraph(0, null, name || null),
   refreshExplorer: () => showFolder(folder),
   async ensureDir(dirPath) {
@@ -2921,16 +3542,52 @@ window.QNBVisualizer?.init({
     if (cell) { editors.get(cell)?.setHighlightLine(line, kind, scroll); return; }
     if (!filePath) return;
     const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
-    if (active !== norm || graphVisible) await openFile(norm);
-    const tab = tabs.get(norm);
-    if (tab) editors.get(tab)?.setHighlightLine(line, kind, scroll);
+    if (graphVisible) { graphVisible = false; renderWorkbench(); renderEntries(); }
+    if (isMultiColumn()) {
+      const visibleCol = editorColumns.find((c) => c.path === norm);
+      if (visibleCol) {
+        editors.get(visibleCol)?.setHighlightLine(line, kind, scroll);
+        return;
+      }
+    }
+    if (active !== norm) await openFile(norm);
+    editorInstanceForPath(norm)?.setHighlightLine(line, kind, scroll);
   },
   runPlainFile,
+  /* Tutorial helpers: the editor text, a line's on-screen box and in-place text replacement. */
+  fileText(filePath) {
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    const view = editorInstanceForPath(norm)?.view;
+    if (view) return view.state.doc.toString();
+    const tab = tabs.get(norm);
+    return tab?.text ?? null;
+  },
+  lineRect(filePath, line) {
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    if (graphVisible) return null;
+    if (!isMultiColumn() && active !== norm) return null;
+    const view = editorInstanceForPath(norm)?.view;
+    if (!view || line < 1 || line > view.state.doc.lines) return null;
+    const target = view.state.doc.line(line);
+    const start = view.coordsAtPos(target.from), end = view.coordsAtPos(target.to) || start;
+    if (!start) return null;
+    const box = view.scrollDOM.getBoundingClientRect();
+    if (start.bottom < box.top || start.top > box.bottom) return null;
+    return { left: start.left, right: Math.max(end.right, start.left + 8), top: start.top, bottom: start.bottom, editorRight: box.right };
+  },
+  replaceText(filePath, find, replacement) {
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    const view = editorInstanceForPath(norm)?.view;
+    if (!view) return false;
+    const at = view.state.doc.toString().indexOf(find);
+    if (at < 0) return false;
+    view.dispatch({ changes: { from: at, to: at + find.length, insert: replacement } });
+    return true;
+  },
   /* Replace one line of an open file (used by the 좌표계 sliders' "save value"). */
   replaceLine(filePath, line, text) {
     const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
-    const tab = tabs.get(norm);
-    const view = tab && editors.get(tab)?.view;
+    const view = editorInstanceForPath(norm)?.view;
     if (!view) return false;
     const doc = view.state.doc;
     if (line < 1 || line > doc.lines) return false;
@@ -2945,7 +3602,13 @@ window.QNBVisualizer?.init({
     const idx = doc.cells.findIndex((c) => c.cell_type === "code");
     if (idx >= 0) await runCell(tab, doc.cells[idx], idx);
   },
-});
+  async pathExists(filePath) {
+    try { await vmRequest("workspace", { operation: "stat", path: filePath }); return true; }
+    catch (err) { if (err.status === 404) return false; throw err; }
+  },
+};
+window.QNBVisualizer?.init(studioHost);
+window.QNBTutorial?.init(studioHost);
 
 function initPanelResizers() {
   const readSize = (key) => {
