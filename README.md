@@ -162,6 +162,24 @@ instance I : Emp in hr
 
 언어·노드·관계 필터와 **선택 노드 주변만** 보기로 큰 그래프를 좁힐 수 있고, 노드를 선택하면 들어오고 나가는 의존 관계를 확인하고 정의 위치의 파일을 바로 열 수 있습니다. 한 번에 최대 400개 파일, 4 MiB까지 분석하며 `.git`, `node_modules`, `__pycache__`, `build`, `target` 같은 폴더와 숨김 폴더는 건너뜁니다.
 
+## Z3 분기 분석과 Lean 함수 검증
+
+시각화 패널의 **⑂ 분기 분석** 탭은 열린 Python · C/C++ · Java · JavaScript · Rust 파일을 [Z3](https://github.com/Z3Prover/z3)로 분석합니다. 조건문마다 참과 거짓이 각각 가능한지 증명하고 그 입력을 제시하며, 항상 참 · 항상 거짓 · 도달 불가인 조건(죽은 코드)을 표시합니다. 반복문은 반복 횟수, 순위 함수에 의한 종료 증명, 무한 루프가 되는 입력을 보여 주고, 0으로 나누기 · 인덱스 범위 · assert 실패 가능성과 함수의 부수 효과(매개변수 · 필드 · 전역 변경, 입출력, 난수, 외부 호출)도 함께 표시합니다.
+
+함수 카드에서 함수 하나를 Lean 정리 하나와 연결하면 서버가 Lean으로 검사하고, 정리가 `sorry`나 허용되지 않은 공리 없이 통과하면 편집기의 함수 정의 바로 위에 초록색 ✓가 표시됩니다. 함수와 정리는 1대1로만 연결되며, 함수나 Lean 파일이 바뀌면 다시 검사해야 체크가 돌아옵니다. MCP 에이전트도 `qnb_verify_function` · `qnb_function_verifications`로 같은 작업을 할 수 있고, `qnb_editor_context`나 `qnb://editor/context` 리소스로 사용자가 보고 있는 파일 · 커서 · 선택 영역을 실시간으로 읽습니다.
+
+예제를 VM 워크스페이스에 복사해 열어 보세요.
+
+| 예제 | 내용 |
+| --- | --- |
+| [examples/z3/branches.py](examples/z3/branches.py) | 판정 종류별 예: 둘 다 가능, 항상 참/거짓, 도달 불가, 유한 · 종료 · 무한 반복문, 0으로 나누기, 인덱스 범위 |
+| [branches.cpp](examples/z3/branches.cpp) · [Branches.java](examples/z3/Branches.java) · [branches.rs](examples/z3/branches.rs) · [branches.js](examples/z3/branches.js) | 이진 탐색 종료 증명, `unsigned` 음수 불가, 짝수 단계 무한 루프, Collatz `n = 0`, `else if` 소거 등 |
+| [examples/verification/arith.py](examples/verification/arith.py) + [Arith.lean](examples/verification/Arith.lean) | `clamp` · `abs_diff` · `max3` · `sum_to`(반복문 불변식) · `gcd`(유클리드 반복문 = `Nat.gcd`)와 짝을 이루는 정리 |
+| [examples/verification/bounds.rs](examples/verification/bounds.rs) + [RustSpecs.lean](examples/verification/RustSpecs.lean) | overflow 없는 Rust 함수를 Int/Nat으로 모델링한 정리 (Python 쪽과 다른 정리 → 1대1) |
+| [examples/verification/Failing.lean](examples/verification/Failing.lean) | `sorry` 때문에 검증이 실패하는 예와 고친 증명 |
+
+Z3 예제의 `[z3: …]` 주석은 분석기가 내놓아야 하는 판정이며 `tests/test_examples.py`가 확인합니다. Lean 예제는 코어 Lean 4(Mathlib 없음)로 증명했고, `QNB_TEST_LEAN`을 지정하면 같은 테스트가 Lean으로 컴파일합니다.
+
 ## 검사
 
 ```bash

@@ -2785,11 +2785,31 @@ class Engine:
 
     # ---- statements ----
     def run_block(self, stmts, st):
-        for s in stmts:
+        for i, s in enumerate(stmts):
             if st is None:
+                self.mark_dead(stmts[i:])
                 return None
             st = self.run_stmt(s, st)
         return st
+
+    def mark_dead(self, stmts):
+        """Conditions and loops after every path returned (or broke out): report them as unreachable."""
+        if not self.recording:
+            return
+        for s in stmts:
+            if not isinstance(s, dict):
+                continue
+            if s.get("k") == "if":
+                self.branch_record(("if", s["line"], s.get("kind")), {
+                    "line": s["line"], "kind": s.get("kind", "if"), "text": s.get("text", ""),
+                    "thenSpan": s.get("thenSpan"), "elseSpan": s.get("elseSpan"), "elseLine": s.get("elseLine"),
+                    "hasElse": bool(s["else"]) or bool(s.get("elseLine")),
+                })
+            elif s.get("k") == "loop":
+                self.loop_record(s)
+            for value in s.values():
+                if isinstance(value, list) and value and isinstance(value[0], dict) and "k" in value[0]:
+                    self.mark_dead(value)
 
     def run_stmt(self, s, st):
         self.tick()
