@@ -575,6 +575,15 @@ def block_ranges(source):
 
 # --------------------------------------------------------------------------- plans and JSON
 
+def conditional(flow):
+    """Nodes that sit behind a route/mux exit: they run only when one of those branch connections is live."""
+    cond = set()
+    for n in topo(flow):
+        if any(p is not None or a in cond for a, p, _ in flow.incoming(n)):
+            cond.add(n)
+    return cond
+
+
 def plan(o, flow, detail=False):
     """Nodes of a flow with the stage each can start at; ``when`` names the route outputs it hangs on."""
     stage = {}

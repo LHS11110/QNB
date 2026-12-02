@@ -210,7 +210,7 @@ class AgentDrivenRunTests(unittest.TestCase):
         self.assertFalse(err, out)
         self.assertEqual(out["output"], "답 ✓")
         run, _, _ = self.call("orch_Support_handle", {"inputs": {"ticket": "a"}})
-        self.assertIn("orch_Support_stamp", run["steps"][0]["functionTools"])
+        self.assertNotIn("functionTools", run["steps"][0])   # the server runs function nodes itself during a run
 
     def test_entry_nodes_and_required_inputs(self):
         out, err, _ = self.call("qnb_orchestration_edit", {"path": "/ask.orch", "orchestration": "Ask", "operations": [
@@ -257,6 +257,78 @@ class AgentDrivenRunTests(unittest.TestCase):
         self.assertEqual((done["status"], done["output"]), ("done", "ab"))
         run, _, _ = self.call("orch_R_go", {"inputs": {"s": "abcdef"}})
         self.assertEqual(run["steps"][0]["node"], "shorten")
+
+    def test_steps_carry_a_ready_example_and_the_next_call(self):
+        self.register()
+        run, _, _ = self.call("orch_Support_handle", {"inputs": {"ticket": "a"}})
+        [step] = run["steps"]
+        self.assertEqual(step["example"], {"node": "triage", "route": "<bug | idea 중 하나>"})
+        self.assertIn(run["run_id"], run["next"])
+        self.assertIn("done이 될 때까지", run["next"])
+        nxt, _ = self.step(run["run_id"], {"node": "triage", "route": "bug"})
+        self.assertEqual(nxt["steps"][0]["example"], {"node": "diagnose", "output": "<지시를 수행한 결과>"})
+        done, _ = self.step(run["run_id"], {"node": "diagnose", "output": "x"})
+        self.assertIn("display", done["next"])
+
+    def test_common_result_mistakes_are_accepted(self):
+        self.register()
+        run, _, _ = self.call("orch_Support_handle", {"inputs": {"ticket": "a"}})
+        # the exit sent as output, and results as a single object
+        nxt, err, _ = self.call("qnb_orchestration_step", {"run_id": run["run_id"], "results": {"node": "triage", "output": "idea"}})
+        self.assertFalse(err, nxt)
+        self.assertEqual(sorted(s["node"] for s in nxt["steps"]), ["log", "research"])   # diagnose is behind triage.bug
+        # {node_name: output} mapping
+        with patch("qnb.orchdb.describe", return_value={"configured": True, "schema": "s", "tables": {}}):
+            nxt, err, _ = self.call("qnb_orchestration_step", {"run_id": run["run_id"],
+                                                               "results": {"research": "사례", "log": "저장함"}})
+        self.assertFalse(err, nxt)
+        self.assertEqual(nxt["steps"][0]["input"], {"research": "사례", "log": "저장함"})
+
+    def test_one_bad_result_changes_nothing_and_says_what_to_send(self):
+        self.register()
+        run, _, _ = self.call("orch_Support_both", {"inputs": {"ticket": "a"}})
+        bad, err, _ = self.call("qnb_orchestration_step", {"run_id": run["run_id"], "results": [
+            {"node": "diagnose", "output": "답"}, {"node": "research"}]})
+        self.assertTrue(err)
+        self.assertIn('"node": "research", "output"', bad)
+        bad, err, _ = self.call("qnb_orchestration_step", {"run_id": run["run_id"], "results": [{"node": "sign", "output": 1}]})
+        self.assertTrue(err)
+        self.assertIn("기다리는 단계와 보낼 형식", bad)
+        self.assertIn('"node": "diagnose"', bad)   # diagnose was not recorded by the failed call
+        nxt, _ = self.step(run["run_id"], {"node": "diagnose", "output": "답"})
+        self.assertEqual(sorted(s["node"] for s in nxt["steps"]), ["log", "research"])
+
+    def test_the_generic_run_tool_uses_the_current_file(self):
+        out, err, _ = self.call("qnb_orchestration_run", {"orchestration": "Support", "path": "/support.orch",
+                                                          "flow": "handle", "inputs": {"ticket": "a"}})
+        self.assertFalse(err, out)
+        self.assertEqual(out["steps"][0]["node"], "triage")
+        self.fs._set_file("/support.orch", SUPPORT.replace("  flow both", "  flow solo\n    ticket -> diagnose\n\n  flow both"))
+        out, err, _ = self.call("qnb_orchestration_run", {"orchestration": "Support", "path": "/support.orch",
+                                                          "flow": "solo", "inputs": {"ticket": "a"}})
+        self.assertFalse(err, out)
+        self.assertEqual(out["steps"][0]["node"], "diagnose")
+        missing, err, _ = self.call("qnb_orchestration_run", {"orchestration": "Support"})
+        self.assertTrue(err)
+        self.assertIn("handle", missing)
+        broken, err, _ = self.call("qnb_orchestration_run", {"orchestration": "Support", "path": "/support.orch",
+                                                             "flow": "handle"})
+        self.assertTrue(err)   # the input node ticket has no default
+        self.assertIn("ticket", json.dumps(broken, ensure_ascii=False))
+        self.fs._set_file("/support.orch", SUPPORT.replace("    ticket -> triage", "    ticket -> ghost"))
+        broken, err, _ = self.call("qnb_orchestration_run", {"orchestration": "Support", "path": "/support.orch",
+                                                             "flow": "handle", "inputs": {"ticket": "a"}})
+        self.assertTrue(err)
+        self.assertIn("ghost", broken)
+
+    def test_server_instructions_explain_the_protocol(self):
+        resp, _ = mcp_server.handle_jsonrpc_payload(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+                                                                           "capabilities": {}, "clientInfo": {"name": "t"}}},
+            self.workspace, self.actor, mcp_session_id="cli")
+        text = resp["result"]["instructions"]
+        for needle in ("qnb_orchestration_step", "qnb_orchestration_run", "될 때까지 2)를 반복", "display"):
+            self.assertIn(needle, text)
 
 
 if __name__ == "__main__":

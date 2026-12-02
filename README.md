@@ -151,6 +151,49 @@ instance I : Emp in hr
 
 다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
 
+## MCP 연결 (Codex · Claude Code 등 CLI 에이전트)
+
+QNB MCP 서버는 백엔드 안에서 항상 실행되며 `https://qnb.p-e.kr/mcp`(Streamable HTTP)로 접속합니다. 예전 클라이언트는 `https://qnb.p-e.kr/mcp/sse`(HTTP+SSE)를 씁니다. 에이전트는 이 서버로 워크스페이스 파일을 읽고 쓰고, 사용자가 보고 있는 편집기 상태를 읽고, 증명·검증·오케스트레이션 도구를 부릅니다.
+
+### MCP 토큰
+
+CLI는 브라우저 로그인을 쓸 수 없어서, 계정마다 발급한 **MCP 토큰**을 `Authorization: Bearer <토큰>` 헤더로 보냅니다.
+
+- 로그인한 뒤 오른쪽 위 계정 버튼 → **MCP** 항목에서 이름을 적고 **토큰 발급**을 누릅니다. 원문(`qnb_mcp_…`)은 이때 한 번만 보이고, 서버에는 해시만 저장됩니다.
+- 토큰은 발급한 계정의 권한을 그대로 가지며 만료되지 않습니다. 비밀번호처럼 다루고, 노출되면 같은 목록에서 삭제하세요. 목록에서 토큰마다 마지막 사용 시각을 볼 수 있습니다.
+- 다른 사람이 공유한 워크스페이스에 접속하려면 헤더 `X-QNB-Workspace-Owner: <소유자 ID>`를 추가합니다.
+
+### Codex
+
+```bash
+export QNB_MCP_TOKEN="qnb_mcp_…"        # 셸 설정 파일에 넣어 두세요
+codex mcp add qnb --url https://qnb.p-e.kr/mcp --bearer-token-env-var QNB_MCP_TOKEN
+codex mcp list
+```
+
+`~/.codex/config.toml`에 직접 적어도 됩니다.
+
+```toml
+[mcp_servers.qnb]
+url = "https://qnb.p-e.kr/mcp"
+bearer_token_env_var = "QNB_MCP_TOKEN"
+# http_headers = { "X-QNB-Workspace-Owner" = "<소유자 ID>" }
+```
+
+이전 버전의 Codex는 원격 HTTP 서버를 지원하지 않거나, 맨 위에 `experimental_use_rmcp_client = true`가 필요할 수 있습니다.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http qnb https://qnb.p-e.kr/mcp --header "Authorization: Bearer qnb_mcp_…"
+```
+
+### 연결 확인과 문제 해결
+
+- `curl https://qnb.p-e.kr/mcp/health`로 서버 상태를 봅니다. 401이 나오면 토큰이 없거나 틀린 것입니다. 에이전트를 실행한 셸에 `QNB_MCP_TOKEN`이 있는지 확인하세요.
+- 서버는 `initialize` 응답의 `instructions`로 사용 규칙을 알려 주고, 도구 설명에도 같은 규칙을 넣습니다.
+- 도구 목록이 바뀌면 `notifications/tools/list_changed`를 보냅니다. 이 알림을 반영하지 않는 클라이언트는 시작할 때의 목록만 계속 씁니다. 그래서 그 뒤에 만들거나 고친 오케스트레이션의 `orch_…` 도구는 보이지 않거나 옛 계획을 따를 수 있습니다. 그럴 때는 항상 있는 `qnb_orchestration_run {path, orchestration, flow}`을 쓰거나 에이전트를 다시 시작하세요.
+
 ## 에이전트 오케스트레이션 (`.orch`)
 
 `.orch` 파일은 노드와 연결로 이루어진 오케스트레이션 그래프입니다. 일반적인 오케스트레이터와 반대로 QNB는 모델 API를 전혀 부르지 않습니다. 플로를 MCP 도구로 부른 **CLI 에이전트가 그래프를 참조해 계획대로 수행**하고, 서버는 결정적인 노드만 처리하면서 다음 할 일을 알려 줍니다.
@@ -179,7 +222,7 @@ orchestration Support
 
 - 한 파일에 `orchestration` 블록을 여러 개 둘 수 있고, `#`은 주석입니다.
 - `flow 이름` 아래에 더 들여 써서 연결을 적습니다. `a -> b -> c`는 차례로 잇고, `a -> b, c`는 갈라지며, `a, b -> c`는 모입니다. route·mux의 출구는 `triage.bug`처럼 씁니다.
-- 노드는 들어오는 연결이 모두 정해진 뒤에 실행됩니다. 들어온 값이 하나면 그 값을, 여럿이면 `{보낸 노드: 값}`을 받습니다. route가 고르지 않은 출구 뒤의 노드는 건너뜁니다. 순환과 입력 노드로 들어가는 연결은 거부됩니다.
+- 노드는 들어오는 연결이 모두 정해진 뒤에 실행됩니다. 들어온 값이 하나면 그 값을, 여럿이면 `{보낸 노드: 값}`을 받습니다. route·mux가 고르지 않은 출구 뒤의 노드는 다른 입력(예: 기본값이 있는 입력 노드)이 함께 들어와도 건너뜁니다. 여러 갈래가 다시 모이는 노드는 살아 있는 갈래가 하나라도 있으면 실행됩니다. 순환과 입력 노드로 들어가는 연결은 거부됩니다.
 - 들어오는 연결이 없는 입력 외 노드는 도구 인자 `input`을 받습니다. 플로의 결과는 끝 노드의 값입니다(끝이 여럿이면 `{노드: 값}`).
 
 | 노드 | 형태 | 수행 |
@@ -200,11 +243,16 @@ orchestration Support
 
 ### CLI에서 쓰기: 플로 = MCP 도구 = 실행 계획
 
-올바른 블록의 플로는 모두 QNB MCP 서버의 도구 `orch_<오케스트레이션>_<플로>`가 됩니다(위 예제는 `orch_Support_handle`).
+올바른 블록의 플로는 모두 QNB MCP 서버의 도구 `orch_<오케스트레이션>_<플로>`가 됩니다(위 예제는 `orch_Support_handle`). 항상 있는 `qnb_orchestration_run {path, orchestration, flow, inputs}`으로도 같은 플로를 실행할 수 있습니다. `path`를 주면 그 파일의 지금 내용을 먼저 등록합니다.
+
+에이전트에게는 "`/examples/orchestration/support.orch`의 Support 오케스트레이션을 handle 플로로, ticket은 '앱이 멈춰요'로 실행해줘"처럼 요청하면 됩니다.
 
 1. 도구 설명이 곧 계획입니다. 노드를 실행 단계 순서로 적고, 같은 단계 번호는 병렬로 수행할 수 있으며, route 출구마다 이어지는 노드가 적혀 있습니다. `mode: "plan"`으로 부르면 실행하지 않고 계획과 지시·프리 프롬프트만 돌려줍니다.
 2. 도구를 부르면 서버가 그래프를 따라가다 ★ 노드에서 멈추고 `status: "waiting"`과 할 일(`steps`)을 돌려줍니다. 병렬 갈래의 노드는 한꺼번에 받습니다.
-3. 에이전트는 각 단계를 수행하고 `qnb_orchestration_step {run_id, results}`로 결과를 제출합니다. 서버는 다음 대기 지점이나 끝까지 진행합니다. 실행 기록은 6시간 동안 서버 메모리에만 남습니다.
+3. 에이전트는 각 단계를 수행하고 `qnb_orchestration_step {run_id, results}`로 결과를 제출합니다. 각 step에는 바로 채워 보낼 `example`이 있고, 응답의 `next`에 다음 호출이 run_id까지 채워져 나옵니다. 서버는 다음 대기 지점이나 끝(`status: "done"`)까지 진행합니다.
+4. 끝나면 에이전트가 `display`(출력 노드)를 사용자에게 보여 주고, `output`이 최종 결과입니다.
+
+자주 틀리는 형식은 서버가 받아 줍니다. 출구를 `output`에 넣은 `{node, output: "bug"}`, 목록 대신 객체 하나, `{노드: 결과}` 꼴이 그렇습니다. 결과 하나라도 형식이 틀리면 아무것도 반영하지 않고, 기다리는 단계와 보낼 형식을 오류로 알려 줍니다. 실행 중의 function 노드는 서버가 실행하므로 에이전트가 `orch_…_<함수>` 도구를 따로 부를 필요는 없습니다. 실행 기록은 6시간 동안 서버 메모리에만 남습니다.
 
 편집기에서 `.orch` 파일을 고치면 잠시 뒤(또는 ▶ 실행 시) 도구 목록이 갱신되고, 연결된 클라이언트에 `notifications/tools/list_changed`가 갑니다. 오류가 있는 블록은 마지막으로 올바르던 버전이 도구로 남습니다.
 
@@ -218,6 +266,7 @@ orchestration Support
 | --- | --- |
 | `qnb_orchestrations {path?}` | 등록된 오케스트레이션과 플로 도구·계획 목록. `path`를 주면 그 파일을 지금 검사해 등록을 갱신 |
 | `qnb_orchestration_edit {path, orchestration, operations, dry_run?}` | 그래프 편집: `add_node`/`update_node`/`remove_node`(연결·그룹까지 정리), `add_edge`/`remove_edge`(플로가 없으면 만듦), `add_flow`/`set_flow`/`remove_flow`, `add_group`/`update_group`/`remove_group`, `add_cache`/`remove_cache`, `rename`(쓰이는 곳 모두), `set_layout`. 결과가 올바를 때만 `.orch` 파일에 반영되고 협업 편집기에 바로 보입니다 |
+| `qnb_orchestration_run {path?, orchestration, flow?, inputs?, input?, mode?}` | 플로 실행 (`orch_…` 도구와 같음). 도구 목록을 새로 받지 않는 클라이언트용이며, `path`를 주면 최신 파일로 실행 |
 | `qnb_orchestration_step {run_id, results}` | 대기 중인 ★ 단계의 결과 제출. `output`(값), `route`(route·mux의 출구), `sql`(database 노드) |
 | `qnb_orchestration_db {orchestration, path?, sql?}` | 오케스트레이션 전용 DB 스키마 보기 / SQL 실행 |
 

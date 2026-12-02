@@ -169,6 +169,19 @@ def plan_lines(o, f):
     return lines
 
 
+PROTOCOL = (
+    "실행 규칙:\n"
+    "1) 계획을 읽고 혼자 흉내 내지 말고, 반드시 도구를 mode=\"run\"으로 불러 실행을 시작하세요. 진행 상태는 서버가 관리합니다.\n"
+    "2) 응답의 status가 \"waiting\"이면 steps의 각 단계를 instruction대로 직접 수행하고(입력은 step.input), 각 step의 "
+    "example 형식에 결과를 채워 qnb_orchestration_step {run_id, results}로 보내세요. steps에 없는 노드는 수행하지 마세요: "
+    "function·tool·input·output 노드는 서버가 실행하고, 고르지 않은 출구 뒤의 노드는 건너뜁니다.\n"
+    "3) status가 \"done\"이 될 때까지 2)를 반복하세요. 단계 사이에 사용자에게 묻거나 멈추지 마세요(지시가 요구할 때만 예외).\n"
+    "4) 끝나면 display 항목을 사용자에게 그대로 보여 주세요. output이 최종 결과입니다. status가 \"error\"면 error를 알리세요.\n"
+    "도구 목록이 오래되어 이 도구가 없거나 계획이 파일과 다르면 qnb_orchestration_run {path, orchestration, flow, …}으로 "
+    "최신 파일을 바로 실행하세요."
+)
+
+
 def _definition(t):
     o = t["orch"]
     if t.get("function"):
@@ -176,20 +189,19 @@ def _definition(t):
         return {
             "name": t["name"], "title": f"{o.name}.{n.name}",
             "description": (f"오케스트레이션 {o.name}의 함수 노드 {n.name} = {n.executor_text()} ({t['path']}:{n.line}). "
-                            "워크스페이스 VM에서 Python 함수를 실행하는 내장 도구입니다."),
+                            "워크스페이스 VM에서 Python 함수를 실행하는 내장 도구입니다. 오케스트레이션을 실행하는 중에는 "
+                            "부르지 마세요: function 노드는 서버가 알아서 실행합니다. 함수만 따로 시험할 때 쓰세요."),
             "inputSchema": {"type": "object", "properties": {"input": {"description": "함수에 넘길 JSON 값"}}},
         }
     f = o.flows[t["flow"]]
     nodes = [o.nodes[n] for n in f.nodes()]
     lines = [
-        f"오케스트레이션 {o.name}의 플로 {f.name} ({t['path']}:{f.line}). 이 도구가 곧 실행 계획입니다.",
-        "계획 (단계 번호가 같은 노드는 병렬, ★는 당신(에이전트)이 수행, ⎇는 고른 출구로만 이어짐):",
+        f"에이전트 오케스트레이션 {o.name}의 플로 {f.name}을 실행합니다 ({t['path']}:{f.line}).",
+        "참고용 계획 (단계 번호가 같은 노드는 병렬, ★는 당신이 수행할 노드, ⎇는 고른 출구로만 이어짐):",
         *plan_lines(o, f),
+        PROTOCOL,
+        'mode="plan"이면 실행하지 않고 각 노드의 지시까지 담은 계획만 돌려줍니다.',
     ]
-    if any(n.by_agent for n in nodes):
-        lines.append("실행하면 run_id와 ★ 단계의 지시·입력이 돌아옵니다. 직접 수행하고 qnb_orchestration_step으로 "
-                     "결과를 보내면 다음 단계가 옵니다. display 항목은 사용자에게 보여 주세요.")
-    lines.append('mode="plan"이면 실행 없이 각 노드의 지시까지 포함한 계획을 돌려줍니다.')
     props = {
         "mode": {"type": "string", "enum": ["run", "plan"], "default": "run", "description": "run: 실행 · plan: 계획만"},
         "cache_prompt": {"type": "string", "description": "이 세션에서만 쓰고 버리는 프롬프트 (파일에 저장되지 않음)"},
@@ -599,7 +611,8 @@ AUTHORING_TOOLS = [
         "description": (
             "에이전트 오케스트레이션 목록. 오케스트레이션은 .orch 파일의 노드 그래프이고, 각 플로가 MCP 도구 "
             "`orch_<오케스트레이션>_<플로>`입니다. prompt·route·mux·database·web 노드는 당신이 수행하고 function·tool·"
-            "input·output은 서버가 합니다. path를 주면 그 .orch 파일을 지금 읽어 등록을 갱신하고 오류까지 돌려줍니다."),
+            "input·output은 서버가 합니다. path를 주면 그 .orch 파일을 지금 읽어 등록을 갱신하고 오류까지 돌려줍니다. "
+            "실행은 orch_ 도구나 qnb_orchestration_run으로 합니다."),
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": ".orch 파일 경로"}}},
     },
     {
@@ -622,11 +635,33 @@ AUTHORING_TOOLS = [
         },
     },
     {
+        "name": "qnb_orchestration_run",
+        "description": (
+            "에이전트 오케스트레이션의 플로를 실행합니다. `orch_<오케스트레이션>_<플로>` 도구와 같지만 항상 있는 도구라서, "
+            "도구 목록을 새로 받지 않는 클라이언트에서도 쓸 수 있고 path를 주면 그 .orch 파일의 지금 내용을 먼저 등록한 뒤 "
+            "실행합니다.\n" + PROTOCOL),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": ".orch 파일 경로 (주면 최신 내용으로 다시 등록한 뒤 실행)"},
+                "orchestration": {"type": "string", "description": "오케스트레이션 이름"},
+                "flow": {"type": "string", "description": "플로 이름 (오케스트레이션에 플로가 하나면 생략 가능)"},
+                "inputs": {"type": "object", "description": "입력 노드 값 {노드 이름: 값}"},
+                "input": {"description": "들어오는 연결이 없는 시작 노드에 들어갈 값"},
+                "mode": {"type": "string", "enum": ["run", "plan"], "default": "run"},
+                "cache_prompt": {"type": "string", "description": "이 세션에서만 쓰고 버리는 프롬프트"},
+            },
+            "required": ["orchestration"],
+        },
+    },
+    {
         "name": "qnb_orchestration_step",
         "description": (
-            "진행 중인 오케스트레이션 실행에 당신이 수행한 단계의 결과를 보냅니다. results의 각 항목은 {node, output} "
-            "(prompt·web), {node, route, output?} (route·mux: 고른 출구), {node, sql: [...]} (database: 전용 DB에서 실행해 "
-            "마지막 결과가 출력)입니다. 다음 단계, 사용자에게 보일 display, 또는 최종 output이 돌아옵니다."),
+            "진행 중인 오케스트레이션 실행에 당신이 수행한 단계의 결과를 보냅니다. 각 step의 example을 채워 보내면 됩니다: "
+            "{node, output} (prompt·web), {node, route} 또는 {node, route, output} (route·mux: 고른 출구), "
+            "{node, sql: [...]} (database: 전용 DB에서 한 트랜잭션으로 실행해 마지막 SELECT 결과가 출력). "
+            "응답은 다음 steps(status=waiting) 또는 display와 최종 output(status=done)입니다. waiting이면 계속 반복하세요. "
+            "결과 하나라도 형식이 틀리면 아무것도 반영되지 않고, 오류에 기다리는 단계와 보낼 형식이 나옵니다."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -723,6 +758,38 @@ def call_authoring_tool(name, args, workspace, actor, mcp_session_id):
                                      auto_unstage_if_zero=True)
         synced = sync_file(owner_id, path, new_source, account_id)
         return dict(result, **synced, orchestration=summary(path, o, owner_id))
+
+    if name == "qnb_orchestration_run":
+        wanted, flow = args.get("orchestration"), args.get("flow")
+        path = runtime.path(args["path"]) if args.get("path") else None
+        if path:
+            source = read(path)
+            if source is None:
+                raise RequestError(f"{path} 파일이 없습니다.", 404)
+            synced = sync_file(owner_id, path, source, account_id)
+            bad = [e for e in synced["errors"] if e.get("orchestration") in (wanted, None)]
+            if bad:
+                raise RequestError(f"{path}의 `{wanted}`에 오류가 있어 실행할 수 없습니다: "
+                                   + "; ".join(f"{e.get('line')}행: {e['error']}" for e in bad))
+        candidates = [t for t in tools_for_owner(owner_id)
+                      if not t.get("function") and t["orchestration"] == wanted and (not path or t["path"] == path)]
+        if not candidates:
+            raise RequestError(f"등록된 오케스트레이션 `{wanted}`이 없습니다. path에 .orch 파일을 주거나 qnb_orchestrations로 "
+                               "확인하세요.", 404)
+        paths = sorted({t["path"] for t in candidates})
+        if len(paths) > 1:
+            raise RequestError(f"`{wanted}`이 여러 파일에 있습니다: {', '.join(paths)}. path를 지정하세요.", 409)
+        flows = [t["flow"] for t in candidates]
+        if flow is None and len(flows) == 1:
+            flow = flows[0]
+        t = next((t for t in candidates if t["flow"] == flow), None)
+        if t is None:
+            raise RequestError(f"플로를 flow에 지정하세요. `{wanted}`의 플로: {', '.join(flows)}", 404)
+        call = {k: args[k] for k in ("input", "inputs", "mode", "cache_prompt") if k in args}
+        res, failed = call_flow_tool(workspace, actor, t["name"], call, mcp_session_id)
+        if failed:
+            res["ok"] = False
+        return res
 
     if name == "qnb_orchestration_step":
         res = orchrun.submit(workspace, actor, args.get("run_id"), args.get("results"))

@@ -24,10 +24,12 @@ SERVER_INSTRUCTIONS = (
     "qnb_editor_context로 이 토큰 사용자가 IDE에서 지금 보고 있는 파일 · 커서 줄 · 드래그한 선택 영역 · 화면에 보이는 코드 · "
     "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
     "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다. "
-    "`orch_`로 시작하는 도구는 .orch 파일에 그린 에이전트 오케스트레이션의 플로입니다. 도구 설명이 곧 실행 계획(노드 그래프)이고, "
-    "실행하면 서버가 function·tool·input·output 노드를 처리하고 prompt·route·mux·database·web 노드는 지시와 함께 "
-    "당신에게 넘어옵니다: 직접 수행해 qnb_orchestration_step으로 결과를 보내고, display 항목은 사용자에게 보여 주세요. "
-    "qnb_orchestration_edit로 노드·연결·플로·그룹을 편집하면 도구 목록이 바뀌고 notifications/tools/list_changed가 옵니다."
+    "\n\n에이전트 오케스트레이션: `orch_<오케스트레이션>_<플로>` 도구는 .orch 파일에 그린 노드 그래프의 플로입니다. "
+    "QNB는 모델을 부르지 않습니다. 서버는 function·tool·input·output 노드와 진행 상태를 맡고, prompt·route·mux·database·web "
+    "노드(★)는 지시와 함께 당신에게 넘어옵니다. 사용자가 오케스트레이션 실행을 요청하면 계획을 직접 흉내 내지 말고 "
+    "다음 규칙을 따르세요.\n" + orchtools.PROTOCOL + "\n"
+    "오케스트레이션을 만들거나 고칠 때는 qnb_orchestration_edit를 쓰고, 파일을 직접 고쳤다면 qnb_orchestrations {path}로 다시 "
+    "등록하세요. 도구 목록이 바뀌면 notifications/tools/list_changed가 갑니다."
 )
 
 EDITOR_TOOLS = [
