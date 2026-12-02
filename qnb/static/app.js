@@ -2167,7 +2167,7 @@ function fileLanguage(path) {
     lean: "lean4", cat: "category", py: "python", md: "markdown", markdown: "markdown", json: "json",
     ipynb: "json", js: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
     cpp: "cpp", cc: "cpp", cxx: "cpp", "c++": "cpp", hpp: "cpp", hh: "cpp", hxx: "cpp", h: "cpp", c: "cpp",
-    java: "java", rs: "rust", html: "html", htm: "html", tex: "latex", ltx: "latex", plot: "plot",
+    java: "java", rs: "rust", html: "html", htm: "html", tex: "latex", ltx: "latex", plot: "plot", orch: "orch",
   }[path.split(".").at(-1).toLowerCase()] || "";
 }
 
@@ -2176,7 +2176,7 @@ function runLanguage(path) {
   const ext = path.split(".").at(-1).toLowerCase();
   if (["cpp", "cc", "cxx", "c++"].includes(ext)) return "cpp";
   const language = fileLanguage(path);
-  return ["lean4", "python", "java", "rust", "category", "plot"].includes(language) ? language : "";
+  return ["lean4", "python", "java", "rust", "category", "plot", "orch"].includes(language) ? language : "";
 }
 
 const RENDERABLE = { markdown: "Markdown", html: "HTML", latex: "LaTeX" };
@@ -2217,6 +2217,7 @@ function renderPlainFile(tab, minimalDiff = false) {
   // .plot files draw live in the 좌표계 pane; opening one brings the pane forward.
   if (language === "plot") window.QNBVisualizer?.showPlot(tab.text, { path: tab.path }, { focus: !minimalDiff });
   if (language === "category") window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: !minimalDiff });
+  if (language === "orch") window.QNBVisualizer?.showOrch?.(tab.text, { path: tab.path }, { focus: !minimalDiff });
   mountEditor(tab, $("file-content"), {
     text: tab.text, language, label: "파일 내용", readOnly: busy, minimalDiff, historyKey: tab.path,
     onChange(text) {
@@ -2239,6 +2240,10 @@ function renderPlainFile(tab, minimalDiff = false) {
         clearTimeout(tab.catTimer);
         tab.catTimer = setTimeout(() => window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: false }), 120);
       }
+      if (language === "orch") {
+        clearTimeout(tab.orchTimer);
+        tab.orchTimer = setTimeout(() => window.QNBVisualizer?.showOrch?.(tab.text, { path: tab.path }, { focus: false }), 250);
+      }
     },
     onRun() {
       if (!canRun || busy || runningFiles.has(tab.path)) return false;
@@ -2250,6 +2255,7 @@ function renderPlainFile(tab, minimalDiff = false) {
       else if (language === "category") window.QNBVisualizer?.syncCategoryCursor(tab.path, null, line, col, isUserClick);
       else if (["python", "cpp", "java", "rust"].includes(language)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, col, isUserClick);
       else if (language === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
+      else if (language === "orch") window.QNBVisualizer?.syncOrchCursor?.(tab.path, line);
       document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col, isUserClick } }));
       collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
     },
@@ -2502,6 +2508,13 @@ async function runPlainFile(targetPath = active) {
     // Plots are evaluated in the browser; "run" just redraws and shows the pane.
     window.QNBVisualizer?.showPlot(tab.text, { path: tab.path });
     status("좌표계를 다시 그렸습니다.");
+    return;
+  }
+  if (language === "orch") {
+    // Orchestrations are carried out by the CLI agent over MCP; "run" publishes the flows as tools.
+    const res = await window.QNBVisualizer?.showOrch?.(tab.text, { path: tab.path }, { focus: true, register: true });
+    status(res?.tools?.length ? `MCP 도구 ${res.tools.length}개로 등록했습니다: ${res.tools.map((t) => t.tool).join(", ")}`
+      : "오케스트레이션 그래프를 갱신했습니다.");
     return;
   }
   runningFiles.add(tab.path);
@@ -2913,6 +2926,9 @@ function renderMultiColumns(minimalDiff = false) {
       if (lang === "category" && idx === activeColumnIdx) {
         window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: !minimalDiff });
       }
+      if (lang === "orch" && idx === activeColumnIdx) {
+        window.QNBVisualizer?.showOrch?.(tab.text, { path: tab.path }, { focus: !minimalDiff });
+      }
       mountEditor(col, ui.editorHost, {
         historyKey: tab.path,
         text: tab.text,
@@ -2935,6 +2951,10 @@ function renderMultiColumns(minimalDiff = false) {
           if (lang === "category") {
             clearTimeout(col.catTimer);
             col.catTimer = setTimeout(() => window.QNBVisualizer?.syncCategorySource?.(tab.text, { path: tab.path, cell: null }, { focus: false }), 120);
+          }
+          if (lang === "orch") {
+            clearTimeout(col.orchTimer);
+            col.orchTimer = setTimeout(() => window.QNBVisualizer?.showOrch?.(tab.text, { path: tab.path }, { focus: false }), 250);
           }
           for (const otherCol of editorColumns) {
             if (otherCol === col || otherCol.path !== tab.path) continue;
@@ -2962,6 +2982,7 @@ function renderMultiColumns(minimalDiff = false) {
           else if (lang === "category") window.QNBVisualizer?.syncCategoryCursor(tab.path, null, line, chCol, isUserClick);
           else if (["python", "cpp", "java", "rust"].includes(lang)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, chCol, isUserClick);
           else if (lang === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
+          else if (lang === "orch") window.QNBVisualizer?.syncOrchCursor?.(tab.path, line);
           document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col: chCol, isUserClick } }));
           collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
         },
@@ -4054,6 +4075,24 @@ const studioHost = {
     if (at < 0) return false;
     view.dispatch({ changes: { from: at, to: at + find.length, insert: replacement } });
     return true;
+  },
+  /* Replace a file's text with the smallest single change (the orchestration graph editor writes this way). */
+  replaceFileText(filePath, nextText) {
+    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
+    const view = editorInstanceForPath(norm)?.view;
+    if (view) {
+      const cur = view.state.doc.toString();
+      if (cur === nextText) return true;
+      let a = 0;
+      while (a < cur.length && a < nextText.length && cur[a] === nextText[a]) a++;
+      let b = 0;
+      while (b < cur.length - a && b < nextText.length - a && cur[cur.length - 1 - b] === nextText[nextText.length - 1 - b]) b++;
+      view.dispatch({ changes: { from: a, to: cur.length - b, insert: nextText.slice(a, nextText.length - b) } });
+      return true;
+    }
+    const tab = tabs.get(norm);
+    if (tab) { tab.text = nextText; markDirty(tab); renderWorkbench(); return true; }
+    return false;
   },
   /* Replace one line of an open file (used by the 좌표계 sliders' "save value"). */
   replaceLine(filePath, line, text) {

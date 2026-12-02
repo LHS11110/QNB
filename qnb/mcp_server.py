@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import branchcheck, channels, collab, editorctx, runtime, verification
+from . import branchcheck, channels, collab, editorctx, orchrun, orchtools, runtime, verification
 from .runtime import RequestError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -23,7 +23,11 @@ SERVER_INSTRUCTIONS = (
     "스테이징 파일을 점유한 활성 사용자(브라우저/MCP)가 0명이 되면 자동으로 VM 디스크에 저장 후 스테이징에서 내립니다. "
     "qnb_editor_context로 이 토큰 사용자가 IDE에서 지금 보고 있는 파일 · 커서 줄 · 드래그한 선택 영역 · 화면에 보이는 코드 · "
     "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
-    "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다."
+    "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다. "
+    "`orch_`로 시작하는 도구는 .orch 파일에 그린 에이전트 오케스트레이션의 플로입니다. 도구 설명이 곧 실행 계획(노드 그래프)이고, "
+    "실행하면 서버가 function·tool·input·output 노드를 처리하고 prompt·route·mux·database·web 노드는 지시와 함께 "
+    "당신에게 넘어옵니다: 직접 수행해 qnb_orchestration_step으로 결과를 보내고, display 항목은 사용자에게 보여 주세요. "
+    "qnb_orchestration_edit로 노드·연결·플로·그룹을 편집하면 도구 목록이 바뀌고 notifications/tools/list_changed가 옵니다."
 )
 
 EDITOR_TOOLS = [
@@ -236,8 +240,9 @@ TOOLS = [
 
 
 def _text_result(payload, *, is_error=False):
-    text = json.dumps(payload, ensure_ascii=False, indent=2) if not isinstance(payload, str) else payload
-    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+    extra = payload.pop("_content", []) if isinstance(payload, dict) else []
+    text = json.dumps(payload, ensure_ascii=False, indent=2, default=str) if not isinstance(payload, str) else payload
+    return {"content": [{"type": "text", "text": text}] + extra, "isError": is_error}
 
 
 def _call_tool(name, args, workspace, actor, mcp_session_id):
@@ -351,6 +356,9 @@ def _call_tool(name, args, workspace, actor, mcp_session_id):
 
     if name in EDITOR_TOOL_NAMES:
         return _call_editor_tool(name, args, workspace, actor)
+
+    if name in orchtools.AUTHORING_NAMES:
+        return orchtools.call_authoring_tool(name, args, workspace, actor, mcp_session_id)
 
     raise RequestError(f"알 수 없는 MCP 도구입니다: {name}", 404)
 
@@ -549,6 +557,7 @@ class McpSessionHub:
             self.close_session(session_id)
 
     def close_session(self, session_id):
+        orchrun.forget_session(session_id)  # cache prompts live only as long as the session
         with self._lock:
             entry = self._sessions.pop(session_id, None)
             if not entry:
@@ -586,6 +595,14 @@ class McpSessionHub:
             self.push_sse_message(sid, message)
         return len(targets)
 
+    def notify_tools_changed(self, owner_id):
+        """Tell this workspace's connected sessions that the tool list changed (orchestration flows)."""
+        with self._lock:
+            targets = [sid for sid, e in self._sessions.items() if e.get("owner_id") == owner_id and e["sse_queues"]]
+        for sid in targets:
+            self.push_sse_message(sid, {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        return len(targets)
+
     def reap_expired(self, now=None):
         current = time.monotonic() if now is None else now
         expired = []
@@ -600,7 +617,7 @@ class McpSessionHub:
 
 hub = McpSessionHub()
 EDITOR_TOOL_NAMES = {tool["name"] for tool in EDITOR_TOOLS}
-TOOLS = TOOLS + EDITOR_TOOLS
+TOOLS = TOOLS + EDITOR_TOOLS + orchtools.AUTHORING_TOOLS
 editorctx.hub.add_listener(lambda account_id, version: hub.notify_account(account_id, editorctx.RESOURCE_URI))
 
 
@@ -630,7 +647,7 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
             "id": req_id,
             "result": {
                 "protocolVersion": negotiated,
-                "capabilities": {"tools": {"listChanged": False},
+                "capabilities": {"tools": {"listChanged": True},
                                  "resources": {"subscribe": True, "listChanged": False}},
                 "serverInfo": {"name": "qnb-mcp", "version": "1.2.0"},
                 "instructions": SERVER_INSTRUCTIONS,
@@ -641,7 +658,11 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}, 200
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}, 200
+        try:
+            flows = orchtools.mcp_tool_defs(workspace["owner_id"])
+        except Exception:  # a broken registry must not hide the built-in tools
+            flows = []
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS + flows}}, 200
 
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}, 200
@@ -669,8 +690,12 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
         tool_name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
+            if isinstance(tool_name, str) and tool_name.startswith(orchtools.PREFIX):
+                res, failed = orchtools.call_flow_tool(workspace, actor, tool_name, arguments, mcp_session_id)
+                return {"jsonrpc": "2.0", "id": req_id, "result": _text_result(res, is_error=failed)}, 200
             res = _call_tool(tool_name, arguments, workspace, actor, mcp_session_id)
-            return {"jsonrpc": "2.0", "id": req_id, "result": _text_result(res, is_error=False)}, 200
+            failed = isinstance(res, dict) and res.get("ok") is False
+            return {"jsonrpc": "2.0", "id": req_id, "result": _text_result(res, is_error=failed)}, 200
         except RequestError as err:
             return {"jsonrpc": "2.0", "id": req_id, "result": _text_result(str(err), is_error=True)}, 200
 

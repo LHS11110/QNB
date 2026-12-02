@@ -1383,7 +1383,7 @@ window.QNBVisualizer = (() => {
   function switchPane(pane) {
     activePane = pane;
     if (!studioOpen) setStudioVisible(true);
-    for (const key of ["lean", "python", "category", "project", "branch", "plot"]) {
+    for (const key of ["lean", "python", "category", "project", "branch", "plot", "orch"]) {
       $("viz-tab-" + key)?.classList.toggle("active", key === pane);
       $("viz-tab-" + key)?.setAttribute("aria-selected", String(key === pane));
       const box = $("viz-pane-" + key);
@@ -1393,6 +1393,7 @@ window.QNBVisualizer = (() => {
       setTimeout(() => drawCategoryCanvas(), 20);
     }
     if (pane === "plot") setTimeout(() => window.QNBPlot?.redraw(), 20);
+    if (pane === "orch") setTimeout(() => window.QNBOrch?.redraw(), 20);
     if (pane === "branch") window.QNBBranch?.shown();
     else window.QNBBranch?.hidden();
     if (pane === "python") setTimeout(() => structView?.draw(), 20);
@@ -2530,7 +2531,9 @@ window.QNBVisualizer = (() => {
     $("viz-tab-project").onclick = () => switchPane("project");
     $("viz-tab-branch").onclick = () => switchPane("branch");
     $("viz-tab-plot").onclick = () => switchPane("plot");
+    $("viz-tab-orch").onclick = () => switchPane("orch");
     window.QNBPlot?.mount(host);
+    window.QNBOrch?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {
       structView = new QNBStructViz.View($("viz-struct-canvas"));
       for (const mode of ["structure", "graph"]) {
@@ -2622,10 +2625,11 @@ window.QNBVisualizer = (() => {
         return;
       }
       const act = btn.dataset.cateditAction;
-      if (act === "schema") {
+      if (act === "schema" || act === "category") {
+        catEditor.nextFrameKind = act;
         catEditor.promptAddSchema(500, 260);
       } else if (act === "entity") {
-        const scName = catEditor.selection?.schema || catEditor.parsed.schemas[0]?.name;
+        const scName = catEditor.selection?.schema || catEditor.parsed.frames[0]?.name;
         if (scName) {
           const f = catEditor.scene.schemas.find((s) => s.schema.name === scName)?.frame || { x: 400, y: 260, w: 0, h: 0 };
           catEditor.promptAddEntity(scName, f.x + f.w / 2, f.y + f.h / 2);
@@ -2640,22 +2644,27 @@ window.QNBVisualizer = (() => {
           catEditor.showToast("속성을 추가할 대상(entity)을 먼저 클릭하세요.", true);
         }
       } else if (act === "mapping") {
-        const schemas = catEditor.parsed.schemas;
-        if (schemas.length < 2) {
-          catEditor.showToast("매핑을 만들려면 최소 2개의 스키마가 필요합니다.", true);
+        // Functors between general categories, or schema mappings between database schemas.
+        const selKind = catEditor.parsed.frames.find((f) => f.name === catEditor.selection?.schema)?.kind;
+        const pool = selKind === "category" || !catEditor.parsed.schemas.length
+          ? catEditor.parsed.categories : catEditor.parsed.schemas;
+        const isCat = pool === catEditor.parsed.categories;
+        if (!pool.length || (!isCat && pool.length < 2)) {
+          catEditor.showToast(isCat ? "함자를 만들 범주가 없습니다." : "매핑을 만들려면 최소 2개의 스키마가 필요합니다.", true);
           return;
         }
-        const names = schemas.map((s) => s.name);
-        catEditor.openPopover(500, 240, "새 스키마 함자 (Mapping)", [
+        const names = pool.map((s) => s.name);
+        catEditor.openPopover(500, 240, isCat ? "새 함자 (Functor)" : "새 스키마 함자 (Mapping)", [
           { key: "name", label: "함자 이름", value: "F" },
-          { key: "source", label: "원본 스키마", type: "select", options: names, value: names[0] },
-          { key: "target", label: "대상 스키마", type: "select", options: names, value: names[1] || names[0] },
+          { key: "source", label: isCat ? "원본 범주" : "원본 스키마", type: "select", options: names, value: names[0] },
+          { key: "target", label: isCat ? "대상 범주" : "대상 스키마", type: "select", options: names, value: names[1] || names[0] },
         ], (vals) => {
           const ok = catEditor.applyMutation({ type: "addMapping", name: vals.name, source: vals.source, target: vals.target });
           if (!ok) return "매핑을 추가할 수 없습니다.";
         });
       } else if (act === "evolve") {
-        const scName = catEditor.selection?.schema || catEditor.parsed.schemas[0]?.name;
+        const selected = catEditor.parsed.schemas.find((s) => s.name === catEditor.selection?.schema);
+        const scName = selected?.name || catEditor.parsed.schemas[0]?.name;
         if (!scName) {
           catEditor.showToast("진화 복제할 스키마가 없습니다.", true);
           return;
@@ -4092,17 +4101,26 @@ window.QNBVisualizer = (() => {
     if (catMode !== "edit") { bar.hidden = true; return; }
     bar.hidden = false;
     if (!sel) {
-      bar.replaceChildren(el("small", "단축키: V 선택 · S 스키마 · E 대상 · F 외래키 · A 속성 · Q 등식 · M 매핑 · 더블클릭 편집/생성 · Tab 순회 · Del 삭제", "catdb-note"));
+      bar.replaceChildren(el("small", "단축키: V 선택 · S 새 범주 · E 대상 · F 화살표(외래키·사상·에이전트) · A 속성 · Q 등식·공리·플로 · M 함자 · 더블클릭 편집/생성 · Tab 순회 · Del 삭제", "catdb-note"));
       return;
     }
     const row = el("div", undefined, "catedit-sel-head");
     let label = "";
-    if (sel.kind === "schema") label = `스키마 ${sel.schema}`;
-    else if (sel.kind === "entity") label = `대상 ${sel.schema}.${sel.entity}`;
-    else if (sel.kind === "fk") label = `외래 키 ${sel.schema}.${sel.name}`;
+    const frameKind = parsed?.frames?.find((f) => f.name === sel.schema)?.kind || "schema";
+    const W = {
+      schema: ["스키마", "대상", "외래 키", "경로 등식", "+ 외래키 (F)", "= 등식 (Q)"],
+      category: ["범주", "대상", "사상", "공리", "+ 사상 (F)", "= 공리 (Q)"],
+      orchestration: ["오케스트레이션", "타입", "에이전트", "플로", "+ 에이전트 (F)", "⇢ 플로 (Q)"],
+    }[frameKind];
+    if (sel.kind === "schema") label = `${W[0]} ${sel.schema}`;
+    else if (sel.kind === "entity") label = `${W[1]} ${sel.schema}.${sel.entity}`;
+    else if (sel.kind === "fk") {
+      const fk = parsed?.frames?.find((f) => f.name === sel.schema)?.fks.find((f) => f.name === sel.name);
+      label = `${W[2]} ${sel.schema}.${sel.name}` + (frameKind === "orchestration" && fk ? `  =  ${fk.executor}` : "");
+    }
     else if (sel.kind === "attr") label = `속성 ${sel.schema}.${sel.name}`;
-    else if (sel.kind === "equation") label = `경로 등식 ${sel.schema}.${sel.name}`;
-    else if (sel.kind === "mapping") label = `함자 매핑 ${sel.mapping}`;
+    else if (sel.kind === "equation") label = `${W[3]} ${sel.schema}.${sel.name}`;
+    else if (sel.kind === "mapping") label = parsed?.functors?.some((f) => f.name === sel.mapping) ? `함자 ${sel.mapping}` : `함자 매핑 ${sel.mapping}`;
 
     row.append(el("strong", label));
     if (sel.kind !== "mapping") {
@@ -4112,13 +4130,13 @@ window.QNBVisualizer = (() => {
       row.append(editBtn);
     }
     if (sel.kind === "entity") {
-      const fkBtn = el("button", "+ 외래키 (F)", "catdb-btn");
+      const fkBtn = el("button", W[4], "catdb-btn");
       fkBtn.type = "button";
       fkBtn.onclick = () => {
         if (!catEditor) return;
         catEditor.fkPendingSrc = { schema: sel.schema, entity: sel.entity };
         catEditor.setTool("fk");
-        catEditor.showToast(`외래 키 출발: ${sel.entity} · 도착 대상을 선택하세요.`);
+        catEditor.showToast(`${W[2]} 출발: ${sel.entity} · 도착을 선택하세요.`);
       };
       const attrBtn = el("button", "+ 속성 (A)", "catdb-btn");
       attrBtn.type = "button";
@@ -4126,10 +4144,10 @@ window.QNBVisualizer = (() => {
         const node = catEditor?.scene.entityNodes.get(`${sel.schema}.${sel.entity}`);
         catEditor?.promptAddAttr(sel.schema, sel.entity, node?.x || 400, node?.y || 260);
       };
-      const eqBtn = el("button", "= 등식 (Q)", "catdb-btn");
+      const eqBtn = el("button", W[5], "catdb-btn");
       eqBtn.type = "button";
       eqBtn.onclick = () => catEditor?.startEqBuilder(sel.schema, sel.entity);
-      row.append(fkBtn, attrBtn, eqBtn);
+      row.append(fkBtn, ...(frameKind === "schema" ? [attrBtn] : []), eqBtn);
     }
     const delBtn = el("button", "삭제 (Del)", "catdb-btn danger");
     delBtn.type = "button";
@@ -4642,6 +4660,16 @@ window.QNBVisualizer = (() => {
     if (focus && activePane !== "plot") switchPane("plot");
   }
 
+  function showOrch(text, context = {}, { focus = true, register = false } = {}) {
+    const done = window.QNBOrch?.show(text, context, { register });
+    if (focus && activePane !== "orch") switchPane("orch");
+    return done;
+  }
+
+  function syncOrchCursor(path, line) {
+    window.QNBOrch?.highlightLine(path, line);
+  }
+
   function syncPlotCursor(path, line) {
     window.QNBPlot?.highlightLine(path, line);
   }
@@ -4671,6 +4699,8 @@ window.QNBVisualizer = (() => {
     setStructMode,
     showPlot,
     syncPlotCursor,
+    showOrch,
+    syncOrchCursor,
     showExecutionResult,
     syncCategorySource,
     syncLeanCursor,

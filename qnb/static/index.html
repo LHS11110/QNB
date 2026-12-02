@@ -17,6 +17,7 @@
   <script src="/static/particles.js" defer></script>
   <script src="/static/plotlang.js" defer></script>
   <script src="/static/plotview.js" defer></script>
+  <script src="/static/orchview.js" defer></script>
   <script src="/static/structviz.js" defer></script>
   <script src="/static/catedit.js" defer></script>
   <script src="/static/visualizer.js" defer></script>
@@ -1338,6 +1339,7 @@
               <button id="viz-tab-project" type="button" role="tab" aria-selected="false" class="viz-tab">⇄ 프로젝트 흐름</button>
               <button id="viz-tab-branch" type="button" role="tab" aria-selected="false" class="viz-tab" title="Z3 SMT 솔버로 조건문 분기 가능성 · 반복문 종료를 증명">⑂ 분기 분석</button>
               <button id="viz-tab-plot" type="button" role="tab" aria-selected="false" class="viz-tab">📐 좌표계</button>
+              <button id="viz-tab-orch" type="button" role="tab" aria-selected="false" class="viz-tab" title=".orch 파일의 에이전트 오케스트레이션 그래프를 그리고 편집">⛓ 오케스트레이션</button>
             </div>
             <span id="viz-parallel-badge" class="viz-parallel-badge" hidden></span>
             <button id="viz-examples-shortcut" type="button" class="quiet viz-head-btn" title="학습 예제">✦ 예제</button>
@@ -1461,7 +1463,7 @@
                     <button id="viz-cat-mode-commute" type="button" class="viz-mode-btn" title="현재 목표 등식을 가환 도식으로 · 스키마·인스턴스는 범주 도식으로">가환 도식</button>
                     <button id="viz-cat-mode-context" type="button" class="viz-mode-btn" title="범주 · 함자 · 자연변환 선언 전체">범주 · 함자 도식</button>
                     <button id="viz-cat-mode-erd" type="button" class="viz-mode-btn" title="스키마가 DB에 저장되는 테이블·열·외래 키를 ERD로">ERD</button>
-                    <button id="viz-cat-mode-edit" type="button" class="viz-mode-btn" title="마우스·키보드로 스키마·외래키·경로등식·함자 매핑을 2D로 직접 편집">✎ 2D 편집</button>
+                    <button id="viz-cat-mode-edit" type="button" class="viz-mode-btn" title="마우스·키보드로 범주·대상·사상·함자·공리, DB 스키마를 2D로 직접 편집">✎ 2D 편집</button>
                   </div>
                   <span id="viz-cat-counter" class="viz-counter">0 / 0</span>
                 </div>
@@ -1469,7 +1471,8 @@
               </div>
               <div id="viz-cat-edit-bar" class="catedit-toolbar" hidden>
                 <button type="button" data-catedit-tool="select" class="active" title="선택 · 드래그 이동 (V)">↖ 선택 (V)</button>
-                <button type="button" data-catedit-action="schema" title="새 스키마 범주 추가 (S)">+ 스키마 (S)</button>
+                <button type="button" data-catedit-action="schema" title="새 DB 스키마 범주 추가 (S)">+ 스키마 (S)</button>
+                <button type="button" data-catedit-action="category" title="대상·사상·함자·공리를 그리는 일반 범주 추가">+ 범주</button>
                 <button type="button" data-catedit-action="entity" title="선택 스키마에 대상(Entity) 추가 (E)">+ 대상 (E)</button>
                 <button type="button" data-catedit-tool="fk" title="외래 키(사상) 연결 (F 또는 포트 드래그)">→ 외래키 (F)</button>
                 <button type="button" data-catedit-action="attr" title="선택 대상에 속성 추가 (A)">+ 속성 (A)</button>
@@ -1532,6 +1535,16 @@
               <div id="viz-plot-sliders" class="viz-plot-sliders" hidden></div>
               <div id="viz-plot-list" class="viz-plot-list"></div>
             </div>
+          </section>
+
+          <section id="viz-pane-orch" class="viz-pane" hidden>
+            <div id="viz-orch-empty" class="viz-empty">
+              <div class="viz-empty-icon">⛓</div>
+              <h3>그래프로 그리는 에이전트 오케스트레이션</h3>
+              <p><code>.orch</code> 파일을 열면 노드와 연결이 그래프로 그려집니다. 노드를 추가하고, 출구에서 다른 노드로 끌어 연결하고, 노드를 눌러 지시를 고칠 수 있습니다. 각 플로는 MCP 도구 <code>orch_…</code>가 되어 CLI 에이전트가 계획대로 수행합니다.</p>
+              <button id="viz-orch-new" type="button" class="primary">＋ 새 오케스트레이션 파일</button>
+            </div>
+            <div id="viz-orch-content" class="orch-ed" hidden></div>
           </section>
 
           <section id="viz-pane-branch" class="viz-pane viz-branch-pane" hidden>

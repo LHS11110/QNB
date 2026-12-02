@@ -284,8 +284,116 @@
         migrations.push({ header: b.header, line: b.line, endLine: b.endLine });
       }
     }
+    for (const sc of schemas) sc.kind = "schema";
+    const general = parseGeneralCategories(lines);
+    const frames = [...schemas, ...general.categories];
 
-    return { lines, blocks, databases, schemas, mappings, instances, migrations };
+    return {
+      lines, blocks, databases, schemas, mappings, instances, migrations,
+      categories: general.categories, functors: general.functors, frames,
+    };
+  }
+
+  // ---- general categories: top-level `category` / `object` / `morphism` / `functor` / `axiom` lines
+
+  const OBJ_TOKEN = /^[A-Za-z_][A-Za-z0-9_']*$/;
+
+  function topLevelLines(lines) {
+    const { blocks, consumed } = splitBlocks(lines);
+    const inBlock = new Set(consumed);
+    for (const b of blocks) inBlock.add(b.line);
+    const out = [];
+    let inComment = false;
+    for (let i = 0; i < lines.length; i++) {
+      const lineNo = i + 1;
+      const stripped = lines[i].trim();
+      if (inComment) { if (stripped.includes("-/")) inComment = false; continue; }
+      if (stripped.startsWith("/-")) { if (!stripped.slice(2).includes("-/")) inComment = true; continue; }
+      if (inBlock.has(lineNo)) continue;
+      const code = stripComment(lines[i]).trim();
+      if (!code) continue;
+      out.push({ line: lineNo, text: code, indented: /^\s/.test(lines[i]) });
+    }
+    return out;
+  }
+
+  function splitNames(text) {
+    return text.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+  }
+
+  function parseGeneralCategories(lines) {
+    const categories = [];
+    const byName = new Map();
+    const objectCat = new Map();
+    const functors = [];
+    const ensure = (name, line) => {
+      if (!byName.has(name)) {
+        const fr = {
+          kind: "category", name, line, endLine: line, declLines: [], entities: [], entityLines: {},
+          derived: new Set(), fks: [], attrs: [], equations: [],
+        };
+        byName.set(name, fr);
+        categories.push(fr);
+      }
+      return byName.get(name);
+    };
+    const touch = (fr, line) => { fr.lastLine = Math.max(fr.lastLine || fr.line, line); };
+    const current = () => categories[categories.length - 1] || ensure("C", 0);
+    const nodeFor = (fr, objText) => {
+      const t = objText.trim();
+      if (!fr.entities.includes(t)) {
+        fr.entities.push(t);
+        if (!OBJ_TOKEN.test(t) || !objectCat.has(t)) fr.derived.add(t);
+      }
+      return t;
+    };
+    for (const item of topLevelLines(lines)) {
+      if (item.indented) continue;   // proof tactics
+      const t = item.text;
+      let m;
+      if ((m = t.match(/^category\s+(.+)$/))) {
+        for (const n of splitNames(m[1])) { const fr = ensure(n, item.line); fr.declLines.push(item.line); touch(fr, item.line); }
+      } else if ((m = t.match(/^objects?\s+(.+)$/))) {
+        let body = m[1];
+        let fr;
+        const at = body.lastIndexOf(":");
+        if (at >= 0) { fr = ensure(body.slice(at + 1).trim(), item.line); body = body.slice(0, at); } else fr = current();
+        for (const n of splitNames(body)) {
+          objectCat.set(n, fr.name);
+          fr.derived.delete(n);
+          if (!fr.entities.includes(n)) fr.entities.push(n);
+          fr.entityLines[n] = item.line;
+        }
+        touch(fr, item.line);
+      } else if ((m = t.match(/^(?:morphism|hom)\s+(.+?)\s*:\s*(.+?)\s*(?:->|→)\s*(.+?)(?:\s+in\s+([A-Za-z_][A-Za-z0-9_']*))?$/))) {
+        const names = splitNames(m[1]);
+        const dom = m[2].trim();
+        const cod = m[3].trim();
+        const fr = m[4] ? ensure(m[4], item.line) : (objectCat.has(dom) ? byName.get(objectCat.get(dom)) : objectCat.has(cod) ? byName.get(objectCat.get(cod)) : current());
+        nodeFor(fr, dom);
+        nodeFor(fr, cod);
+        for (const n of names) fr.fks.push({ name: n, src: dom, dst: cod, line: item.line, shared: names.length > 1 });
+        touch(fr, item.line);
+      } else if ((m = t.match(/^functor\s+([A-Za-z_][A-Za-z0-9_']*)\s*:\s*([A-Za-z_][A-Za-z0-9_']*)\s*(?:->|→)\s*([A-Za-z_][A-Za-z0-9_']*)$/))) {
+        ensure(m[2], item.line);
+        ensure(m[3], item.line);
+        functors.push({ name: m[1], source: m[2], target: m[3], line: item.line, endLine: item.line, functor: true, entities: [], fks: [], attrs: [] });
+      } else if ((m = t.match(/^axiom\s+([A-Za-z_][A-Za-z0-9_']*)\s*:\s*(.+?)\s*=\s*(.+)$/))) {
+        const lhsText = m[2].trim();
+        const rhsText = m[3].trim();
+        const tokens = [...lhsText.matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)].map((x) => x[0]);
+        const fr = categories.find((c) => c.fks.some((f) => tokens.includes(f.name))) || current();
+        fr.equations.push({ name: m[1], lhsText, rhsText, text: `${lhsText} = ${rhsText}`, line: item.line,
+          lhs: parsePathTokens(lhsText), rhs: parsePathTokens(rhsText), entity: "" });
+        touch(fr, item.line);
+      }
+    }
+    for (const fr of categories) {
+      // Unify compound nodes that are really declared objects of this category.
+      for (const d of [...fr.derived]) if (objectCat.get(d) === fr.name) fr.derived.delete(d);
+      fr.lastLine = fr.lastLine || fr.line;
+    }
+    return { categories: categories.filter((c) => c.line > 0 || c.entities.length), functors };
   }
 
   function schemaToLines(schema) {
@@ -402,9 +510,218 @@
     return { valid: true, path: ep.path };
   }
 
+  function generalUsedNames(parsed) {
+    const used = new Set(RESERVED);
+    for (const fr of parsed.frames) {
+      used.add(fr.name);
+      for (const e of fr.entities) used.add(e);
+      for (const f of fr.fks) used.add(f.name);
+      for (const q of fr.equations) used.add(q.name);
+    }
+    for (const f of parsed.functors) used.add(f.name);
+    return used;
+  }
+
+  /** Replace an identifier on the given (1-based) lines, or on every top-level line when none given. */
+  function renameOnLines(lines, oldName, newName, lineNos = null) {
+    const top = lineNos ? new Set(lineNos) : new Set(topLevelLines(lines).map((x) => x.line));
+    return lines.map((ln, i) => (top.has(i + 1) ? replaceIdentInExpr(ln, oldName, newName) : ln));
+  }
+
+  /** Remove one name from a `kw a, b, c : …` declaration line; returns null when the line would be empty. */
+  function dropNameFromDecl(line, name) {
+    const m = line.match(/^(\s*(?:objects?|morphism|hom|category)\s+)([^:]+?)(\s*:.*)?$/);
+    if (!m) return line;
+    const names = splitNames(m[2]).filter((n) => n !== name);
+    if (!names.length) return null;
+    return `${m[1]}${names.join(", ")}${m[3] || ""}`;
+  }
+
+  function deleteLines(lines, lineNos) {
+    const drop = new Set(lineNos);
+    return lines.filter((_, i) => !drop.has(i + 1));
+  }
+
+  function mutateCategory(parsed, fr, action) {
+    let lines = parsed.lines.slice();
+    const used = generalUsedNames(parsed);
+    const insertAt = (newLines) => {
+      const after = fr.lastLine || fr.line;
+      const copy = lines.slice();
+      copy.splice(after, 0, ...newLines);
+      return copy.join("\n");
+    };
+    const declLines = () => {
+      const out = [];
+      for (const item of topLevelLines(lines)) {
+        if (/^(category|objects?|morphism|hom|functor|nat|adjunction)\s/.test(item.text)) out.push(item.line);
+      }
+      return out;
+    };
+    const axiomsUsing = (names) => fr.equations.filter((q) => [...q.lhs, ...q.rhs, ...parsePathTokens(q.lhsText), ...parsePathTokens(q.rhsText)].some((t) => names.has(t))).map((q) => q.line);
+    switch (action.type) {
+      case "renameSchema": {
+        const nn = (action.newName || "").trim();
+        if (nn === fr.name) return { text: lines.join("\n") };
+        const err = checkIdent(nn, "범주", used);
+        if (err) return { error: err };
+        return { text: renameOnLines(lines, fr.name, nn, declLines()).join("\n"), select: { kind: "schema", schema: nn } };
+      }
+      case "deleteSchema": {
+        const morphs = new Set(fr.fks.map((f) => f.name));
+        const drop = new Set([...axiomsUsing(morphs), ...fr.fks.map((f) => f.line)]);
+        for (const fn of parsed.functors) if (fn.source === fr.name || fn.target === fr.name) drop.add(fn.line);
+        for (const n of fr.entities) if (fr.entityLines[n]) drop.add(fr.entityLines[n]);
+        lines = lines.map((ln, i) => {
+          if (!fr.declLines.includes(i + 1)) return ln;
+          const left = dropNameFromDecl(ln, fr.name);
+          if (left === null) { drop.add(i + 1); return ln; }
+          return left;
+        });
+        return { text: deleteLines(lines, [...drop]).join("\n").replace(/\n{3,}/g, "\n\n"), select: null };
+      }
+      case "addEntity": {
+        const name = (action.name || "").trim() || freshName("X", used);
+        const err = checkIdent(name, "대상", used);
+        if (err) return { error: err };
+        return { text: insertAt([`object ${name} : ${fr.name}`]), select: { kind: "entity", schema: fr.name, entity: name }, newEntity: name };
+      }
+      case "renameEntity": {
+        if (fr.derived.has(action.entity)) return { error: "F(A)나 A × B 같은 합성 대상은 직접 이름을 바꿀 수 없습니다." };
+        const nn = (action.newName || "").trim();
+        if (nn === action.entity) return { text: lines.join("\n") };
+        used.delete(action.entity);
+        const err = checkIdent(nn, "대상", used);
+        if (err) return { error: err };
+        return { text: renameOnLines(lines, action.entity, nn).join("\n"), select: { kind: "entity", schema: fr.name, entity: nn } };
+      }
+      case "deleteEntity": {
+        const ent = action.entity;
+        if (fr.derived.has(ent)) return { error: "합성 대상은 그것을 쓰는 사상을 지우면 사라집니다." };
+        const gone = fr.fks.filter((f) => parsePathTokens(f.src).includes(ent) || parsePathTokens(f.dst).includes(ent));
+        const drop = new Set([...gone.map((f) => f.line), ...axiomsUsing(new Set(gone.map((f) => f.name)))]);
+        const at = fr.entityLines[ent];
+        if (at) {
+          const left = dropNameFromDecl(lines[at - 1], ent);
+          if (left === null) drop.add(at); else lines[at - 1] = left;
+        }
+        return { text: deleteLines(lines, [...drop]).join("\n"), select: { kind: "schema", schema: fr.name } };
+      }
+      case "addFk": {
+        const name = (action.name || "").trim() || freshName("f", used);
+        const err = checkIdent(name, "사상", used);
+        if (err) return { error: err };
+        return { text: insertAt([`morphism ${name} : ${action.src} -> ${action.dst}`]), select: { kind: "fk", schema: fr.name, name }, newFk: name };
+      }
+      case "updateFk": {
+        const f = fr.fks.find((x) => x.name === action.name);
+        if (!f) return { error: `사상 \`${action.name}\`을(를) 찾을 수 없습니다.` };
+        const nn = (action.newName || f.name).trim();
+        if (nn !== f.name) {
+          used.delete(f.name);
+          const err = checkIdent(nn, "사상", used);
+          if (err) return { error: err };
+          lines = renameOnLines(lines, f.name, nn);
+        }
+        const src = (action.src || f.src).trim();
+        const dst = (action.dst || f.dst).trim();
+        if (src !== f.src || dst !== f.dst) {
+          const left = dropNameFromDecl(lines[f.line - 1], nn);
+          const decl = `morphism ${nn} : ${src} -> ${dst}`;
+          if (left === null) lines[f.line - 1] = decl;
+          else lines.splice(f.line, 0, decl), (lines[f.line - 1] = left);
+        }
+        return { text: lines.join("\n"), select: { kind: "fk", schema: fr.name, name: nn } };
+      }
+      case "deleteFk": {
+        const f = fr.fks.find((x) => x.name === action.name);
+        if (!f) return { error: `사상 \`${action.name}\`을(를) 찾을 수 없습니다.` };
+        const drop = new Set(axiomsUsing(new Set([f.name])));
+        const left = dropNameFromDecl(lines[f.line - 1], f.name);
+        if (left === null) drop.add(f.line); else lines[f.line - 1] = left;
+        return { text: deleteLines(lines, [...drop]).join("\n"), select: { kind: "schema", schema: fr.name } };
+      }
+      case "addEquation": {
+        const name = (action.name || "").trim() || freshName("ax", used);
+        const err = checkIdent(name, "공리", used);
+        if (err) return { error: err };
+        const l = (action.lhsText || "").trim();
+        const r = (action.rhsText || "").trim();
+        if (!l || !r) return { error: "공리의 양변이 필요합니다." };
+        return { text: insertAt([`axiom ${name} : ${l} = ${r}`]), select: { kind: "equation", schema: fr.name, name } };
+      }
+      case "updateEquation": {
+        const q = fr.equations.find((x) => x.name === action.name);
+        if (!q) return { error: `공리 \`${action.name}\`을(를) 찾을 수 없습니다.` };
+        const nn = (action.newName || q.name).trim();
+        if (nn !== q.name) {
+          used.delete(q.name);
+          const err = checkIdent(nn, "공리", used);
+          if (err) return { error: err };
+        }
+        lines[q.line - 1] = `axiom ${nn} : ${(action.lhsText ?? q.lhsText).trim()} = ${(action.rhsText ?? q.rhsText).trim()}`;
+        return { text: lines.join("\n"), select: { kind: "equation", schema: fr.name, name: nn } };
+      }
+      case "deleteEquation": {
+        const q = fr.equations.find((x) => x.name === action.name);
+        if (!q) return { error: `공리 \`${action.name}\`을(를) 찾을 수 없습니다.` };
+        return { text: deleteLines(lines, [q.line]).join("\n"), select: { kind: "schema", schema: fr.name } };
+      }
+      default:
+        return { error: "범주에서는 할 수 없는 편집입니다." };
+    }
+  }
+
+  /** General-category edits, or null when the action is a database-schema edit. */
+  function mutateGeneral(parsed, action) {
+    const lines = parsed.lines;
+    if (action.type === "addSchema" && action.kind === "category") {
+      const used = generalUsedNames(parsed);
+      const name = (action.name || "").trim() || freshName("C", used);
+      const err = checkIdent(name, "범주", used);
+      if (err) return { error: err };
+      used.add(name);
+      const a = freshName("A", used); used.add(a);
+      const b = freshName("B", used); used.add(b);
+      const f = freshName("f", used);
+      const body = [`category ${name}`, `object ${a}, ${b} : ${name}`, `morphism ${f} : ${a} -> ${b}`];
+      return { text: appendLines(lines, body), select: { kind: "schema", schema: name }, newSchema: name };
+    }
+    if (action.type === "addMapping") {
+      const s = parsed.frames.find((x) => x.name === action.source);
+      const t = parsed.frames.find((x) => x.name === action.target);
+      if (s?.kind === "category" && t?.kind === "category") {
+        const used = generalUsedNames(parsed);
+        const name = (action.name || "").trim() || freshName("F", used);
+        const err = checkIdent(name, "함자", used);
+        if (err) return { error: err };
+        const copy = lines.slice();
+        copy.splice(Math.max(s.lastLine || s.line, t.lastLine || t.line), 0, `functor ${name} : ${s.name} -> ${t.name}`);
+        return { text: copy.join("\n"), select: { kind: "mapping", mapping: name }, newMapping: name };
+      }
+      if ((s && s.kind !== "schema") || (t && t.kind !== "schema")) return { error: "함자는 두 범주 사이에, 매핑은 두 스키마 사이에만 만들 수 있습니다." };
+      return null;
+    }
+    if (action.type === "deleteMapping") {
+      const fn = parsed.functors.find((x) => x.name === action.name);
+      if (!fn) return null;
+      const drop = [fn.line];
+      for (const item of topLevelLines(lines)) {
+        const m = item.text.match(/^nat\s+\S+\s*:\s*(\S+)\s*(?:=>|⇒)\s*(\S+)$/);
+        if (m && (m[1] === fn.name || m[2] === fn.name)) drop.push(item.line);
+      }
+      return { text: deleteLines(lines, drop).join("\n"), select: null };
+    }
+    const fr = action.schema ? parsed.frames.find((x) => x.name === action.schema) : null;
+    if (!fr || fr.kind === "schema") return null;
+    return mutateCategory(parsed, fr, action);
+  }
+
   function mutate(text, action) {
     const parsed = parseSource(text);
     const lines = parsed.lines;
+    const general = mutateGeneral(parsed, action);
+    if (general) return general;
     const findSchema = (name) => parsed.schemas.find((s) => s.name === name);
     const findMapping = (name) => parsed.mappings.find((m) => m.name === name);
 
@@ -960,7 +1277,16 @@
     return placed;
   }
 
+  const KIND_WORDS = {
+    schema: { frame: "스키마", node: "대상(Entity)", arrow: "외래 키", eq: "경로 등식", addNode: "+ 대상", addEq: "= 등식", head: "schema" },
+    category: { frame: "범주", node: "대상", arrow: "사상", eq: "공리", addNode: "+ 대상", addEq: "= 공리", head: "category" },
+  };
+  const kindWords = (fr) => KIND_WORDS[fr?.kind || "schema"] || KIND_WORDS.schema;
+
   function entityBoxSize(ent, schema) {
+    if (schema.kind && schema.kind !== "schema") {
+      return { w: Math.max(64, Math.min(220, ent.length * 8.5 + 28)), h: 32, attrs: [] };
+    }
     const attrs = schema.attrs.filter((a) => a.src === ent);
     const titleW = Math.max(82, ent.length * 9 + 30);
     const attrW = attrs.reduce((m, a) => Math.max(m, (`${a.name} : ${a.type}`).length * 6.8 + 24), 0);
@@ -1003,7 +1329,7 @@
   }
 
   function buildScene(parsed, layoutState = {}) {
-    const schemas = parsed.schemas || [];
+    const schemas = parsed.frames || parsed.schemas || [];
     const n = schemas.length;
     const gap = 85;
     const frameW = n <= 1 ? 760 : Math.max(415, Math.min(460, (920 - gap * (n - 1)) / Math.min(n, 2)));
@@ -1044,7 +1370,7 @@
           schema: sc.name,
           box: { x: x - sz.w / 2 + 6, y: y - sz.h / 2 + 30 + ai * 16, w: sz.w - 12, h: 15 },
         }));
-        const addAttrBtn = { x: x - sz.w / 2 + 8, y: y + sz.h / 2 - 18, w: sz.w - 16, h: 14 };
+        const addAttrBtn = sc.kind && sc.kind !== "schema" ? null : { x: x - sz.w / 2 + 8, y: y + sz.h / 2 - 18, w: sz.w - 16, h: 14 };
         const ports = [
           { side: "top", x, y: y - sz.h / 2 },
           { side: "right", x: x + sz.w / 2, y },
@@ -1053,7 +1379,7 @@
         ];
         const node = {
           key: `${sc.name}.${ent}`, schema: sc.name, entity: ent, line: sc.entityLines[ent] || sc.line,
-          x, y, w: sz.w, h: sz.h, attrs, addAttrBtn, ports,
+          x, y, w: sz.w, h: sz.h, attrs, addAttrBtn, ports, kind: sc.kind || "schema", derived: Boolean(sc.derived?.has(ent)),
         };
         entityNodes.set(node.key, node);
       }
@@ -1149,6 +1475,17 @@
       }
     }
 
+    for (const fn of parsed.functors || []) {
+      const sFrame = sceneSchemas.find((x) => x.schema.name === fn.source)?.frame;
+      const tFrame = sceneSchemas.find((x) => x.schema.name === fn.target)?.frame;
+      if (!sFrame || !tFrame) continue;
+      const mx = (sFrame.x + sFrame.w / 2 + tFrame.x + tFrame.w / 2) / 2;
+      const k = mappingBadges.filter((b) => b.mapping.functor).length;
+      const my = Math.min(sFrame.y, tFrame.y) + 18 + 26 * k + (sFrame === tFrame ? sFrame.h - 60 : 0);
+      const label = `${fn.name} : ${fn.source} → ${fn.target}`;
+      const bw = Math.max(100, label.length * 7 + 18);
+      mappingBadges.push({ mapping: fn, box: { x: mx - bw / 2, y: my - 11, w: bw, h: 22 } });
+    }
     return { schemas: sceneSchemas, entityNodes, fkArrows, eqBadges, mappingArrows, mappingBadges };
   }
 
@@ -1176,7 +1513,7 @@
     }
     // 3. Entity +attr button, attr rows, and entity box
     for (const node of scene.entityNodes.values()) {
-      if (inBox(wx, wy, node.addAttrBtn, 1)) return { kind: "btn-add-attr", schema: node.schema, entity: node.entity, node };
+      if (node.addAttrBtn && inBox(wx, wy, node.addAttrBtn, 1)) return { kind: "btn-add-attr", schema: node.schema, entity: node.entity, node };
       for (const attr of node.attrs) {
         if (inBox(wx, wy, attr.box, 1)) return { kind: "attr", schema: node.schema, entity: node.entity, name: attr.name, attr, node };
       }
@@ -1297,9 +1634,22 @@
     }
 
     fitView() {
+      // Fit every frame (schemas, categories) into the view, never zooming in past 1.
       this.zoom = 1;
       this.panX = 0;
       this.panY = 0;
+      const frames = this.scene.schemas.map((x) => x.frame);
+      if (frames.length) {
+        const x0 = Math.min(...frames.map((f) => f.x)) - 20;
+        const y0 = Math.min(...frames.map((f) => f.y)) - 20;
+        const x1 = Math.max(...frames.map((f) => f.x + f.w)) + 20;
+        const y1 = Math.max(...frames.map((f) => f.y + f.h)) + 20;
+        const m = this._metrics();
+        this.zoom = Math.max(0.45, Math.min(1, (m.w / m.baseScale) / (x1 - x0), (m.h / m.baseScale) / (y1 - y0)));
+        const scale = m.baseScale * this.zoom;
+        this.panX = -(((x0 + x1) / 2) - 500) * scale;
+        this.panY = -(((y0 + y1) / 2) - 300) * scale;
+      }
       this.draw();
     }
 
@@ -1312,7 +1662,7 @@
       this.scene = buildScene(this.parsed, this.layoutState);
       if (this.selection) {
         const sel = this.selection;
-        const sc = this.parsed.schemas.find((s) => s.name === sel.schema);
+        const sc = this.parsed.frames.find((s) => s.name === sel.schema);
         if (sel.kind === "schema" && !sc) this.selection = null;
         else if (sel.kind === "entity" && (!sc || !sc.entities.includes(sel.entity))) this.selection = null;
         else if (sel.kind === "fk" && (!sc || !sc.fks.some((f) => f.name === sel.name))) this.selection = null;
@@ -1389,7 +1739,7 @@
         this.selection = null;
       } else if (hit.kind === "schema") {
         this.selection = { kind: "schema", schema: hit.schema };
-        const sc = this.parsed.schemas.find((s) => s.name === hit.schema);
+        const sc = this.parsed.frames.find((s) => s.name === hit.schema);
         if (sc) this.onLineFocus(sc.line);
       } else if (hit.kind === "entity" || hit.kind === "port") {
         this.selection = { kind: "entity", schema: hit.schema, entity: hit.entity };
@@ -1519,7 +1869,7 @@
     }
 
     startEqBuilder(schemaName, startEntity = null) {
-      const sc = this.parsed.schemas.find((s) => s.name === schemaName);
+      const sc = this.parsed.frames.find((s) => s.name === schemaName);
       if (!sc) return;
       this.tool = "eq";
       this.onToolChange("eq");
@@ -1559,7 +1909,7 @@
       const eb = this.eqBuilder;
       if (!eb || !eb.startEntity) return;
       eb.side = eb.side === "lhs" ? "rhs" : "lhs";
-      const sc = this.parsed.schemas.find((s) => s.name === eb.schema);
+      const sc = this.parsed.frames.find((s) => s.name === eb.schema);
       const activeList = eb[eb.side];
       let cur = eb.startEntity;
       if (sc) {
@@ -1580,7 +1930,7 @@
       if (!eb) return;
       const activeList = eb[eb.side];
       if (activeList.length) activeList.pop();
-      const sc = this.parsed.schemas.find((s) => s.name === eb.schema);
+      const sc = this.parsed.frames.find((s) => s.name === eb.schema);
       let cur = eb.startEntity;
       if (sc) {
         for (const name of activeList) {
@@ -1603,7 +1953,7 @@
       }
       const lhsText = buildPathExpr(eb.lhs, eb.startEntity);
       const rhsText = buildPathExpr(eb.rhs, eb.startEntity);
-      const sc = this.parsed.schemas.find((s) => s.name === eb.schema);
+      const sc = this.parsed.frames.find((s) => s.name === eb.schema);
       const check = validateEquation(sc, lhsText, rhsText);
       if (!check.valid) {
         this.showToast(check.error, true);
@@ -1628,8 +1978,8 @@
 
     startMapPathBuilder(mappingName, kind, key) {
       const mp = this.parsed.mappings.find((m) => m.name === mappingName);
-      const srcSc = mp && this.parsed.schemas.find((s) => s.name === mp.source);
-      const tgtSc = mp && this.parsed.schemas.find((s) => s.name === mp.target);
+      const srcSc = mp && this.parsed.frames.find((s) => s.name === mp.source);
+      const tgtSc = mp && this.parsed.frames.find((s) => s.name === mp.target);
       if (!mp || !srcSc || !tgtSc) return;
       const entMap = effectiveMappingEntities(mp, srcSc, tgtSc);
       const item = kind === "fk" ? srcSc.fks.find((f) => f.name === key) : srcSc.attrs.find((a) => a.name === key);
@@ -1679,7 +2029,7 @@
       const mb = this.mapPathBuilder;
       if (!mb || !mb.steps.length) return;
       mb.steps.pop();
-      const sc = this.parsed.schemas.find((s) => s.name === mb.targetSchema);
+      const sc = this.parsed.frames.find((s) => s.name === mb.targetSchema);
       let cur = mb.startEntity;
       if (sc) {
         for (const name of mb.steps) {
@@ -1793,19 +2143,20 @@
     editSelectionPopover() {
       const sel = this.selection;
       if (!sel) return;
-      const sc = sel.schema ? this.parsed.schemas.find((s) => s.name === sel.schema) : null;
+      const sc = sel.schema ? this.parsed.frames.find((s) => s.name === sel.schema) : null;
+      const words = kindWords(sc);
       if (sel.kind === "schema" && sc) {
         const f = this.scene.schemas.find((x) => x.schema.name === sc.name)?.frame || { x: 200, y: 120 };
-        this.openPopover(f.x + 80, f.y + 24, "스키마 이름 변경", [
-          { key: "name", label: "스키마 이름", value: sc.name },
+        this.openPopover(f.x + 80, f.y + 24, `${words.frame} 이름 변경`, [
+          { key: "name", label: `${words.frame} 이름`, value: sc.name },
         ], (vals) => {
           const ok = this.applyMutation({ type: "renameSchema", schema: sc.name, newName: vals.name });
           if (!ok) return "이름을 바꿀 수 없습니다.";
         });
       } else if (sel.kind === "entity" && sc) {
         const node = this.scene.entityNodes.get(`${sc.name}.${sel.entity}`);
-        this.openPopover(node?.x || 300, node?.y || 240, "대상(Entity) 이름 변경", [
-          { key: "name", label: "대상 이름", value: sel.entity },
+        this.openPopover(node?.x || 300, node?.y || 240, `${words.node} 이름 변경`, [
+          { key: "name", label: `${words.node} 이름`, value: sel.entity },
         ], (vals) => {
           const ok = this.applyMutation({ type: "renameEntity", schema: sc.name, entity: sel.entity, newName: vals.name });
           if (!ok) return "이름을 바꿀 수 없습니다.";
@@ -1814,11 +2165,12 @@
         const fk = sc.fks.find((f) => f.name === sel.name);
         const arr = this.scene.fkArrows.find((a) => a.schema === sc.name && a.fk.name === sel.name);
         if (!fk) return;
-        this.openPopover(arr?.cx || 350, arr?.cy || 260, "외래 키(사상) 편집", [
-          { key: "name", label: "외래 키 이름", value: fk.name },
-          { key: "src", label: "출발 대상", type: "select", options: sc.entities, value: fk.src },
-          { key: "dst", label: "도착 대상", type: "select", options: sc.entities, value: fk.dst },
-        ], (vals) => {
+        const fields = [
+          { key: "name", label: `${words.arrow} 이름`, value: fk.name },
+          { key: "src", label: "출발", type: "select", options: sc.entities, value: fk.src },
+          { key: "dst", label: "도착", type: "select", options: sc.entities, value: fk.dst },
+        ];
+        this.openPopover(arr?.cx || 350, arr?.cy || 260, `${words.arrow} 편집`, fields, (vals) => {
           const ok = this.applyMutation({
             type: "updateFk", schema: sc.name, name: fk.name, newName: vals.name, src: vals.src, dst: vals.dst,
           });
@@ -1841,7 +2193,7 @@
         const eq = sc.equations.find((e) => e.name === sel.name);
         const f = this.scene.schemas.find((x) => x.schema.name === sc.name)?.frame || { x: 300, y: 300, w: 300, h: 300 };
         if (!eq) return;
-        this.openPopover(f.x + f.w / 2, f.y + f.h - 40, "경로 등식 편집", [
+        this.openPopover(f.x + f.w / 2, f.y + f.h - 40, `${words.eq} 편집`, [
           { key: "name", label: "등식 이름", value: eq.name },
           { key: "lhs", label: "좌변 경로", value: eq.lhsText },
           { key: "rhs", label: "우변 경로", value: eq.rhsText },
@@ -1866,19 +2218,20 @@
     }
 
     promptAddFk(schemaName, src, dst, wx, wy) {
-      const sc = this.parsed.schemas.find((s) => s.name === schemaName);
+      const sc = this.parsed.frames.find((s) => s.name === schemaName);
       if (!sc) return;
-      const defName = freshName("fk", schemaUsedNames(sc));
-      this.openPopover(wx, wy, `새 외래 키 (${src} → ${dst})`, [
-        { key: "name", label: "외래 키 이름", value: defName },
-      ], (vals) => {
+      const words = kindWords(sc);
+      const base = { schema: "fk", category: "f" }[sc.kind || "schema"];
+      const used = sc.kind && sc.kind !== "schema" ? generalUsedNames(this.parsed) : schemaUsedNames(sc);
+      const fields = [{ key: "name", label: `${words.arrow} 이름`, value: freshName(base, used) }];
+      this.openPopover(wx, wy, `새 ${words.arrow} (${src} → ${dst})`, fields, (vals) => {
         const ok = this.applyMutation({ type: "addFk", schema: schemaName, src, dst, name: vals.name });
         if (!ok) return "외래 키를 추가할 수 없습니다.";
       });
     }
 
     promptAddAttr(schemaName, entity, wx, wy) {
-      const sc = this.parsed.schemas.find((s) => s.name === schemaName);
+      const sc = this.parsed.frames.find((s) => s.name === schemaName);
       if (!sc) return;
       const defName = freshName("attr", schemaUsedNames(sc));
       this.openPopover(wx, wy, `${entity}에 속성 추가`, [
@@ -1891,11 +2244,13 @@
     }
 
     promptAddEntity(schemaName, wx, wy) {
-      const sc = this.parsed.schemas.find((s) => s.name === schemaName);
+      const sc = this.parsed.frames.find((s) => s.name === schemaName);
       if (!sc) return;
-      const defName = freshName("Entity", schemaUsedNames(sc));
-      this.openPopover(wx, wy, `${schemaName}에 대상 추가`, [
-        { key: "name", label: "대상(Entity) 이름", value: defName },
+      const words = kindWords(sc);
+      const base = { schema: "Entity", category: "X" }[sc.kind || "schema"];
+      const defName = freshName(base, sc.kind && sc.kind !== "schema" ? generalUsedNames(this.parsed) : schemaUsedNames(sc));
+      this.openPopover(wx, wy, `${schemaName}에 ${words.node} 추가`, [
+        { key: "name", label: `${words.node} 이름`, value: defName },
       ], (vals) => {
         const res = this.applyMutation({ type: "addEntity", schema: schemaName, name: vals.name });
         if (!res) return "대상을 추가할 수 없습니다.";
@@ -1906,15 +2261,21 @@
     }
 
     promptAddSchema(wx, wy) {
-      const used = new Set(this.parsed.schemas.map((s) => s.name));
-      const defName = freshName("S", used);
-      this.openPopover(wx, wy, "새 스키마 범주 추가", [
-        { key: "name", label: "스키마 이름", value: defName },
-        { key: "entity", label: "첫 대상(Entity)", value: "Entity1" },
+      const used = new Set(this.parsed.frames.map((s) => s.name));
+      const KINDS = { "DB 스키마": "schema", "일반 범주": "category" };
+      const preset = this.nextFrameKind || "schema";
+      this.nextFrameKind = null;
+      const label = Object.keys(KINDS).find((k) => KINDS[k] === preset);
+      const defName = freshName({ schema: "S", category: "C" }[preset], new Set([...used, ...generalUsedNames(this.parsed)]));
+      this.openPopover(wx, wy, "새 범주 추가", [
+        { key: "kind", label: "종류", type: "select", options: Object.keys(KINDS), value: label },
+        { key: "name", label: "이름", value: defName },
+        { key: "entity", label: "첫 대상 (DB 스키마일 때)", value: "Entity1" },
       ], (vals) => {
-        const res = this.applyMutation({ type: "addSchema", name: vals.name, entity: vals.entity });
+        const kind = KINDS[vals.kind] || "schema";
+        const res = this.applyMutation({ type: "addSchema", kind, name: vals.name, entity: vals.entity });
         if (!res) return "스키마를 추가할 수 없습니다.";
-        if (this.parsed.schemas.length > 1) {
+        if (this.parsed.frames.length > 1) {
           this.layoutState.frames[res.newSchema] = { x: wx - 160, y: wy - 40, w: 360, h: 420 };
           this._saveLayout();
           this.rebuild();
@@ -2181,7 +2542,7 @@
         }
         if (k === "e" || k === "E") {
           e.preventDefault();
-          const scName = this.selection?.schema || this.parsed.schemas[0]?.name;
+          const scName = this.selection?.schema || this.parsed.frames[0]?.name;
           if (scName) {
             const f = this.scene.schemas.find((s) => s.schema.name === scName)?.frame || { x: 400, y: 260, w: 0, h: 0 };
             this.promptAddEntity(scName, f.x + f.w / 2, f.y + f.h / 2);
@@ -2213,15 +2574,15 @@
         }
         if (k === "q" || k === "Q") {
           e.preventDefault();
-          const scName = this.selection?.schema || this.parsed.schemas[0]?.name;
+          const scName = this.selection?.schema || this.parsed.frames[0]?.name;
           if (scName) this.startEqBuilder(scName, this.selection?.entity || null);
           return;
         }
         if (k === "m" || k === "M") {
           e.preventDefault();
-          if (this.parsed.schemas.length >= 2) {
-            const s1 = this.parsed.schemas[0].name;
-            const s2 = this.parsed.schemas[1].name;
+          if (this.parsed.frames.length >= 2) {
+            const s1 = this.parsed.frames[0].name;
+            const s2 = this.parsed.frames[1].name;
             this.applyMutation({ type: "addMapping", source: s1, target: s2 });
           } else {
             this.onOpenMigrate();
@@ -2243,7 +2604,7 @@
           if (k === "Backspace") { e.preventDefault(); this.eqStepBack(); return; }
           if (k === "Enter") {
             if (this.selection?.kind === "fk" && this.selection.schema === this.eqBuilder.schema) {
-              const sc = this.parsed.schemas.find((s) => s.name === this.selection.schema);
+              const sc = this.parsed.frames.find((s) => s.name === this.selection.schema);
               const fk = sc?.fks.find((f) => f.name === this.selection.name);
               if (fk) { e.preventDefault(); this.eqAppendArrow({ kind: "fk", name: fk.name, src: fk.src, dst: fk.dst }); return; }
             }
@@ -2297,7 +2658,7 @@
 
     _cycleSelection(dir) {
       const items = [];
-      for (const sc of this.parsed.schemas) {
+      for (const sc of this.parsed.frames) {
         for (const ent of sc.entities) items.push({ kind: "entity", schema: sc.name, entity: ent });
         for (const fk of sc.fks) items.push({ kind: "fk", schema: sc.name, name: fk.name });
         for (const eq of sc.equations) items.push({ kind: "equation", schema: sc.name, name: eq.name });
@@ -2390,9 +2751,9 @@
         ctx.font = "700 15px system-ui, sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(`schema ${schema.name}`, frame.x + 14, frame.y + 18);
+        ctx.fillText(`${kindWords(schema).head} ${schema.name}`, frame.x + 14, frame.y + 18);
 
-        for (const [btn, lbl] of [[frame.addEntityBtn, "+ 대상"], [frame.addEqBtn, "= 등식"]]) {
+        for (const [btn, lbl] of [[frame.addEntityBtn, kindWords(schema).addNode], [frame.addEqBtn, kindWords(schema).addEq]]) {
           ctx.fillStyle = pal.cardFill;
           ctx.strokeStyle = pal.frameBorder;
           ctx.beginPath();
@@ -2410,7 +2771,7 @@
       // 2. Active equation arrow highlights
       const eqRefs = new Set();
       if (this.selection?.kind === "equation") {
-        const sc = this.parsed.schemas.find((s) => s.name === this.selection.schema);
+        const sc = this.parsed.frames.find((s) => s.name === this.selection.schema);
         const eq = sc?.equations.find((e) => e.name === this.selection.name);
         if (eq) for (const step of [...eq.lhs, ...eq.rhs]) eqRefs.add(`${sc.name}.${step}`);
       }
@@ -2418,7 +2779,7 @@
       let activeComposeSchema = null;
       if (this.eqBuilder) {
         activeComposeSchema = this.eqBuilder.schema;
-        const sc = this.parsed.schemas.find((s) => s.name === this.eqBuilder.schema);
+        const sc = this.parsed.frames.find((s) => s.name === this.eqBuilder.schema);
         if (sc) {
           if (!this.eqBuilder.startEntity) {
             for (const f of sc.fks) composableSet.add(f.name);
@@ -2428,7 +2789,7 @@
         }
       } else if (this.mapPathBuilder) {
         activeComposeSchema = this.mapPathBuilder.targetSchema;
-        const sc = this.parsed.schemas.find((s) => s.name === this.mapPathBuilder.targetSchema);
+        const sc = this.parsed.frames.find((s) => s.name === this.mapPathBuilder.targetSchema);
         if (sc) {
           for (const c of composableArrows(sc, this.mapPathBuilder.curEntity, { allowAttr: this.mapPathBuilder.kind === "attr" })) {
             composableSet.add(c.name);
@@ -2541,24 +2902,28 @@
         ctx.fillStyle = pal.cardFill;
         ctx.strokeStyle = isSel ? pal.accent : isHover ? pal.hot : pal.cardBorder;
         ctx.lineWidth = isSel ? 2.4 : 1.4;
+        if (node.derived) ctx.setLineDash([4, 3]);
         ctx.beginPath();
-        ctx.roundRect(x0, y0, node.w, node.h, 10);
+        ctx.roundRect(x0, y0, node.w, node.h, node.kind === "schema" ? 10 : 16);
         ctx.fill();
         ctx.stroke();
+        ctx.setLineDash([]);
 
         // Entity title bar
-        ctx.fillStyle = pal.ink;
-        ctx.font = "700 13px system-ui, sans-serif";
+        ctx.fillStyle = node.derived ? pal.muted : pal.ink;
+        ctx.font = `${node.derived ? "italic 600" : "700"} 13px system-ui, sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(node.entity, node.x, y0 + 16);
+        ctx.fillText(node.entity, node.x, node.kind === "schema" ? y0 + 16 : node.y + 0.5);
 
-        ctx.strokeStyle = pal.frameBorder;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x0 + 6, y0 + 28);
-        ctx.lineTo(x0 + node.w - 6, y0 + 28);
-        ctx.stroke();
+        if (node.kind === "schema") {
+          ctx.strokeStyle = pal.frameBorder;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x0 + 6, y0 + 28);
+          ctx.lineTo(x0 + node.w - 6, y0 + 28);
+          ctx.stroke();
+        }
 
         // Attribute rows
         for (const attr of node.attrs) {
@@ -2576,11 +2941,13 @@
           ctx.fillText(`${attr.name} : ${attr.type}`, attr.box.x + 4, attr.box.y + attr.box.h / 2);
         }
 
-        // +속성 pill
-        ctx.fillStyle = pal.muted;
-        ctx.font = "600 10.5px system-ui, sans-serif";
-        ctx.textAlign = "center";
-        ctx.fillText("+ 속성", node.x, node.addAttrBtn.y + node.addAttrBtn.h / 2);
+        // +속성 pill (database schemas only)
+        if (node.addAttrBtn) {
+          ctx.fillStyle = pal.muted;
+          ctx.font = "600 10.5px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("+ 속성", node.x, node.addAttrBtn.y + node.addAttrBtn.h / 2);
+        }
 
         // Connection ports when hovered, selected, or in connect mode
         if (isSel || isHover || this.dragState?.mode === "connect" || this.tool === "fk") {
