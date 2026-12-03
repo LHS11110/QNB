@@ -153,11 +153,11 @@ instance I : Emp in hr
 
 ## 범주론 기반 멀티-에이전트 오케스트레이션 (Google Gemini API)
 
-스튜디오의 **⊗ 에이전트** 탭에서 Traced Symmetric Monoidal Wiring Diagram / Agentic Operad 기반의 멀티-에이전트 파이프라인을 2차원 배선 도식으로 설계·정적 검증·실행할 수 있습니다 (`qnb/catagents.py`, `qnb/static/agentview.js`).
+Traced Symmetric Monoidal Wiring Diagram / Agentic Operad 기반의 멀티-에이전트 파이프라인을 `/api/agents/*` API와 MCP 도구 `qnb_compile_agent_workflow`로 정적 검증·실행할 수 있습니다 (`qnb/catagents.py`). IDE 오른쪽 패널의 편집 화면은 제거되었습니다.
 
 - **범주론적 조합자**: `Compose`($g \circ f$), `Parallel`($f \otimes g$, `ThreadPoolExecutor` 병렬 실행), `Coproduct`($[f_1, \dots, f_k]$ 조건 분기), `Pullback`($f \times_H g$ 파이버 합의 게이트 및 중재자), `Trace`($\mathrm{Tr}^U$ 유한 피드백 루프), `Lens`(Get-Put / Put-Get / Put-Put 법칙을 정적 검증하는 상태 투영).
 - **Polynomial 도구 ($\mathbf{Poly}$) 및 형식 검증기**: Google 공식 `google-genai` SDK를 사용하며, Gemini API의 도구 호출과 JSON Schema 구조화 출력(`response_json_schema`)을 2단계(Phase 1 도구 루프 → Phase 2 공역 JSON 투영)로 안전하게 결합합니다. QNB의 `.cat` 검증기(`cat_verify`), CatDB 조회(`catdb_inspect` / `catdb_migrate_preview`), Z3 분기 분석(`z3_analyze`), 워크스페이스 읽기(`workspace_read`)를 도구 또는 결정론적 게이트로 연결할 수 있습니다.
-- **API 키 & 모델 설정**: `POST /api/agents/config`에 계정별 Gemini API 키를 암호화 저장하거나 환경변수(`GEMINI_API_KEY` / `GOOGLE_API_KEY`)를 사용하며, 키 없이도 `⚡ 시뮬레이션`(Dry-Run)으로 피드백 루프와 배선 동작을 테스트할 수 있습니다.
+- **API 키 & 모델 설정**: `POST /api/agents/config`에 계정별 Gemini API 키를 암호화 저장하거나 환경변수(`GEMINI_API_KEY` / `GOOGLE_API_KEY`)를 사용하며, 키 없이도 Dry-Run 시뮬레이션으로 피드백 루프와 배선 동작을 테스트할 수 있습니다.
 
 ## MCP 연결 (Codex · Claude Code 등 CLI 에이전트)
 
