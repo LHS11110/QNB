@@ -1,10 +1,12 @@
 # QNB 데이터베이스: RDS 연결, 테이블 구조, 주요 SQL
 
-QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운영 환경은 PostgreSQL(Aurora `frelog` 클러스터)을 쓰고, MySQL로 바꿀 준비가 되어 있습니다.
+QNB는 앱 데이터와 범주형 DB를 모두 MySQL에 저장합니다. 운영 환경은 AWS Aurora MySQL `qed-notebook` 클러스터(MySQL 8.0.42)를 씁니다.
 
-- 앱 데이터: 계정, 세션, 채팅, 일정, 정리, 공동 편집 등.
-- 범주형 DB(`.cat` 파일이 만드는 계정별 테이블)도 같은 쪽에 둡니다. `QNB_PERSISTENCE=mysql`이면 둘 다 MySQL, 아니면 둘 다 PostgreSQL입니다. MySQL 구현은 `qnb/catdb_mysql.py`, PostgreSQL 구현은 `qnb/catdb_store.py`입니다.
-- **RDS MySQL 준비 상태:** Aurora MySQL `qed-notebook`(MySQL 8.0.42)에 데이터베이스 `qnb`와 사용자 `qnb`, `qnb_catalog`를 만들었습니다. 2026-12-03 13:49(UTC)에 운영 서비스를 이 클러스터로 전환했습니다(`.env`의 `QNB_PERSISTENCE=mysql`). 이때 RDS PostgreSQL의 앱 데이터(시작 시 정리 후 266행)와 범주형 인스턴스 5개(계정 2개)가 자동으로 옮겨졌습니다. RDS PostgreSQL은 되돌릴 때를 위해 그대로 두었습니다.
+- **앱 데이터:** 계정, 세션, 채팅, 일정, 정리, 공동 편집 등. 데이터베이스 `qnb`, 사용자 `qnb`.
+- **범주형 DB:** `.cat` 파일이 만드는 계정별 테이블. 데이터베이스 `qnb_<계정>_<이름>`, 사용자 `qnb_catalog`. 구현은 `qnb/catdb_mysql.py`입니다.
+- **PostgreSQL에서 옮긴 기록**
+  - 2026-12-03 13:49(UTC)에 RDS PostgreSQL(`frelog` 클러스터)에서 MySQL로 옮겼습니다. 앱 데이터는 시작할 때 정리한 뒤 266행, 범주형 인스턴스는 5개(계정 2개)였습니다.
+  - 같은 날 PostgreSQL 지원 코드를 제거했습니다. 옮기기 전 PostgreSQL 데이터는 `pg_dump` 백업으로 서버의 `~/backups/qnb-rds-postgres-2026-12-03/`에 남아 있습니다(`qnb.dump`, `qnb_catalog.dump`).
 
 ## 저장 구조
 
@@ -12,14 +14,14 @@ QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운�
 요청 처리 ──SQL──▶ 인메모리 SQLite (tmpfs, QNB_DATABASE)
                     │ 트리거가 바뀐 행을 _qnb_changes에 기록
                     ▼ 0.5초마다 (QNB_FLUSH_INTERVAL)
-               앱 DB 미러: MySQL 또는 PostgreSQL (클라우드 RDS 또는 로컬 컨테이너)
+               앱 DB 미러: MySQL (클라우드 RDS 또는 로컬 mysql 컨테이너)
 ```
 
 - **읽고 쓰는 곳:** 앱은 모든 SQL을 메모리의 SQLite에 실행합니다(`qnb/store.py`의 `store.database()`).
 - **영구 저장:** 바뀐 행은 0.5초 간격으로 RDS의 같은 이름 테이블에 upsert/delete 합니다(`qnb/memdb.py`의 write-behind).
 - **컨테이너가 새로 시작할 때:** RDS에서 테이블, 행, 인덱스, 트리거를 메모리로 다시 채웁니다(hydrate).
 - **어느 DB를 쓸지:** 클라우드(RDS)와 로컬 중 한쪽만 씁니다. 시작할 때 RDS가 설정되어 있고 연결되면 RDS를, 아니면 로컬을 씁니다(`qnb/dbbackend.py`).
-- **SQL 방언:** PostgreSQL과 MySQL의 차이는 `qnb/appdb.py`의 `PostgresDialect`와 `MySQLDialect`에 모여 있습니다.
+- **MySQL 접근 코드:** 미러에 쓰는 SQL은 `qnb/appdb.py`의 `MySQLDialect`에 모여 있습니다.
 
 ## 1. AWS RDS 연결: 소스 코드와 설정
 
@@ -27,12 +29,10 @@ QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운�
 
 | 변수 | 의미 |
 |---|---|
-| `QNB_PERSISTENCE` | `postgres`(기본) 또는 `mysql`: 앱 DB 종류 |
-| `QNB_CLOUD_MYSQL_URL` | RDS MySQL 연결 URL (`mysql`일 때) |
-| `QNB_CLOUD_POSTGRES_DSN` | RDS PostgreSQL DSN (`postgres`일 때, 그리고 MySQL로 옮길 때 원본) |
-| `QNB_CLOUD_CATDB_URL` | 범주형 DB의 RDS MySQL 연결 URL (`mysql`일 때). 데이터베이스 이름 없이 씁니다 |
-| `QNB_CLOUD_CATDB_DSN` | 범주형 DB의 RDS PostgreSQL DSN (`postgres`일 때, 그리고 MySQL로 옮길 때 원본) |
-| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL`, `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 컨테이너(Unix 소켓). 기본값이 있습니다 |
+| `QNB_PERSISTENCE` | `mysql`. `compose.yaml`이 정합니다. 비우면 영구 저장 없이 메모리만 씁니다(테스트용) |
+| `QNB_CLOUD_MYSQL_URL` | 앱 DB의 RDS MySQL 연결 URL |
+| `QNB_CLOUD_CATDB_URL` | 범주형 DB의 RDS MySQL 연결 URL. 데이터베이스 이름 없이 씁니다 |
+| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL` | 로컬 `mysql` 컨테이너(Unix 소켓). 기본값이 있습니다 |
 
 클라우드의 앱 DB와 범주형 DB는 함께 설정하거나 함께 비웁니다. 관계형 DB는 한쪽에만 두기 때문입니다.
 
@@ -42,29 +42,29 @@ MySQL URL 형식은 다음과 같습니다. 비밀번호의 특수문자는 URL 
 mysql://qnb:<password>@<cluster>.cluster-xxxx.ap-northeast-2.rds.amazonaws.com:3306/qnb?ssl_ca=/etc/ssl/rds/global-bundle.pem
 ```
 
-- **TLS:** `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 읽기 전용으로 마운트됩니다. `ssl_ca`가 있으면 인증서 체인과 호스트 이름을 모두 검증합니다. PostgreSQL의 `sslmode=verify-full`과 같은 수준입니다.
+- **TLS:** `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 읽기 전용으로 마운트됩니다. `ssl_ca`가 있으면 인증서 체인과 호스트 이름을 모두 검증합니다.
 - **네트워크:** 웹 컨테이너는 Compose의 `rds` 네트워크로 외부 RDS에 나갑니다.
 
 ### 연결 코드 (`qnb/appdb.py`)
 
 ```python
-def parse_mysql_url(url):
+def parse_mysql_url(url, default_database="qnb"):
     parts = urlsplit(url)                       # mysql://user:pass@host:port/db?ssl_ca=…
     query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
     args = {"host": parts.hostname or "localhost", "port": parts.port or 3306,
             "user": unquote(parts.username or ""), "password": unquote(parts.password or ""),
-            "database": unquote(parts.path.lstrip("/")) or "qnb", "charset": "utf8mb4"}
+            "database": unquote(parts.path.lstrip("/")) or default_database, "charset": "utf8mb4"}
     if query.get("unix_socket"):
         args["unix_socket"] = query["unix_socket"]
-    if query.get("ssl_ca"):                     # verify-full과 같은 수준의 검증
-        args["ssl"] = {"ca": query["ssl_ca"]}
+    if query.get("ssl_ca"):                     # 인증서 체인과 호스트 이름 검증
+        args["ssl_ca"] = query["ssl_ca"]
         args["ssl_verify_cert"] = True
         args["ssl_verify_identity"] = query.get("ssl_verify_identity", "true") != "false"
     return args
 
-class MySQLDialect(PostgresDialect):
-    def connect(self, dsn, timeout=5):
-        conn = pymysql.connect(**parse_mysql_url(dsn), connect_timeout=timeout,
+class MySQLDialect:
+    def connect(self, dsn, timeout=5, default_database="qnb"):
+        conn = pymysql.connect(**parse_mysql_url(dsn, default_database), connect_timeout=timeout,
                                read_timeout=60, write_timeout=60, autocommit=True)
         with conn.cursor() as cursor:           # 값을 잘라 내거나 바꾸지 않도록 엄격 모드
             cursor.execute("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,ONLY_FULL_GROUP_BY'")
@@ -74,24 +74,19 @@ class MySQLDialect(PostgresDialect):
 클라우드와 로컬 중 어느 쪽을 쓸지는 `qnb/dbbackend.py`가 정합니다.
 
 - `cloud_backend()`는 환경 변수에서 RDS 연결 정보를 만듭니다.
+- 범주형 DB는 `qnb/catdb_mysql.py`의 `connect()`가 같은 `parse_mysql_url`로 접속합니다. 데이터베이스 없이 접속한 뒤 `qnb_<n>_<db>`를 이름으로 지정합니다. 이 연결에는 `max_execution_time=15000`(15초)을 겁니다.
 - `select()`는 양쪽에 연결해 보고 `backend_meta`의 `epoch`를 비교해 최신 데이터가 있는 쪽을 고릅니다.
 
-### RDS MySQL 준비와 전환 절차
+### 새 RDS MySQL 준비 절차
 
 1. **인스턴스 만들기:** RDS MySQL 8.0.19 이상 또는 Aurora MySQL 3.x를 만들고, 보안 그룹에서 이 호스트의 3306 접근을 허용합니다.
 2. **DB와 사용자 만들기:** 마스터 사용자로 [`deploy/rds/init-mysql.sql`](../deploy/rds/init-mysql.sql)을 실행합니다(실행 명령은 파일 머리말에 있습니다).
    - `qnb` 데이터베이스를 `utf8mb4_bin`으로 만듭니다.
-   - SSL 필수인 `qnb` 사용자를 만들고, `qnb.*`에만 권한을 줍니다.
-3. **설정:** `.env`에 `QNB_PERSISTENCE=mysql`, `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 넣습니다. PostgreSQL DSN은 데이터를 옮겨 올 원본이므로 그대로 둡니다.
-4. **재시작:** `docker compose up -d --build web`. 첫 시작 때 MySQL이 비어 있으면 앱 데이터를 PostgreSQL에서 MySQL로 자동으로 옮깁니다(`memdb.bootstrap`).
-   - 원본은 같은 쪽의 PostgreSQL입니다. 클라우드 PostgreSQL에 연결되면 거기서, 아니면 로컬에서 가져옵니다.
-   - 가장 최신 데이터가 있는 클라우드 PostgreSQL에 연결할 수 없으면, 옛 데이터로 옮기지 않고 기다립니다.
-   - 범주형 DB도 이어서 옮깁니다(`memdb.migrate_categorical`). 끝나면 앱 데이터의 `app_secrets`에 표시를 남겨 한 번만 실행합니다. 그래서 나중에 지운 범주형 DB가 PostgreSQL에서 되살아나지 않습니다.
-   - PostgreSQL은 건드리지 않습니다.
-   - 2026-12-03에 운영 데이터로 미리 해 보았습니다. 앱 데이터 285행과 범주형 인스턴스 5개가 MySQL에서 그대로 읽혔고, 확인 후 MySQL은 다시 비웠습니다.
-5. **되돌리기:** `QNB_PERSISTENCE=postgres`로 바꾸면 PostgreSQL로 돌아갑니다. 단, MySQL에서 바뀐 내용은 PostgreSQL로 옮겨지지 않습니다.
+   - SSL을 필수로 하는 사용자 `qnb`, `qnb_catalog`를 만들고 권한을 줍니다(아래 표).
+3. **설정:** `.env`에 `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 넣습니다.
+4. **시작:** `docker compose up -d --build web`. 앱이 시작할 때 미러 테이블을 만듭니다(`memdb.ensure_mirror`). 로컬 MySQL에 더 최신 데이터가 있으면 먼저 RDS로 복사합니다(`dbbackend.copy_backend`).
 
-RDS 없이 MySQL을 쓰려면 `docker compose --profile mysql up -d`로 로컬 `mysql` 컨테이너(8.4)를 함께 띄웁니다. 이 컨테이너는 네트워크 없이 Unix 소켓으로만 접근할 수 있습니다. 범주형 DB 사용자는 처음 시작할 때 `deploy/mysql/init-local.sh`가 만듭니다.
+로컬 `mysql` 컨테이너(8.4)는 RDS가 없거나 연결되지 않을 때 쓰입니다. 이 컨테이너는 네트워크 없이 Unix 소켓으로만 접근할 수 있습니다. 범주형 DB 사용자는 처음 시작할 때 `deploy/mysql/init-local.sh`가 만듭니다.
 
 ### RDS MySQL의 사용자와 권한
 
@@ -108,7 +103,7 @@ RDS 없이 MySQL을 쓰려면 `docker compose --profile mysql up -d`로 로컬 `
 
 ### 미러 테이블
 
-MySQL에서는 연결한 데이터베이스(`qnb`)에, PostgreSQL에서는 `qnb_store` 스키마에 다음 테이블이 있습니다.
+연결한 데이터베이스(`qnb`)에 다음 테이블이 있습니다.
 
 | 테이블 | 내용 |
 |---|---|
@@ -118,15 +113,15 @@ MySQL에서는 연결한 데이터베이스(`qnb`)에, PostgreSQL에서는 `qnb_
 
 SQLite 열 타입은 다음과 같이 바뀝니다.
 
-| SQLite | MySQL | PostgreSQL |
-|---|---|---|
-| `INTEGER` | `BIGINT` | `BIGINT` |
-| `TEXT` | `LONGTEXT` | `TEXT` |
-| `REAL` | `DOUBLE` | `DOUBLE PRECISION` |
-| `BLOB` / 타입 없음 | `LONGBLOB` | `BYTEA` |
-| 그 밖 | `DECIMAL(65,30)` | `NUMERIC` |
+| SQLite | MySQL |
+|---|---|
+| `INTEGER` | `BIGINT` |
+| `TEXT` | `LONGTEXT` |
+| `REAL` | `DOUBLE` |
+| `BLOB` / 타입 없음 | `LONGBLOB` |
+| 그 밖 | `DECIMAL(65,30)` |
 
-- **테이블 옵션 (MySQL):** `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`. 이모지까지 저장되고, SQLite처럼 대소문자를 구분해 비교합니다.
+- **테이블 옵션:** `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`. 이모지까지 저장되고, SQLite처럼 대소문자를 구분해 비교합니다.
 - **제약 조건:** 미러에는 기본 키만 있습니다. 외래 키, `UNIQUE`, `CHECK`는 메모리의 SQLite가 검사합니다. 미러로 다시 채울 때 원래 DDL로 되살아납니다.
 - **새 열:** 코드가 SQLite에 열을 추가하면, 다음 시작 때 `ensure_mirror`가 미러에도 같은 열을 추가합니다.
 
@@ -229,7 +224,7 @@ erDiagram
 
 ### 범주형 DB 테이블 (MySQL, `qnb/catdb_mysql.py`)
 
-`.cat` 파일에서 `database hr`를 선언하고 `instance I : Emp in hr`로 저장하면, 계정 `<n>`마다 MySQL 데이터베이스 `qnb_<n>_hr`가 생깁니다(PostgreSQL에서는 같은 이름의 스키마). 그 안의 구성은 다음과 같습니다.
+`.cat` 파일에서 `database hr`를 선언하고 `instance I : Emp in hr`로 저장하면, 계정 `<n>`마다 MySQL 데이터베이스 `qnb_<n>_hr`가 생깁니다. 그 안의 구성은 다음과 같습니다.
 
 | 객체 | 구조 |
 |---|---|
@@ -362,15 +357,6 @@ ON DUPLICATE KEY UPDATE epoch = new.epoch, superseded = new.superseded, updated_
 SELECT epoch, superseded FROM `backend_meta` WHERE id = 1;
 ```
 
-PostgreSQL에서는 같은 일을 다음과 같이 합니다.
-
-| MySQL | PostgreSQL |
-|---|---|
-| `GET_LOCK` | `pg_advisory_xact_lock(n)` |
-| `INSERT … AS new ON DUPLICATE KEY UPDATE` | `INSERT … ON CONFLICT (_rowid) DO UPDATE SET c = excluded.c` |
-| `DELETE … WHERE _rowid IN (…)` | `DELETE … WHERE _rowid = ANY(%s)` |
-| 버퍼 없는 커서 | 서버 측 커서 |
-
 ### 범주형 DB에 실행하는 SQL (MySQL, `qnb/catdb_mysql.py`)
 
 `instance … in <db>` 하나를 저장할 때 실행하는 SQL입니다. MySQL은 `CREATE`·`DROP`·`RENAME` 같은 DDL을 실행하면 바로 커밋하므로, 한 실행 전체를 트랜잭션 하나로 묶을 수 없습니다. 그래서 다음 순서를 따르고, 중간에 실패하면 지금까지 한 단계를 거꾸로 되돌립니다.
@@ -394,10 +380,10 @@ CREATE TABLE `qnb_7_hr`.`I.Employee` (id VARCHAR(512) PRIMARY KEY, `manager` VAR
     CONSTRAINT `qnbfk_…` FOREIGN KEY (`worksIn`) REFERENCES `qnb_7_hr`.`I.Department` (id))
     ENGINE=InnoDB COMMENT='QNB categorical instance I : Emp, entity Employee';
 INSERT INTO `qnb_7_hr`.`I.Employee` (`id`, `manager`, `worksIn`, `name`, `salary`) VALUES (%s, %s, %s, %s, %s);  -- 500행씩
--- PostgreSQL이라면 커밋할 때 검사하는 지연 외래 키를 직접 확인
+-- 넣는 동안 꺼 두었던 외래 키를 쿼리로 확인 (대상 행이 없는 참조 찾기)
 SELECT c.id, c.`worksIn` FROM `qnb_7_hr`.`I.Employee` c LEFT JOIN `qnb_7_hr`.`I.Department` p ON p.id = c.`worksIn`
 WHERE p.id IS NULL LIMIT 1;
--- 경로 등식 뷰 (NOT (a <=> b)는 PostgreSQL의 a IS DISTINCT FROM b)
+-- 경로 등식 뷰 (NOT (a <=> b): NULL까지 고려한 "다르다")
 CREATE VIEW `qnb_7_hr`.`I$violations` AS
 SELECT CAST('bossDept' AS CHAR) AS equation, CAST('Employee' AS CHAR) AS entity, t0.id AS row_id,
        CAST((`t2`.id) AS CHAR) AS lhs, CAST((`t3`.id) AS CHAR) AS rhs

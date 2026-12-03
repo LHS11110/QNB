@@ -17,40 +17,29 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 | `QNB_VM_ID_BASE`, `QNB_VM_ID_COUNT` | 계정에 할당할 전용 VM ID 범위 |
 | `QNB_VM_DISK_GIB` | VM 최소 디스크 크기. Lean이 포함된 게스트 기본값은 12 GiB |
 | `QNB_SECURE_COOKIE` | HTTPS 프록시 뒤에서 실행할 때 `1` 설정 |
-| `QNB_CLOUD_POSTGRES_DSN`, `QNB_CLOUD_CATDB_DSN` | 클라우드(RDS)의 앱 DB와 범주형 DB 연결 문자열. 둘 다 설정하거나 둘 다 비웁니다 |
-| `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 PostgreSQL. 기본값은 Compose `postgres`, `catdb` 서비스의 Unix 소켓 |
+| `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL` | 클라우드(RDS MySQL)의 앱 DB와 범주형 DB 연결 URL. 둘 다 설정하거나 둘 다 비웁니다 |
+| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL` | 로컬 MySQL. 기본값은 Compose `mysql` 서비스의 Unix 소켓 |
 | `QNB_FLUSH_INTERVAL` | 메모리 DB의 변경을 앱 DB에 쓰는 간격(초). 기본값 0.5 |
-| `QNB_PERSISTENCE` | 앱 DB 종류: `postgres`(기본) 또는 `mysql` |
-| `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL` | `mysql`일 때 RDS MySQL의 앱 DB와 범주형 DB 연결 URL. 함께 설정합니다 |
-| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL` | `mysql`일 때 로컬 MySQL. 기본값은 Compose `mysql` 서비스의 Unix 소켓 |
 | `QNB_DB_ALLOW_STALE` | `1`이면 최신 데이터가 있는 클라우드에 연결할 수 없어도 로컬로 시작합니다 |
 | `QNB_DB_RESOLVE` | 양쪽 데이터의 선후를 알 수 없을 때 `local`(로컬→클라우드 복사) 또는 `cloud`(클라우드 유지)로 결정합니다 |
 
 ## 데이터 저장 구조
 
-관계형 데이터(계정, 세션, 채팅, 일정, 정리 원본, Lean 복원 아카이브)는 웹 컨테이너의 tmpfs에 있는 **인메모리 SQLite**에서 읽고 씁니다. 모든 변경은 트리거로 기록되어 약 0.5초마다 PostgreSQL의 `qnb_store` 스키마에 쓰이고(write-behind), 컨테이너가 새로 시작하면 PostgreSQL에서 메모리를 다시 채웁니다. 정상 종료 시에는 남은 변경을 모두 쓴 뒤 종료합니다. 컨테이너 전체가 비정상 종료되면 마지막 쓰기 간격 안의 변경은 잃을 수 있습니다.
+관계형 데이터(계정, 세션, 채팅, 일정, 정리 원본, Lean 복원 아카이브)는 웹 컨테이너의 tmpfs에 있는 **인메모리 SQLite**에서 읽고 씁니다. 모든 변경은 트리거로 기록되어 약 0.5초마다 MySQL의 `qnb` 데이터베이스에 쓰이고(write-behind), 컨테이너가 새로 시작하면 MySQL에서 메모리를 다시 채웁니다. 정상 종료 시에는 남은 변경을 모두 쓴 뒤 종료합니다. 컨테이너 전체가 비정상 종료되면 마지막 쓰기 간격 안의 변경은 잃을 수 있습니다.
 
-관계형 DB는 **한쪽에만** 둡니다. 시작할 때 클라우드(RDS)가 설정되어 있고 연결되면 앱 DB와 범주형 DB 모두 클라우드를, 아니면 모두 로컬 PostgreSQL을 사용합니다. 각 쪽의 `qnb_store.backend_meta`가 어느 쪽에 최신 데이터가 있는지 기록합니다.
+관계형 DB는 **한쪽에만** 둡니다. 시작할 때 클라우드(RDS)가 설정되어 있고 연결되면 앱 DB와 범주형 DB 모두 클라우드를, 아니면 모두 로컬 MySQL(Compose의 `mysql` 서비스)을 사용합니다. 각 쪽의 `backend_meta` 테이블이 어느 쪽에 최신 데이터가 있는지 기록합니다.
 
-- 로컬이 더 최신인데 클라우드에 다시 연결되면 로컬 데이터를 `pg_dump`/`pg_restore`로 클라우드에 복사한 뒤 클라우드로 전환합니다.
+- 로컬이 더 최신인데 클라우드에 다시 연결되면 로컬의 앱 데이터와 범주형 DB를 클라우드에 복사한 뒤 클라우드로 전환합니다.
 - 최신 데이터가 클라우드에 있는데 연결할 수 없으면, 오래된 로컬 데이터로 서비스하지 않고 연결될 때까지 기다립니다(`QNB_DB_ALLOW_STALE=1`로 예외).
-- 실행 중 PostgreSQL이 끊기면 메모리에서 계속 동작하고, 쓰지 못한 변경은 다시 연결될 때 씁니다.
+- 실행 중 MySQL이 끊기면 메모리에서 계속 동작하고, 쓰지 못한 변경은 다시 연결될 때 씁니다.
 
 현재 상태는 로그인 후 `GET /api/storage/status`로 확인합니다(사용 중인 쪽, 대기 중인 변경 수, 마지막 쓰기). 증명 그래프는 Neo4j(`neo4j-data` 볼륨), 채팅 첨부 파일은 `qnb-data` 볼륨의 `/data/chat-files`, 작업 파일은 VM 디스크에 저장됩니다. 예전의 디스크 SQLite(`/data/qnb.sqlite3`)는 처음 시작할 때 한 번 가져온 뒤 `qnb.sqlite3.imported-<시각>`으로 이름을 바꿔 백업으로 남깁니다.
 
 ## AWS RDS 사용
 
-1. RDS(PostgreSQL 17 이상, Aurora 포함)를 만들고 보안 그룹에서 이 호스트의 5432 접근을 허용합니다. 마스터 사용자로 [`deploy/rds/init.sql`](deploy/rds/init.sql)을 실행해 `qnb`, `qnb_catalog` 사용자와 데이터베이스를 만듭니다(실행 방법은 파일 머리말 참고).
-2. `.env`에 `QNB_CLOUD_POSTGRES_DSN`, `QNB_CLOUD_CATDB_DSN`을 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되어 `sslmode=verify-full`로 서버 인증서를 검증합니다.
-3. `docker compose up -d --build web`으로 다시 시작합니다. 로컬 데이터가 더 최신이면 시작할 때 자동으로 RDS로 복사됩니다. RDS를 쓰는 동안에도 `postgres`, `catdb` 서비스는 RDS가 내려간 상태에서 시작할 때를 위해 실행해 둡니다.
-
-### MySQL로 쓰기
-
-`QNB_PERSISTENCE=mysql`로 설정하면 앱 DB와 범주형 DB를 모두 MySQL에 둡니다.
-
-- **RDS:** RDS MySQL 8.0.19 이상 또는 Aurora MySQL 3.x에서 [`deploy/rds/init-mysql.sql`](deploy/rds/init-mysql.sql)을 실행해 사용자 `qnb`, `qnb_catalog`를 만듭니다. 그다음 `.env`에 `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 채웁니다.
-- **로컬:** `docker compose --profile mysql up -d`로 `mysql` 컨테이너를 함께 띄웁니다.
-- **기존 데이터:** 첫 시작 때 MySQL이 비어 있으면 PostgreSQL의 앱 데이터와 범주형 DB를 자동으로 옮깁니다. PostgreSQL은 그대로 남습니다.
+1. RDS MySQL 8.0.19 이상 또는 Aurora MySQL 3.x를 만들고 보안 그룹에서 이 호스트의 3306 접근을 허용합니다. 마스터 사용자로 [`deploy/rds/init-mysql.sql`](deploy/rds/init-mysql.sql)을 실행해 데이터베이스 `qnb`와 사용자 `qnb`, `qnb_catalog`를 만듭니다(실행 방법은 파일 머리말 참고).
+2. `.env`에 `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되고, URL의 `ssl_ca=`로 서버 인증서와 호스트 이름을 검증합니다.
+3. `docker compose up -d --build web`으로 다시 시작합니다. 테이블은 앱이 시작할 때 만듭니다. 로컬 데이터가 더 최신이면 시작할 때 자동으로 RDS로 복사됩니다. RDS를 쓰는 동안에도 `mysql` 서비스는 실행해 둡니다.
 
 연결 설정, 테이블 구조와 ERD, 주요 SQL은 [docs/database.md](docs/database.md)에 정리했습니다.
 
@@ -106,7 +95,7 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 - Lean은 선택한 셀의 코드만 실행합니다. 앞 셀에서 선언한 이름을 사용하려면 해당 셀을 먼저 실행해 DB에 저장하세요. 셀을 옮겨도 실행 순서는 바뀌지 않습니다. 노트북 수준 Lean 커널 메타데이터와 기존 Agora의 `%%lean4` 매직도 인식합니다. Python과 Lean을 섞은 노트북의 셀별 커널 정보는 `qnb_language` 메타데이터에 기록합니다. [Jupyter Notebook 형식](https://nbformat.readthedocs.io/en/latest/format_description.html)
 - `identity` 셀을 실행해 저장한 뒤 새 Lean 셀에서 `theorem agrees (n : Nat) : n = n ∧ True := ⟨identity n, True.intro⟩`를 실행하면 `agrees → identity`를 볼 수 있습니다. 그래프는 명제나 증명항이 직접 참조한 정리와 Lean이 수집한 공리 의존성을 표시합니다. 저장된 정리 노드를 선택하면 원본과 해시를 확인할 수 있습니다.
 - 해시는 Lean이 보고한 선언 범위의 UTF-8 소스에 대해 계산합니다. 동일 선언과 동일 의존 관계를 다시 검사해도 기록은 중복되지 않습니다. `sorry`나 사용자 정의 공리에 의존하는 정리는 저장 대상에서 제외합니다. 검증은 설치된 Lean 도구체인과 VM에서 가져온 컴파일 모듈을 신뢰합니다.
-- 정리와 아카이브를 기록하는 트랜잭션에서 파일 기반 SQLite의 동기화 큐도 갱신합니다. 크기 또는 시간 조건이 충족되면 워커가 전송할 정리와 아카이브 레코드를 SQLite `:memory:` 테이블에 적재하고 PostgreSQL에 배치와 진행 지점을 한 트랜잭션으로 커밋합니다. 기존 레코드도 같은 경로로 동기화되며, 워커가 재시작되거나 DB 연결이 끊기면 디스크 큐에서 미완료 배치를 다시 만들 수 있습니다.
+- 정리와 아카이브를 기록하는 트랜잭션에서 파일 기반 SQLite의 동기화 큐도 갱신합니다. 크기 또는 시간 조건이 충족되면 워커가 전송할 정리와 아카이브 레코드를 SQLite `:memory:` 테이블에 적재하고 앱 DB(MySQL)에 배치와 진행 지점을 한 트랜잭션으로 커밋합니다. 기존 레코드도 같은 경로로 동기화되며, 워커가 재시작되거나 DB 연결이 끊기면 디스크 큐에서 미완료 배치를 다시 만들 수 있습니다.
 - 같은 계정에서 Lean이 해석한 명제가 동일하면 처음 저장한 정리를 재사용합니다. 연산자 표기, 바인더 이름, 유니버스 이름이 달라도 같은 명제가 될 수 있습니다. 다른 이름은 노트북 복원용 아카이브에 등록되므로 이후 증명에서 참조할 수 있습니다. 로컬 선언에 의존하는 명제는 같은 아카이브 안에서 비교합니다.
 - [정리 중복 제거 예제](examples/theorem-deduplication.lean)를 Lean 셀에서 실행하면 새 계정에는 두 정리가 저장되고 그래프에 `qnbReflAndTrue → qnbRefl` 관계가 표시됩니다.
 - **정리 그래프**는 편집기에서 열거나 `/proofs` 페이지에서 볼 수 있습니다. 원형 노드의 크기는 연결 수를 나타냅니다. 그래프를 끌어 이동하고 휠이나 버튼으로 확대할 수 있습니다. **최대 노드**와 **최대 깊이**의 기본값은 30개와 3입니다. 기준 정리는 깊이 0으로 세며, 조회 한도로 관계가 생략되면 화면에 표시됩니다.
@@ -131,7 +120,7 @@ Lean이 셀에서 해석할 수 없는 이름을 보고하면 현재 계정의 S
 
 ## 범주형 데이터베이스
 
-`.cat` 파일과 Category Theory 셀에서 [범주형 데이터베이스](https://arxiv.org/abs/1009.1166)를 선언할 수 있습니다. 스키마는 유한 표시 범주이고, 인스턴스는 스키마에서 `Set`으로 가는 함자입니다. 실제 테이블은 QNB의 SQLite나 증명 기록용 PostgreSQL이 아니라 `QNB_CATDB_DSN`으로 지정한 전용 PostgreSQL(Compose의 `catdb` 서비스)에서 생성·관리됩니다. [예제](examples/categorical-database.cat)
+`.cat` 파일과 Category Theory 셀에서 [범주형 데이터베이스](https://arxiv.org/abs/1009.1166)를 선언할 수 있습니다. 스키마는 유한 표시 범주이고, 인스턴스는 스키마에서 `Set`으로 가는 함자입니다. 실제 테이블은 앱 DB와 같은 MySQL 서버에서, 사용자 `qnb_catalog`가 계정별로 만드는 별도의 데이터베이스에 생성·관리됩니다. [예제](examples/categorical-database.cat)
 
 ```text
 database hr                                   -- 저장할 데이터베이스 지정
@@ -154,7 +143,7 @@ instance I : Emp in hr
 - 범주론 시각화 패널의 **✎ 2D 편집** 모드에서 마우스(대상/프레임 드래그, 연결 포트 드래그로 외래 키·함자 매핑 생성, 더블클릭 인라인 편집·추가, 휠 확대/축소)와 키보드(`V` 선택, `S` 스키마, `E` 대상, `F` 외래키, `A` 속성, `Q` 경로 등식 조립, `M` 매핑, `Tab` 순회, 방향키 이동, `Enter` 편집, `Del` 삭제)로 스키마와 함자를 시각적으로 편집하며 `.cat` 코드와 양방향 동기화합니다.
 - `instance J : S from hr.I`는 저장된 인스턴스를 불러오며, 저장된 스키마와 선언한 스키마가 다르면 거부합니다. `drop I from hr`는 저장된 테이블을 삭제합니다.
 
-`in <데이터베이스>` 인스턴스는 파일 전체의 검증과 증명이 통과한 경우에만 반영하며, 한 실행의 모든 저장·삭제를 하나의 트랜잭션으로 커밋합니다. 계정과 데이터베이스마다 PostgreSQL 스키마 `qnb_<계정 ID>_<이름>`을 만들고, 인스턴스 `I`의 entity마다 `"I.<Entity>"` 테이블을 둡니다. `id`가 기본 키이고 외래 키 열은 대상 테이블을 참조하는 지연 제약이며 속성은 타입 열입니다. `"I$violations"` 뷰는 경로 등식을 어기는 행을 DB 안에서 다시 계산하므로 외부에서 테이블을 수정한 뒤에도 확인할 수 있습니다. `_qnb_instances` 카탈로그에 스키마 정의와 행 수가 기록되며, `migrate` 및 API 마이그레이션 이력은 `_qnb_migrations` 카탈로그에 함께 기록됩니다. 같은 인스턴스를 다시 저장하면 테이블을 새로 만듭니다.
+`in <데이터베이스>` 인스턴스는 파일 전체의 검증과 증명이 통과한 경우에만 반영합니다. 한 실행의 저장·삭제는 모두 반영되거나, 하나라도 실패하면 모두 되돌려집니다. 계정과 데이터베이스마다 MySQL 데이터베이스 `qnb_<계정 ID>_<이름>`을 만들고, 인스턴스 `I`의 entity마다 `I.<Entity>` 테이블을 둡니다. `id`가 기본 키이고 외래 키 열은 대상 테이블을 참조하며 속성은 타입 열입니다. `I$violations` 뷰는 경로 등식을 어기는 행을 DB 안에서 다시 계산하므로 외부에서 테이블을 수정한 뒤에도 확인할 수 있습니다. `_qnb_instances` 카탈로그에 스키마 정의와 행 수가 기록되며, `migrate` 및 API 마이그레이션 이력은 `_qnb_migrations` 카탈로그에 함께 기록됩니다. 같은 인스턴스를 다시 저장하면 테이블을 새로 만듭니다.
 
 범주론 시각화의 **저장소 보기**, **⇄ 마이그레이션 스튜디오**, 그리고 아래 API로 저장된 인스턴스와 마이그레이션 이력을 조회·검사·Dry-Run 검증·적용·삭제할 수 있습니다. 반영과 삭제는 워크스페이스 소유자만 할 수 있습니다.
 
@@ -163,11 +152,11 @@ instance I : Emp in hr
 | `GET /api/catdb` | 데이터베이스와 인스턴스, 테이블별 행 수 및 최근 마이그레이션 이력 |
 | `GET /api/catdb/rows?database=&instance=&entity=&offset=&limit=` | 테이블 행 조회(최대 500행) |
 | `GET /api/catdb/check?database=&instance=` | DB 안에서 경로 등식 재검사 |
-| `POST /api/catdb/migrate` `{source, sourceDatabase?, sourceInstance, targetDatabase?, targetInstance?, steps, dryRun}` | $\Delta/\Sigma/\Pi$ 및 합성 마이그레이션 Dry-Run 검증(단위 $\eta$/쌍대단위 $\varepsilon$ 진단) 또는 PostgreSQL 반영 |
+| `POST /api/catdb/migrate` `{source, sourceDatabase?, sourceInstance, targetDatabase?, targetInstance?, steps, dryRun}` | $\Delta/\Sigma/\Pi$ 및 합성 마이그레이션 Dry-Run 검증(단위 $\eta$/쌍대단위 $\varepsilon$ 진단) 또는 MySQL 반영 |
 | `GET /api/catdb/migrations?database=&limit=` | `_qnb_migrations` 마이그레이션 이력 조회 |
 | `POST /api/catdb/drop` `{database, instance}` | 인스턴스 테이블 삭제 |
 
-`QNB_PERSISTENCE=mysql`이면 계정과 데이터베이스마다 MySQL 데이터베이스 `qnb_<계정 ID>_<이름>`을 만듭니다(`qnb/catdb_mysql.py`, 구조와 SQL은 [docs/database.md](docs/database.md)). 다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
+구현은 `qnb/catdb_mysql.py`, 구조와 SQL은 [docs/database.md](docs/database.md)에 있습니다. 앱 DB 없이 실행하는 도구나 테스트는 `QNB_CATDB_URL`에 MySQL URL을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
 
 ## 범주론 기반 멀티-에이전트 오케스트레이션 (Google Gemini API)
 
@@ -336,8 +325,9 @@ Lean 예제는 코어 Lean 4(Mathlib 없음)로 증명했고, `QNB_TEST_LEAN`을
 
 ```bash
 python3 -m unittest discover -s tests -v
-QNB_TEST_CATDB_DSN="host=127.0.0.1 port=5432 dbname=qnb_catalog user=qnb_catalog" \
-  python3 -m unittest tests.test_catdb -v
+QNB_TEST_MYSQL_URL="mysql://qnb:<비밀번호>@127.0.0.1:3306/qnb" \
+QNB_TEST_CATDB_URL="mysql://qnb_catalog:<비밀번호>@127.0.0.1:3306/" \
+  python3 -m unittest tests.test_memdb tests.test_catdb -v
 QNB_TEST_LEAN=/usr/local/lib/agora-hypervisor/guest/proof-tools/lean/bin/lean \
   python3 -m unittest discover -s tests -v
 node --check qnb/static/app.js

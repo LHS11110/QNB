@@ -45,7 +45,7 @@ store.initialize()
 channels.initialize()
 planner.initialize()
 if memdb.enabled():
-    memdb.start()  # capture every change and write it behind to the app database (PostgreSQL or MySQL)
+    memdb.start()  # capture every change and write it behind to the MySQL app database
 collab.staging.recover_orphaned_staging()
 
 
@@ -2015,7 +2015,7 @@ def _category_database():
 def _catdb_session(*, manage=False):
     session = _category_database()
     if session is None:
-        raise RequestError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.", 503)
+        raise RequestError("범주형 데이터베이스 저장소(MySQL)가 설정되지 않았습니다.", 503)
     if manage and (g.workspace["shared"] or g.account["id"] != g.workspace["owner_id"]):
         raise RequestError("VM 워크스페이스 소유자만 범주형 데이터베이스를 변경할 수 있습니다.", 403)
     return session

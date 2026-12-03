@@ -1524,7 +1524,7 @@ class DatabaseState:
 
     def _load(self, name, schema, database, stored, line):
         if self.store is None:
-            raise CatDBError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않아 인스턴스를 불러올 수 없습니다.", line)
+            raise CatDBError("범주형 데이터베이스 저장소(MySQL)가 설정되지 않아 인스턴스를 불러올 수 없습니다.", line)
         try:
             record = self.store.load(database, stored)
         except Exception as exc:  # the store reports its own failures as text
@@ -1632,7 +1632,7 @@ def run_migration_request(
         if not source_instance:
             raise CatDBError("원본 데이터베이스 인스턴스 이름이 필요합니다.")
         if store is None:
-            raise CatDBError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.")
+            raise CatDBError("범주형 데이터베이스 저장소(MySQL)가 설정되지 않았습니다.")
         record = store.load(source_database, source_instance)
         if record is None:
             raise CatDBError(f"데이터베이스 `{source_database}`에 저장된 인스턴스 `{source_instance}`가 없습니다.")
@@ -1672,7 +1672,7 @@ def run_migration_request(
         if not DB_NAME_RE.match(target_database):
             raise CatDBError("데이터베이스 이름은 영문 소문자로 시작하는 24자 이하의 소문자·숫자·`_`여야 합니다.")
         if store is None:
-            raise CatDBError("범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않았습니다.")
+            raise CatDBError("범주형 데이터베이스 저장소(MySQL)가 설정되지 않았습니다.")
         last_mp = parsed_steps[-1][1]
         persisted = store.apply([{
             "op": "store",

@@ -123,7 +123,7 @@ class CategoricalDatabaseTests(unittest.TestCase):
         self.assertEqual(store.plans, [])
         res = run(SCHEMA + "\n" + ROWS, None)
         self.assertEqual(res["exitCode"], 1)
-        self.assertIn("QNB_CATDB_DSN", res["outputs"][0]["text"])
+        self.assertIn("범주형 데이터베이스 저장소(MySQL)", res["outputs"][0]["text"])
         res = run(SCHEMA + "\n" + ROWS, FakeStore(fail="disk full"))
         self.assertEqual(res["exitCode"], 1)
         self.assertIn("disk full", res["outputs"][0]["text"])
@@ -380,86 +380,6 @@ class CategoricalDatabaseTests(unittest.TestCase):
         self.assertFalse(mig_step2["dbDiagram"]["report"]["adjunction"]["lossless"])
 
 
-@unittest.skipUnless(os.environ.get("QNB_TEST_CATDB_DSN"), "QNB_TEST_CATDB_DSN에 테스트용 PostgreSQL이 필요합니다")
-class CategoricalDatabaseStoreTests(unittest.TestCase):
-    def setUp(self):
-        import secrets
-        os.environ["QNB_CATDB_DSN"] = os.environ["QNB_TEST_CATDB_DSN"]
-        from qnb import catdb_store
-        self.store = catdb_store
-        self.session = catdb_store.Session(910000 + secrets.randbelow(80000))
-
-    def tearDown(self):
-        import psycopg
-        with psycopg.connect(self.store.dsn(), autocommit=True) as conn:
-            for db in self.session.overview():
-                for inst in db["instances"]:
-                    self.session.drop(db["name"], inst["name"])
-                conn.execute(f'DROP SCHEMA IF EXISTS "{db["namespace"]}" CASCADE')
-
-    def test_tables_round_trip_and_in_database_equation_check(self):
-        res = run(SCHEMA + "\n" + ROWS, self.session)
-        self.assertEqual(res["exitCode"], 0, res["outputs"])
-        (db,) = self.session.overview()
-        self.assertEqual(db["instances"][0]["rowCounts"], {"Employee": 3, "Department": 2})
-        page = self.session.rows("hr", "I", "Employee")
-        self.assertEqual(page["columns"], ["id", "manager", "worksIn", "name", "salary"])
-        self.assertEqual(page["total"], 3)
-        self.assertTrue(self.session.check("hr", "I")["ok"])
-        res = run(SCHEMA + "\ninstance J : Emp from hr.I in hr\n", self.session)
-        self.assertEqual(res["exitCode"], 0, res["outputs"])
-        import psycopg
-        with psycopg.connect(self.store.dsn(), autocommit=True) as conn:
-            conn.execute(f'UPDATE "{db["namespace"]}"."I.Employee" SET manager = %s WHERE id = %s', ("e3", "e2"))
-        report = self.session.check("hr", "I")
-        self.assertFalse(report["ok"])
-        self.assertEqual({v["equation"] for v in report["violations"]}, {"bossDept"})
-
-    def test_pi_and_migrations_catalog_round_trip(self):
-        res = run(SCHEMA + "\n" + ROWS, self.session)
-        self.assertEqual(res["exitCode"], 0, res["outputs"])
-        mig_src = SCHEMA + "\n" + "\n".join([
-            "schema Flat",
-            "  entity Person",
-            "  attr label : Person -> String",
-            "mapping F : Flat -> Emp",
-            "  entity Person -> Employee",
-            "  attr label -> name",
-        ])
-        dry = catdb.run_migration_request(
-            mig_src,
-            [{"op": "delta", "mapping": "F"}],
-            source_database="hr",
-            source_instance="I",
-            target_database="hr",
-            target_instance="PeopleFlat",
-            store=self.session,
-            dry_run=True,
-        )
-        self.assertTrue(dry["dryRun"])
-        self.assertEqual(dry["report"]["targetTotal"], 3)
-        self.assertIsNone(self.session.load("hr", "PeopleFlat"))
-
-        live = catdb.run_migration_request(
-            mig_src,
-            [{"op": "delta", "mapping": "F"}],
-            source_database="hr",
-            source_instance="I",
-            target_database="hr",
-            target_instance="PeopleFlat",
-            store=self.session,
-            dry_run=False,
-        )
-        self.assertFalse(live["dryRun"])
-        self.assertIsNotNone(self.session.load("hr", "PeopleFlat"))
-        migs = self.session.migrations("hr")
-        self.assertEqual(len(migs), 1)
-        self.assertEqual(migs[0]["operator"], "Δ_F")
-        self.assertEqual(migs[0]["targetInstance"], "PeopleFlat")
-        (db,) = self.session.overview()
-        self.assertEqual(len(db["migrations"]), 1)
-
-
 class CategoricalDatabaseApiTests(unittest.TestCase):
     def test_catdb_migrate_endpoint_dry_run(self):
         import importlib.util
@@ -546,7 +466,7 @@ class CategoricalDatabaseDiagramTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("QNB_TEST_CATDB_URL"), "QNB_TEST_CATDB_URL에 테스트용 MySQL이 필요합니다")
 class MySQLCategoricalDatabaseStoreTests(unittest.TestCase):
-    """The MySQL store (QNB_PERSISTENCE=mysql): same behavior as the PostgreSQL one, and atomic runs."""
+    """The MySQL store: tables, foreign keys and the $violations view in the database, and atomic runs."""
 
     def setUp(self):
         import secrets

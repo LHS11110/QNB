@@ -1,11 +1,11 @@
-"""In-memory relational store with write-behind persistence to PostgreSQL or MySQL.
+"""In-memory relational store with write-behind persistence to MySQL.
 
 The app keeps using SQLite through ``store.database()``, but the database file lives on a tmpfs
 (``QNB_DATABASE``, RAM) so every query runs at memory speed. All 160 request threads of the single
 web process share it, and it survives a restarted gunicorn worker (not a container restart).
 
-Durability comes from the app database — PostgreSQL or MySQL (``QNB_PERSISTENCE``, see :mod:`appdb`)
-on the one side chosen by :mod:`dbbackend` (RDS or local):
+Durability comes from the MySQL app database (``QNB_PERSISTENCE=mysql``, see :mod:`appdb`) on the
+one side chosen by :mod:`dbbackend` (RDS or local):
 
 * capture: triggers on every table append ``(table, rowid)`` to ``_qnb_changes`` inside the same
   transaction as the change, so rolled-back work leaves nothing behind;
@@ -14,8 +14,6 @@ on the one side chosen by :mod:`dbbackend` (RDS or local):
   deletes the captured entries; while the database is unreachable they simply wait;
 * hydration: an empty memory (new container) is rebuilt from the mirror — the SQLite DDL is kept
   in ``_sqlite_schema`` so tables, indexes and triggers come back exactly;
-* first start on MySQL: if its mirror is empty, the PostgreSQL mirror of the same side (the data
-  before the switch) is loaded and everything is written to MySQL; PostgreSQL is left untouched;
 * first start ever: if the mirror is empty, the former on-disk SQLite database
   (``QNB_LEGACY_DATABASE``) is imported once, pushed to the database and renamed ``*.imported-<time>``.
 
@@ -40,7 +38,6 @@ from . import appdb, dbbackend, store
 from .runtime import RequestError
 
 LOG = logging.getLogger(__name__)
-SCHEMA = appdb.SCHEMA
 CHANGES = "_qnb_changes"
 META = "_qnb_meta"
 INTERNAL = ("sqlite_", "_qnb_")
@@ -62,9 +59,6 @@ def _memory():
     return db
 
 
-_pg_type = appdb.PostgresDialect.column_type
-
-
 def _user_tables(db):
     return [name for (name,) in db.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name") if not name.startswith(INTERNAL)]
@@ -74,7 +68,7 @@ def _columns(db, table):
     return [(r["name"], r["type"]) for r in db.execute(f'PRAGMA table_info("{table}")')]
 
 
-def _from_pg(value):
+def _from_db(value):
     if isinstance(value, (memoryview, bytearray)):
         return bytes(value)
     if isinstance(value, Decimal):
@@ -133,7 +127,7 @@ def hydrate(conn, mem, dialect=None):
             names = ", ".join(['rowid'] + [f'"{c}"' for c in cols])
             for chunk in d.stream(conn, select):
                 mem.executemany(f'INSERT INTO "{name}" ({names}) VALUES ({placeholders})',
-                                ([_from_pg(v) for v in row] for row in chunk))
+                                ([_from_db(v) for v in row] for row in chunk))
                 total += len(chunk)
         for name, kind, tbl, statement in ddl:
             if kind in ("index", "trigger", "view"):
@@ -174,7 +168,7 @@ def flush_once(conn, mem, limit=BATCH, dialect=None):
 
 
 def copy_mirror(source_dsn, target_dsn, dialect=None):
-    """Replace the target's mirror with the source's (same dialect), through a scratch SQLite copy."""
+    """Replace the target's mirror with the source's, through a scratch SQLite copy."""
     import tempfile
     d = dialect or appdb.current()
     with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / "copy.sqlite3")) as scratch, \
@@ -182,8 +176,6 @@ def copy_mirror(source_dsn, target_dsn, dialect=None):
         scratch.row_factory = sqlite3.Row
         hydrate(source, scratch, d)
         d.drop_mirror(target)
-        if d.name == "postgres":  # the meta row lives in the dropped schema: recreate it empty
-            d.create_namespace(target)
         d.create_meta(target)
         ensure_mirror(target, scratch, d)
         install_capture(scratch)
@@ -279,22 +271,12 @@ def bootstrap():
         Path(str(path) + suffix).unlink(missing_ok=True)
     backend = dbbackend.select()
     _state["backend"] = backend
-    dialect = appdb.current()
     with closing(_memory()) as mem, closing(dbbackend.connect(backend.app_dsn)) as conn:
         mem.execute("PRAGMA journal_mode = WAL")
         legacy = Path(os.environ.get("QNB_LEGACY_DATABASE", "/data/qnb.sqlite3"))
-        source = dbbackend.postgres_migration_source(backend) if dialect.name == "mysql" and not mirror_has_data(conn) else None
         if mirror_has_data(conn):
             rows = hydrate(conn, mem)
-            _state["source"] = f"{backend.name} {dialect.label} ({rows} rows)"
-        elif source is not None:
-            _state["pg_source"] = source
-            with closing(appdb.POSTGRES.connect(source.app_dsn)) as pg:
-                rows = hydrate(pg, mem, appdb.POSTGRES)
-            _state["source"] = f"migrated from {source.name} PostgreSQL ({rows} rows)"
-            _set_meta(mem, "push_all", "1")  # start() writes every row to MySQL
-            LOG.warning("MySQL holds no QNB data yet: loaded %s rows from %s PostgreSQL to copy them over "
-                        "(PostgreSQL is left as it is)", rows, source.name)
+            _state["source"] = f"{backend.name} MySQL ({rows} rows)"
         elif legacy.exists() and legacy.resolve() != path.resolve():
             _import_legacy(mem, legacy)
             _state["source"] = f"legacy SQLite import ({legacy})"
@@ -318,7 +300,6 @@ def start(interval=None):
                 pass
             with mem:
                 mem.execute(f"DELETE FROM {META} WHERE key = 'push_all'")
-        migrate_categorical(mem, backend)
         while flush_once(conn, mem):
             pass
         _state["last_flush"] = time.time()
@@ -326,36 +307,6 @@ def start(interval=None):
     _state["thread"] = thread
     thread.start()
     atexit.register(shutdown)
-
-
-CATDB_MARK = "catdb_migrated_from_postgres"
-
-
-def migrate_categorical(mem, backend):
-    """On MySQL, once: copy the categorical databases from PostgreSQL (the side the app data came
-    from) unless MySQL already holds some. A marker in the app data (``app_secrets``) records that
-    this ran, so databases deleted later are never brought back from PostgreSQL."""
-    if appdb.current().name != "mysql":
-        return
-    if mem.execute("SELECT 1 FROM app_secrets WHERE name = ?", (CATDB_MARK,)).fetchone():
-        return
-    from . import catdb_mysql, catdb_store  # noqa: PLC0415
-    if catdb_mysql.namespaces(backend.catdb_dsn):
-        note = "kept: MySQL already held categorical databases"
-    else:
-        source = _state.get("pg_source") or dbbackend.postgres_migration_source(backend)
-        if source is None:
-            note = "nothing to copy"
-        else:
-            owners = sorted({owner for owner, _ in catdb_store.postgres_namespaces(source.catdb_dsn)})
-            count = catdb_mysql.copy_into({o: catdb_store.PostgresSession(o, source.catdb_dsn) for o in owners},
-                                          backend.catdb_dsn)
-            note = f"copied {count} instances of {len(owners)} accounts from {source.name} PostgreSQL"
-            LOG.warning("Categorical databases %s (PostgreSQL is left as it is)", note)
-    with mem:
-        mem.execute("INSERT INTO app_secrets (name, value) VALUES (?, ?) "
-                    "ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                    (CATDB_MARK, f"{datetime.now(timezone.utc).isoformat()} {note}"))
 
 
 def flush_now():

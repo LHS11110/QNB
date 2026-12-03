@@ -23,20 +23,13 @@ services:
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
       # Relational data: an in-memory SQLite database (tmpfs below) written behind to exactly one
-      # backend — the cloud (RDS) when configured and reachable at startup, otherwise the local
-      # containers. The categorical databases follow the same choice. See qnb/dbbackend.py.
-      # QNB_PERSISTENCE picks the database: postgres (default) or mysql, for the app data and the
-      # categorical databases alike. The first start on mysql copies both over from PostgreSQL
-      # (PostgreSQL is left as it is). Local MySQL: `docker compose --profile mysql up -d`.
-      QNB_PERSISTENCE: "${QNB_PERSISTENCE:-postgres}"
+      # MySQL backend — the cloud (RDS) when configured and reachable at startup, otherwise the local
+      # `mysql` container. The categorical databases follow the same choice. See qnb/dbbackend.py.
+      QNB_PERSISTENCE: mysql
       QNB_DATABASE: /var/lib/qnb-memory/qnb.sqlite3
       QNB_LEGACY_DATABASE: /data/qnb.sqlite3
       QNB_CHAT_FILES: /data/chat-files
       QNB_FLUSH_INTERVAL: "${QNB_FLUSH_INTERVAL:-0.5}"
-      QNB_CLOUD_POSTGRES_DSN: "${QNB_CLOUD_POSTGRES_DSN:-${QNB_POSTGRES_DSN:-}}"
-      QNB_CLOUD_CATDB_DSN: "${QNB_CLOUD_CATDB_DSN:-${QNB_CATDB_DSN:-}}"
-      QNB_LOCAL_POSTGRES_DSN: "${QNB_LOCAL_POSTGRES_DSN:-host=/var/run/postgresql dbname=qnb user=qnb}"
-      QNB_LOCAL_CATDB_DSN: "${QNB_LOCAL_CATDB_DSN:-host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog}"
       # mysql://qnb:<url-encoded password>@<endpoint>:3306/qnb?ssl_ca=/etc/ssl/rds/global-bundle.pem
       QNB_CLOUD_MYSQL_URL: "${QNB_CLOUD_MYSQL_URL:-}"
       QNB_LOCAL_MYSQL_URL: "${QNB_LOCAL_MYSQL_URL:-mysql://qnb:${QNB_LOCAL_MYSQL_PASSWORD:-qnb-local}@localhost/qnb?unix_socket=/var/run/mysqld/mysqld.sock}"
@@ -49,8 +42,6 @@ services:
       - /var/lib/qnb-memory:size=512m,uid=10001,gid=10001,mode=0700
     volumes:
       - qnb-data:/data
-      - postgres-socket:/var/run/postgresql
-      - catdb-socket:/var/run/catdb
       - mysql-socket:/var/run/mysqld
       - type: bind
         source: ./deploy/rds/global-bundle.pem
@@ -62,45 +53,17 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    # rds: outbound access to an external PostgreSQL such as AWS RDS (graph is internal-only).
+    # rds: outbound access to an external MySQL such as AWS RDS (graph is internal-only).
     networks: [frontend, graph, rds]
     depends_on:
       neo4j: {condition: service_started}
-      postgres: {condition: service_started}
-      catdb: {condition: service_started}
-      mysql: {condition: service_started, required: false}
+      mysql: {condition: service_started}
     # Let the write-behind flush finish before the container is killed.
     stop_grace_period: 30s
-  postgres:
-    image: postgres:16
-    command: ["postgres", "-c", "listen_addresses="]
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: qnb
-      POSTGRES_DB: qnb
-      POSTGRES_HOST_AUTH_METHOD: trust
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-      - postgres-socket:/var/run/postgresql
-    network_mode: none
-  catdb:
-    # Dedicated PostgreSQL for categorical database tables, separate from the proof journal.
-    image: postgres:16
-    command: ["postgres", "-c", "listen_addresses="]
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: qnb_catalog
-      POSTGRES_DB: qnb_catalog
-      POSTGRES_HOST_AUTH_METHOD: trust
-    volumes:
-      - catdb-data:/var/lib/postgresql/data
-      - catdb-socket:/var/run/postgresql
-    network_mode: none
   mysql:
-    # Local app database when QNB_PERSISTENCE=mysql (started only with --profile mysql). Reachable
-    # only through its Unix socket, like the PostgreSQL containers.
+    # Local MySQL: the app database (qnb) and the categorical databases (qnb_<n>_<db>) when no cloud
+    # (RDS) is configured or reachable. No network: reachable only through its Unix socket.
     image: mysql:8.4
-    profiles: [mysql]
     command: ["mysqld", "--skip-networking", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_bin"]
     restart: unless-stopped
     environment:
@@ -134,9 +97,5 @@ networks:
 volumes:
   qnb-data:
   neo4j-data:
-  postgres-data:
-  postgres-socket:
-  catdb-data:
-  catdb-socket:
   mysql-data:
   mysql-socket:

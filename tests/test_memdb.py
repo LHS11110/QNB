@@ -7,12 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-if importlib.util.find_spec("psycopg") is None:
-    raise unittest.SkipTest("psycopg is required for the in-memory store")
-
 from qnb import appdb, dbbackend, memdb
 
-PG = os.environ.get("QNB_TEST_POSTGRES_DSN", "").strip()
 MY = os.environ.get("QNB_TEST_MYSQL_URL", "").strip()
 MY_CATDB = os.environ.get("QNB_TEST_CATDB_URL", "").strip()  # a MySQL user that may create qnb_* databases
 
@@ -24,13 +20,6 @@ def memory(path):
 
 
 class CaptureTests(unittest.TestCase):
-    def test_type_mapping_follows_sqlite_affinity(self):
-        self.assertEqual(memdb._pg_type("INTEGER"), "BIGINT")
-        self.assertEqual(memdb._pg_type("VARCHAR(20)"), "TEXT")
-        self.assertEqual(memdb._pg_type("REAL"), "DOUBLE PRECISION")
-        self.assertEqual(memdb._pg_type(""), "BYTEA")
-        self.assertEqual(memdb._pg_type("BOOLEAN"), "NUMERIC")
-
     def test_mysql_type_mapping_and_url(self):
         self.assertEqual([appdb.MySQLDialect.column_type(t) for t in ("INTEGER", "TEXT", "REAL", "", "BOOLEAN")],
                          ["BIGINT", "LONGTEXT", "DOUBLE", "LONGBLOB", "DECIMAL(65,30)"])
@@ -45,11 +34,12 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             appdb.parse_mysql_url("postgres://qnb@host/qnb")
 
-    def test_persistence_picks_the_dialect(self):
-        for value, dialect in (("postgres", "postgres"), ("mysql", "mysql"), ("MySQL", "mysql"), ("", "postgres")):
+    def test_persistence_is_mysql_or_off(self):
+        for value, enabled in (("mysql", True), ("MySQL", True), ("", False)):
             with patch.dict(os.environ, {"QNB_PERSISTENCE": value}):
-                self.assertEqual(appdb.current().name, dialect)
-                self.assertEqual(memdb.enabled(), bool(value))
+                self.assertEqual(memdb.enabled(), enabled)
+        with patch.dict(os.environ, {"QNB_PERSISTENCE": "postgres"}), self.assertRaises(RuntimeError):
+            memdb.enabled()  # PostgreSQL is no longer supported: fail loudly rather than run without a database
         with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "mysql://a@b/qnb",
                                      "QNB_CLOUD_CATDB_URL": "mysql://c@d/"}):
             self.assertEqual(dbbackend.cloud_backend().app_dsn, "mysql://a@b/qnb")
@@ -137,14 +127,13 @@ class BackendChoiceTests(unittest.TestCase):
         self.assertEqual(self.choose(**args, env={"QNB_DB_RESOLVE": "cloud"})[:2], ("cloud", []))
 
 
-class RoundTrip:
-    """Flush, extend and hydrate the mirror on a real database (one subclass per dialect)."""
-    dialect = None
-    dsn = None
+@unittest.skipUnless(MY and importlib.util.find_spec("pymysql"), "QNB_TEST_MYSQL_URL (a scratch MySQL database) is required")
+class MySQLRoundTripTests(unittest.TestCase):
+    """Flush, extend and hydrate the mirror on a real MySQL database."""
 
     def setUp(self):
-        self.d = self.dialect
-        self.conn = self.d.connect(self.dsn)
+        self.d = appdb.MYSQL
+        self.conn = self.d.connect(MY)
         self.d.drop_mirror(self.conn)
         self.tmp = tempfile.TemporaryDirectory()
 
@@ -194,25 +183,12 @@ class RoundTrip:
 
     def test_backend_meta(self):
         with self.d.transaction(self.conn, lock=appdb.LOCK_META):
-            self.d.create_namespace(self.conn)
             self.d.create_meta(self.conn)
-        self.assertIsNone(dbbackend.read_meta(self.conn, self.d))
-        dbbackend.write_meta(self.conn, 3, False, self.d)
-        dbbackend.write_meta(self.conn, 4, True, self.d)
-        self.assertEqual(dbbackend.read_meta(self.conn, self.d), dbbackend.Meta(4, True))
-        self.assertFalse(dbbackend.has_mirror(self.conn, self.d))
-
-
-@unittest.skipUnless(PG, "QNB_TEST_POSTGRES_DSN (a scratch PostgreSQL database) is required")
-class PostgresRoundTripTests(RoundTrip, unittest.TestCase):
-    dialect = appdb.POSTGRES
-    dsn = PG
-
-
-@unittest.skipUnless(MY and importlib.util.find_spec("pymysql"), "QNB_TEST_MYSQL_URL (a scratch MySQL database) is required")
-class MySQLRoundTripTests(RoundTrip, unittest.TestCase):
-    dialect = appdb.MYSQL
-    dsn = MY
+        self.assertIsNone(dbbackend.read_meta(self.conn))
+        dbbackend.write_meta(self.conn, 3, False)
+        dbbackend.write_meta(self.conn, 4, True)
+        self.assertEqual(dbbackend.read_meta(self.conn), dbbackend.Meta(4, True))
+        self.assertFalse(dbbackend.has_mirror(self.conn))
 
     def test_copy_mirror_replaces_the_target(self):
         if not MY_CATDB:
@@ -237,77 +213,6 @@ class MySQLRoundTripTests(RoundTrip, unittest.TestCase):
             memdb.hydrate(other, fresh, self.d)
             self.assertEqual([tuple(r) for r in fresh.execute("SELECT id, name FROM items")], [(2, "x")])
             self.d.execute(other, "DROP DATABASE qnb_copy_target")
-
-
-@unittest.skipUnless(PG and MY and MY_CATDB and importlib.util.find_spec("pymysql"), "both scratch databases are required")
-class MigrationTests(unittest.TestCase):
-    """The first start on MySQL copies the PostgreSQL data over and leaves PostgreSQL as it was."""
-
-    OWNER = 987654
-    DEFINITION = {"name": "S", "entities": ["Item", "Box"], "fks": {"box": ["Item", "Box"]},
-                  "attrs": {"label": ["Item", "String"], "ok": ["Item", "Bool"]}, "equations": []}
-    ROWS = {"Item": {"a": {"box": "b1", "label": "한글", "ok": True}, "c": {"box": "b1", "label": None, "ok": False}},
-            "Box": {"b1": {}}}
-
-    def tearDown(self):
-        from qnb import catdb_mysql
-        with closing(appdb.POSTGRES.connect(PG)) as conn:
-            conn.execute(f'DROP SCHEMA IF EXISTS "qnb_{self.OWNER}_inv" CASCADE')
-        conn = catdb_mysql.connect(MY_CATDB)
-        with conn.cursor() as cursor:
-            cursor.execute(f"DROP DATABASE IF EXISTS `qnb_{self.OWNER}_inv`")
-        conn.close()
-
-    def test_first_mysql_start_copies_postgres(self):
-        from qnb import catdb_mysql, catdb_store
-        pg, my = appdb.POSTGRES, appdb.MYSQL
-        with closing(pg.connect(PG)) as conn, closing(my.connect(MY)) as mconn:
-            pg.drop_mirror(conn)
-            my.drop_mirror(mconn)
-        with tempfile.TemporaryDirectory() as td:
-            # the data written while QNB ran on PostgreSQL
-            with closing(memory(Path(td) / "old.sqlite3")) as old, closing(pg.connect(PG)) as conn:
-                old.executescript("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL);"
-                                  "INSERT INTO accounts VALUES (1, 'a@x', 1.5), (5, 'b@x', NULL);"
-                                  "CREATE TABLE app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);")
-                memdb.ensure_mirror(conn, old, pg)
-                memdb.install_capture(old)
-                memdb.queue_everything(old)
-                memdb.flush_once(conn, old, dialect=pg)
-            # ...and a categorical database stored on PostgreSQL
-            catdb_store.PostgresSession(self.OWNER, PG).apply([{
-                "op": "store", "database": "inv", "instance": "I", "schema": self.DEFINITION, "rows": self.ROWS}])
-            env = {"QNB_PERSISTENCE": "mysql", "QNB_DATABASE": str(Path(td) / "mem.sqlite3"),
-                   "QNB_LEGACY_DATABASE": str(Path(td) / "none.sqlite3"),
-                   "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_DSN": "", "QNB_CLOUD_POSTGRES_DSN": "",
-                   "QNB_CLOUD_CATDB_URL": "", "QNB_LOCAL_MYSQL_URL": MY, "QNB_LOCAL_POSTGRES_DSN": PG,
-                   "QNB_LOCAL_CATDB_DSN": PG, "QNB_LOCAL_CATDB_URL": MY_CATDB}
-            with patch.dict(os.environ, env), patch.object(dbbackend, "probe", side_effect=lambda b, dialect=None: None), \
-                    patch.object(dbbackend, "select", return_value=dbbackend.local_backend()), \
-                    patch.object(memdb, "_run"), patch("atexit.register"):
-                memdb.bootstrap()
-                self.assertIn("migrated from local PostgreSQL (2 rows)", memdb._state["source"])
-                memdb.start()
-                copied = catdb_mysql.Session(self.OWNER, MY_CATDB).load("inv", "I")
-                self.assertEqual(copied["rows"], self.ROWS)
-                self.assertEqual(copied["schema"], self.DEFINITION)
-                # the marker makes it happen once: databases deleted later never come back from PostgreSQL
-                catdb_mysql.Session(self.OWNER, MY_CATDB).drop("inv", "I")
-                with closing(memory(os.environ["QNB_DATABASE"])) as mem:
-                    self.assertIn("copied 1 instances", mem.execute(
-                        "SELECT value FROM app_secrets WHERE name = ?", (memdb.CATDB_MARK,)).fetchone()[0])
-                    memdb.migrate_categorical(mem, dbbackend.local_backend())
-                self.assertIsNone(catdb_mysql.Session(self.OWNER, MY_CATDB).load("inv", "I"))
-            with closing(my.connect(MY)) as mconn, closing(memory(Path(td) / "check.sqlite3")) as check:
-                self.assertEqual(memdb.hydrate(mconn, check, my), 3)  # 2 accounts + the marker
-                self.assertEqual([tuple(r) for r in check.execute("SELECT rowid, email, score FROM accounts ORDER BY id")],
-                                 [(1, "a@x", 1.5), (5, "b@x", None)])
-                with self.assertRaises(sqlite3.IntegrityError):  # the UNIQUE constraint came back with the DDL
-                    check.execute("INSERT INTO accounts (email) VALUES ('a@x')")
-                my.drop_mirror(mconn)
-            with closing(pg.connect(PG)) as conn:  # PostgreSQL untouched
-                self.assertTrue(memdb.mirror_has_data(conn, pg))
-                pg.drop_mirror(conn)
 
 
 if __name__ == "__main__":

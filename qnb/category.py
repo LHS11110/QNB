@@ -1705,7 +1705,7 @@ def verify_and_visualize(file_path: str, source: str, database=None):
                              "detail": "검증이 끝나지 않아 테이블을 바꾸지 않았습니다"}
         elif database is None:
             ok = False
-            summary_out = "범주형 데이터베이스 저장소(QNB_CATDB_DSN)가 설정되지 않아 `in <데이터베이스>` 인스턴스를 저장하지 못했습니다."
+            summary_out = "범주형 데이터베이스 저장소(MySQL)가 설정되지 않아 `in <데이터베이스>` 인스턴스를 저장하지 못했습니다."
             persist_stage = {"id": "persist", "label": "데이터베이스 반영", "status": "error", "detail": "저장소 미설정"}
         else:
             try:

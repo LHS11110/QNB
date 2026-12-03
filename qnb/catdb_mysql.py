@@ -1,12 +1,11 @@
-"""Categorical database instances on MySQL (``QNB_PERSISTENCE=mysql``); see catdb_store for PostgreSQL.
+"""Categorical database instances on MySQL (catdb_store picks the URL and hands out sessions).
 
-Same model and interface as the PostgreSQL store: each account and declared ``database <name>``
-owns one MySQL database ``qnb_<account>_<name>``; instance ``I`` becomes one table ``I.<Entity>`` per
+Each account and declared ``database <name>`` owns one MySQL database ``qnb_<account>_<name>``; instance ``I`` becomes one table ``I.<Entity>`` per
 entity (``id`` primary key, foreign keys to the target entity's table, typed attribute columns), the
 view ``I$violations`` recomputes the path equations inside the database, and ``_qnb_instances`` /
 ``_qnb_migrations`` are the catalog.
 
-Two MySQL differences are handled here:
+Two MySQL properties shape how a run is applied:
 
 * foreign keys cannot be deferred: rows are loaded with ``FOREIGN_KEY_CHECKS = 0`` and every foreign
   key is then checked with a query before the run is accepted; afterwards MySQL enforces them;
@@ -25,7 +24,7 @@ import secrets
 
 from . import appdb
 from .catdb import DB_NAME_RE, TYPES
-from .catdb_store import StoreError  # the error the API layer catches, whichever store raised it
+from .catdb_store import StoreError  # the error the API layer catches
 
 LOG = logging.getLogger(__name__)
 SQL_TYPES = {"String": "LONGTEXT", "Int": "BIGINT", "Float": "DOUBLE", "Bool": "BOOLEAN"}
@@ -116,7 +115,7 @@ def violations_sql(ns, instance, definition):
         aliases = ["t0"]
         lj, lexpr = _path_sql(ns, instance, definition, eq["entity"], eq["lhs"], aliases)
         rj, rexpr = _path_sql(ns, instance, definition, eq["entity"], eq["rhs"], aliases)
-        # NOT (a <=> b) is PostgreSQL's a IS DISTINCT FROM b (NULL-safe)
+        # NOT (a <=> b): "differs", NULL-safe (NULL vs NULL is equal, NULL vs a value differs)
         parts.append(
             f"SELECT CAST({literal(eq['name'])} AS CHAR) AS equation, CAST({literal(eq['entity'])} AS CHAR) AS entity, "
             f"t0.id AS row_id, CAST(({lexpr}) AS CHAR) AS lhs, CAST(({rexpr}) AS CHAR) AS rhs "
@@ -139,7 +138,7 @@ def _json(value):
 
 
 class Session:
-    """The MySQL store as seen by one account (same interface as catdb_store.Session)."""
+    """The store as seen by one account; passed to :func:`qnb.category.verify_and_visualize`."""
 
     def __init__(self, owner, url=None):
         self.owner = int(owner)
@@ -235,7 +234,7 @@ class Session:
                       f"VALUES ({', '.join('%s' for _ in range(len(cols) + 1))})")
             for start in range(0, len(values), BATCH):
                 cursor.executemany(insert, values[start:start + BATCH])
-        # what PostgreSQL checks at commit (deferred foreign keys), checked here explicitly
+        # foreign keys were off while loading (cycles): check every reference explicitly
         for fk, (src, dst) in definition["fks"].items():
             cursor.execute(f"SELECT c.id, c.{q(fk)} FROM {qn(ns, names[src])} c LEFT JOIN {qn(ns, names[dst])} p "
                            f"ON p.id = c.{q(fk)} WHERE p.id IS NULL LIMIT 1")

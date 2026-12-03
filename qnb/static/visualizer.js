@@ -3513,19 +3513,20 @@ window.QNBVisualizer = (() => {
     });
   }
 
-  /* ---------- ERD: the tables a schema becomes in PostgreSQL (see qnb/catdb_store.py) ---------- */
+  /* ---------- ERD: the tables a schema becomes in MySQL (see qnb/catdb_mysql.py) ---------- */
 
-  const ERD_SQL_TYPES = { String: "text", Int: "bigint", Float: "double precision", Bool: "boolean" };
+  const ERD_SQL_TYPES = { String: "longtext", Int: "bigint", Float: "double", Bool: "boolean" };
+  const ERD_ID_TYPE = "varchar(512)";
   const ERD_HEAD = 28;
   const ERD_ROW = 19;
 
-  /** One table per entity: `id` primary key, one NOT NULL text column per foreign key, one column per attribute. */
+  /** One table per entity: `id` primary key, one NOT NULL varchar column per foreign key, one column per attribute. */
   function erdTables(ctx, schema) {
     ctx.save();
     const tables = schema.entities.map((entity) => {
-      const cols = [{ key: "PK", name: "id", type: "text" }];
+      const cols = [{ key: "PK", name: "id", type: ERD_ID_TYPE }];
       for (const [fk, [src, dst]] of Object.entries(schema.fks || {})) {
-        if (src === entity) cols.push({ key: "FK", name: fk, type: "text", target: dst });
+        if (src === entity) cols.push({ key: "FK", name: fk, type: ERD_ID_TYPE, target: dst });
       }
       for (const [attr, [src, ty]] of Object.entries(schema.attrs || {})) {
         if (src === entity) cols.push({ key: "", name: attr, type: ERD_SQL_TYPES[ty] || ty });
@@ -3630,7 +3631,7 @@ window.QNBVisualizer = (() => {
   function drawErdDiagram(ctx, pal) {
     const db = catViz?.database;
     const schemas = db?.schemas || [];
-    panelCaption(ctx, "ERD · 스키마가 PostgreSQL에 저장되는 테이블 구조", 40, 26, pal.ink, "left", 16, 700);
+    panelCaption(ctx, "ERD · 스키마가 MySQL에 저장되는 테이블 구조", 40, 26, pal.ink, "left", 16, 700);
     panelCaption(ctx, "PK = id (text) · FK = 외래 키 열 (NOT NULL, 여러 행 → 대상 1행) · 나머지 = 속성 열", 40, 48, pal.muted, "left", 12, 500);
     if (!schemas.length) {
       panelCaption(ctx, "이 소스에는 schema 선언이 없습니다. 스키마를 선언하고 실행하면 ERD가 그려집니다.", 500, 300, pal.muted, "center", 14, 500);
@@ -4240,7 +4241,7 @@ window.QNBVisualizer = (() => {
     }
     for (const db of catStoreCache?.databases || []) {
       for (const inst of db.instances || []) {
-        srcChoices.push({ value: `db:${db.name}:${inst.name}`, label: `${db.name}.${inst.name} : ${inst.schema} (PostgreSQL)`, db: db.name, name: inst.name, schema: inst.schema });
+        srcChoices.push({ value: `db:${db.name}:${inst.name}`, label: `${db.name}.${inst.name} : ${inst.schema} (MySQL)`, db: db.name, name: inst.name, schema: inst.schema });
       }
     }
     for (const ch of srcChoices) {
@@ -4355,7 +4356,7 @@ window.QNBVisualizer = (() => {
         outBox.replaceChildren(el("small", "DB에 반영하려면 대상 데이터베이스 이름을 입력하세요.", "catdb-note error"));
         return;
       }
-      outBox.replaceChildren(el("small", dryRun ? "함자 계산 및 검증 중…" : "PostgreSQL에 원자적 반영 중…", "catdb-note"));
+      outBox.replaceChildren(el("small", dryRun ? "함자 계산 및 검증 중…" : "MySQL에 반영 중…", "catdb-note"));
       try {
         const res = await host.api("catdb/migrate", body);
         catMigrateResult = res;
@@ -4516,7 +4517,7 @@ window.QNBVisualizer = (() => {
       return;
     }
     if (!data.configured) {
-      box.replaceChildren(el("small", "지정된 범주형 데이터베이스(QNB_CATDB_DSN)가 없습니다.", "catdb-note"));
+      box.replaceChildren(el("small", "범주형 데이터베이스 저장소(MySQL)가 설정되지 않았습니다.", "catdb-note"));
       return;
     }
     if (!data.databases.length) {
