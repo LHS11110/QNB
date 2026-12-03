@@ -20,10 +20,21 @@ function shrink(canvas, factor) {
   return out;
 }
 
-export async function capture({ format = "jpeg", maxWidth = 1280, quality = 0.8, maxBytes = 1900000, filter = null } = {}) {
+function crop(canvas, rect, scale) {
+  const out = document.createElement("canvas");
+  out.width = Math.max(1, Math.round(rect.width * scale));
+  out.height = Math.max(1, Math.round(rect.height * scale));
+  out.getContext("2d").drawImage(canvas, Math.round(rect.x * scale), Math.round(rect.y * scale), out.width, out.height,
+    0, 0, out.width, out.height);
+  return out;
+}
+
+// rect: the part of the viewport to keep, in CSS pixels ({x, y, width, height}); omitted = all of it
+export async function capture({ format = "jpeg", maxWidth = 1280, quality = 0.8, maxBytes = 1900000, filter = null, rect = null } = {}) {
   const width = window.innerWidth;
   const height = window.innerHeight;
-  const scale = Math.min(window.devicePixelRatio || 1, maxWidth / width);
+  // the kept part, not the whole screen, decides the resolution: a small area stays sharp
+  const scale = Math.min(window.devicePixelRatio || 1, maxWidth / (rect ? rect.width : width));
   const background = getComputedStyle(document.body).backgroundColor;
   let canvas = await domToCanvas(document.body, {
     width, height, scale,
@@ -32,6 +43,7 @@ export async function capture({ format = "jpeg", maxWidth = 1280, quality = 0.8,
     filter,
     timeout: 8000,
   });
+  if (rect) canvas = crop(canvas, rect, scale);
   let type = MIME[format] || MIME.jpeg;
   let q = quality;
   let blob = await toBlob(canvas, type, q);

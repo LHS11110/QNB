@@ -17,6 +17,16 @@
   const DIR_S2C = 2;
   const MODE_KEY = "qnb.agentlink.capture";
   const MODES = ["ask", "always", "never"];
+  const SCOPE_KEY = "qnb.agentlink.captureScope";
+  const SCOPES = ["select", "full"]; // what a capture takes when the agent does not name a part
+  // panels an agent may ask for by name (the first one shown on screen is used)
+  const AREAS = {
+    editor: ["#editor", "#workspace-welcome"],
+    sidebar: ["#sidebar"],
+    visualizer: ["#viz-studio"],
+    terminal: ["#terminal-panel"],
+  };
+  const AREA_LABEL = { editor: "편집기", sidebar: "사이드바", visualizer: "시각화", terminal: "터미널" };
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   const subtle = () => root.crypto.subtle;
@@ -174,10 +184,21 @@
     try { const m = root.localStorage?.getItem(MODE_KEY); return MODES.includes(m) ? m : "ask"; } catch { return "ask"; }
   }
 
+  function captureScope() {
+    try { const v = root.localStorage?.getItem(SCOPE_KEY); return SCOPES.includes(v) ? v : "select"; } catch { return "select"; }
+  }
+
   function setCaptureMode(mode) {
     if (!MODES.includes(mode)) return;
     try { root.localStorage?.setItem(MODE_KEY, mode); } catch { /* private mode */ }
-    send({ type: "capture_mode", mode });
+    send({ type: "capture_mode", mode, scope: captureScope() });
+    renderIndicator();
+  }
+
+  function setCaptureScope(scope) {
+    if (!SCOPES.includes(scope)) return;
+    try { root.localStorage?.setItem(SCOPE_KEY, scope); } catch { /* private mode */ }
+    send({ type: "capture_mode", mode: captureMode(), scope });
     renderIndicator();
   }
 
@@ -254,7 +275,7 @@
     if (message.type === "ready") {
       state.retry = 0;
       setStatus(true);
-      send({ type: "capture_mode", mode: captureMode() });
+      send({ type: "capture_mode", mode: captureMode(), scope: captureScope() });
       // a fresh link starts from scratch: resend the full context so the server rebuilds state
       state.lastContext = null;
       if (state.pendingContext) sendContext(state.pendingContext);
@@ -365,10 +386,138 @@
     setTimeout(() => toast.remove(), 2600);
   }
 
+  /* ---------- which part of the screen: a named panel, the agent's rect, or what the user drags ---------- */
+
+  function viewportRect() {
+    return { x: 0, y: 0, width: root.innerWidth, height: root.innerHeight };
+  }
+
+  function clampRect(r) {
+    const vw = root.innerWidth, vh = root.innerHeight;
+    const x = Math.max(0, Math.min(vw, Math.round(r.x))), y = Math.max(0, Math.min(vh, Math.round(r.y)));
+    const width = Math.min(vw, Math.round(r.x + r.width)) - x, height = Math.min(vh, Math.round(r.y + r.height)) - y;
+    return width >= 8 && height >= 8 ? { x, y, width, height } : null;
+  }
+
+  function areaRect(area) {
+    for (const sel of AREAS[area] || []) {
+      const el = root.document.querySelector(sel);
+      if (!el || el.hidden || el.closest("[hidden]")) continue;
+      const rect = clampRect(el.getBoundingClientRect());
+      if (rect) return rect;
+    }
+    return null;
+  }
+
+  function visibleAreas() {
+    return Object.keys(AREAS).filter((area) => areaRect(area));
+  }
+
+  // Full-screen overlay: drag a rectangle, or pick a panel / the whole screen. Resolves with
+  // {rect, area} or null (cancelled / timed out). The overlay itself is never in the picture.
+  function pickRegion(timeoutMs) {
+    const doc = root.document;
+    return new Promise((resolve) => {
+      const layer = doc.createElement("div");
+      layer.className = "agentlink-picker";
+      layer.dataset.agentlinkUi = "1";
+      layer.setAttribute("role", "dialog");
+      layer.setAttribute("aria-label", "캡처할 영역 선택");
+      const box = doc.createElement("div");
+      box.className = "agentlink-picker-box";
+      box.hidden = true;
+      const bar = doc.createElement("div");
+      bar.className = "agentlink-picker-bar";
+      const hint = doc.createElement("span");
+      const count = doc.createElement("span");
+      hint.append("📸 에이전트에게 보낼 영역을 드래그하세요 ", count);
+      bar.append(hint);
+      const finish = (answer) => {
+        clearInterval(tick);
+        doc.removeEventListener("keydown", onKey, true);
+        layer.remove();
+        resolve(answer);
+      };
+      const button = (label, onClick, cls) => {
+        const b = doc.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        if (cls) b.className = cls;
+        b.addEventListener("pointerdown", (e) => e.stopPropagation());
+        b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+        bar.append(b);
+        return b;
+      };
+      for (const area of visibleAreas()) {
+        const b = button(AREA_LABEL[area], () => finish({ rect: areaRect(area), area }));
+        b.addEventListener("mouseenter", () => show(areaRect(area)));
+        b.addEventListener("mouseleave", () => { if (!start) box.hidden = true; });
+      }
+      button("전체 화면", () => finish({ rect: null, area: "full" }));
+      button("취소", () => finish(null), "agentlink-picker-cancel");
+      layer.append(box, bar);
+      const show = (r) => {
+        if (!r) { box.hidden = true; return; }
+        Object.assign(box.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
+        box.hidden = false;
+      };
+      let start = null;
+      const rectFrom = (e) => ({ x: Math.min(start.x, e.clientX), y: Math.min(start.y, e.clientY),
+        width: Math.abs(e.clientX - start.x), height: Math.abs(e.clientY - start.y) });
+      layer.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        start = { x: e.clientX, y: e.clientY };
+        layer.setPointerCapture?.(e.pointerId);
+        show(null);
+      });
+      layer.addEventListener("pointermove", (e) => { if (start) show(rectFrom(e)); });
+      layer.addEventListener("pointerup", (e) => {
+        if (!start) return;
+        const rect = clampRect(rectFrom(e));
+        start = null;
+        if (rect) finish({ rect, area: "selection" });
+        else show(null); // a click, not a drag: keep waiting
+      });
+      const onKey = (e) => {
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(null); }
+        else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); finish({ rect: null, area: "full" }); }
+      };
+      doc.addEventListener("keydown", onKey, true);
+      doc.body.append(layer);
+      const end = Date.now() + timeoutMs;
+      const update = () => {
+        const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+        count.textContent = `(${left}초 · Enter 전체 · Esc 취소)`;
+        if (left <= 0) finish(null);
+      };
+      const tick = setInterval(update, 250);
+      update();
+    });
+  }
+
+  // The part to capture for this request; {cancelled: true} when the user backed out.
+  async function chooseRegion(req, deadline) {
+    if (req.rect && typeof req.rect === "object") {
+      const rect = clampRect(req.rect);
+      if (!rect) throw new Error("요청한 영역이 화면 밖에 있습니다.");
+      return { rect, area: "rect" };
+    }
+    const area = AREAS[req.area] ? req.area : req.area === "full" ? "full" : "auto";
+    if (AREAS[area]) {
+      const rect = areaRect(area);
+      if (!rect) throw new Error(`요청한 영역(${AREA_LABEL[area]})이 화면에 보이지 않습니다.`);
+      return { rect, area };
+    }
+    if (area === "full" || captureScope() === "full") return { rect: null, area: "full" };
+    const picked = await pickRegion(Math.max(3000, deadline - Date.now() - 2500));
+    return picked || { cancelled: true };
+  }
+
   async function handleCapture(req) {
     const reply = (result, attachment) => send({ type: "capture_result", reqId: req.reqId, ...result }, attachment);
     if (state.captureBusy) { reply({ ok: false, error: "이미 다른 캡처를 처리하고 있습니다." }); return; }
     state.captureBusy = true;
+    const deadline = Date.now() + (req.deadlineMs || 30000);
     try {
       let mode = captureMode();
       if (mode === "never") { reply({ ok: false, denied: true, error: "사용자가 화면 캡처를 거부하도록 설정했습니다." }); return; }
@@ -380,9 +529,17 @@
           return;
         }
       }
-      const lib = await loadCaptureLib();
-      const shot = await lib.capture({
-        format: req.format, maxWidth: req.maxWidth, quality: req.quality,
+      const lib = loadCaptureLib(); // fetch the renderer while the user picks the area
+      lib.catch(() => {});
+      const region = await chooseRegion(req, deadline);
+      if (region.cancelled) {
+        reply({ ok: false, denied: true, error: "사용자가 캡처할 영역을 고르지 않았습니다(취소 또는 시간 초과)." });
+        return;
+      }
+      // let the picker's removal reach the screen before rendering
+      await new Promise((r) => (root.requestAnimationFrame ? root.requestAnimationFrame(() => r()) : setTimeout(r, 16)));
+      const shot = await (await lib).capture({
+        format: req.format, maxWidth: req.maxWidth, quality: req.quality, rect: region.rect,
         maxBytes: 2 * 1024 * 1024 - 96 * 1024,
         filter: (node) => !(node?.dataset && node.dataset.agentlinkUi),
       });
@@ -391,8 +548,9 @@
         ok: true, mime: shot.blob.type, width: shot.width, height: shot.height,
         devicePixelRatio: root.devicePixelRatio || 1,
         viewport: { width: root.innerWidth, height: root.innerHeight, scrollX: root.scrollX, scrollY: root.scrollY },
+        region: { ...(region.rect || viewportRect()), area: region.area },
       }, bytes);
-      flash("📸 에이전트가 화면을 캡처했습니다");
+      flash(region.rect ? "📸 에이전트가 화면 일부를 캡처했습니다" : "📸 에이전트가 화면을 캡처했습니다");
     } catch (err) {
       reply({ ok: false, error: `화면 캡처 실패: ${err?.message || err}` });
     } finally {
@@ -414,18 +572,74 @@
       pill.type = "button";
       pill.className = "agentlink-indicator";
       pill.dataset.agentlinkUi = "1"; // never part of a capture
-      pill.addEventListener("click", () => setCaptureMode(MODES[(MODES.indexOf(captureMode()) + 1) % MODES.length]));
+      pill.setAttribute("aria-haspopup", "dialog");
+      pill.addEventListener("click", () => toggleSettings());
       doc.body.append(pill);
     }
     pill.dataset.ready = String(state.ready);
-    pill.textContent = `${state.ready ? "🔒" : "…"} ${MODE_LABEL[captureMode()]}`;
+    pill.textContent = `${state.ready ? "🔒" : "…"} ${MODE_LABEL[captureMode()]} · ${SCOPE_LABEL[captureScope()]}`;
     pill.title = state.ready
-      ? "MCP 에이전트 링크: 종단 암호화(ECDH P-256 + AES-256-GCM)로 연결됨. 눌러서 화면 캡처 허용 방식을 바꿉니다."
+      ? "MCP 에이전트 링크: 종단 암호화(ECDH P-256 + AES-256-GCM)로 연결됨. 눌러서 화면 캡처 설정을 바꿉니다."
       : "MCP 에이전트 링크 연결 중…";
+    const panel = doc.getElementById("agentlink-settings");
+    if (panel) fillSettings(panel);
+  }
+
+  const SCOPE_LABEL = { select: "영역 선택", full: "전체 화면" };
+  function fillSettings(panel) {
+    const doc = root.document;
+    panel.replaceChildren();
+    const group = (title, name, options, current, onPick) => {
+      const set = doc.createElement("fieldset");
+      const legend = doc.createElement("legend");
+      legend.textContent = title;
+      set.append(legend);
+      for (const [value, label] of options) {
+        const row = doc.createElement("label");
+        const input = doc.createElement("input");
+        input.type = "radio";
+        input.name = name;
+        input.value = value;
+        input.checked = value === current;
+        input.addEventListener("change", () => onPick(value));
+        row.append(input, ` ${label}`);
+        set.append(row);
+      }
+      panel.append(set);
+    };
+    group("에이전트의 화면 캡처", "agentlink-mode",
+      [["ask", "매번 물어보기"], ["always", "항상 허용"], ["never", "거부"]], captureMode(), setCaptureMode);
+    group("캡처 범위 (에이전트가 정하지 않을 때)", "agentlink-scope",
+      [["select", "보낼 영역을 직접 드래그"], ["full", "기본적으로 전체 화면"]], captureScope(), setCaptureScope);
+    const note = doc.createElement("p");
+    note.textContent = "에이전트가 패널이나 좌표를 지정하면 그 부분만 캡처합니다.";
+    panel.append(note);
+  }
+
+  function toggleSettings(force) {
+    const doc = root.document;
+    let panel = doc.getElementById("agentlink-settings");
+    const open = force ?? !panel;
+    if (!open) { panel?.remove(); doc.removeEventListener("pointerdown", closeOutside, true); return; }
+    if (panel) return;
+    panel = doc.createElement("div");
+    panel.id = "agentlink-settings";
+    panel.className = "agentlink-settings";
+    panel.dataset.agentlinkUi = "1";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "화면 캡처 설정");
+    fillSettings(panel);
+    doc.body.append(panel);
+    doc.addEventListener("pointerdown", closeOutside, true);
+  }
+
+  function closeOutside(e) {
+    if (e.target.closest?.("#agentlink-settings, #agentlink-indicator")) return;
+    toggleSettings(false);
   }
 
   return {
-    PROTOCOL, start, stop, sendContext, setCaptureMode, captureMode,
+    PROTOCOL, start, stop, sendContext, setCaptureMode, captureMode, setCaptureScope, captureScope,
     isReady: () => state.ready,
     // exported for tests / interop checks
     _internal: { b64e, b64d, transcriptHash, deriveKeys, makeChannel, clientHello, diffContexts, packPlaintext, unpackPlaintext },

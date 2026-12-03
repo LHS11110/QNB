@@ -2887,6 +2887,37 @@ html[data-ide-theme="dark"] .viz-own-id { color: #a5b4fc; }
   background: var(--surface); color: var(--text); font: inherit; cursor: pointer;
 }
 .agentlink-consent-actions button:hover { background: var(--surface-hover); }
+.agentlink-settings {
+  position: fixed; right: 10px; bottom: 38px; z-index: 1000; width: 260px;
+  padding: 10px 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .18); font: 12px/1.5 var(--font);
+}
+.agentlink-settings fieldset { border: 0; margin: 0 0 8px; padding: 0; }
+.agentlink-settings legend { font-weight: 600; margin-bottom: 2px; }
+.agentlink-settings label { display: block; cursor: pointer; padding: 1px 0; }
+.agentlink-settings p { margin: 4px 0 0; color: var(--muted); }
+.agentlink-picker {
+  position: fixed; inset: 0; z-index: 1100; cursor: crosshair;
+  background: rgba(0, 0, 0, .18); user-select: none; touch-action: none;
+}
+.agentlink-picker-box {
+  position: fixed; border: 2px solid #3b82f6; background: rgba(59, 130, 246, .12);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, .22); pointer-events: none;
+}
+.agentlink-picker-bar {
+  position: fixed; top: 12px; left: 12px; right: 12px; width: max-content; margin: 0 auto;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: calc(100vw - 24px);
+  padding: 8px 12px; border-radius: var(--radius-pill); cursor: default;
+  border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .2); font: 13px/1.4 var(--font);
+}
+.agentlink-picker-bar button {
+  padding: 3px 10px; border-radius: var(--radius-pill); border: 1px solid var(--line);
+  background: var(--surface); color: var(--text); font: inherit; cursor: pointer;
+}
+.agentlink-picker-bar button:hover { background: var(--surface-hover); }
+.agentlink-picker-bar .agentlink-picker-cancel { color: var(--red); }
 .agentlink-toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 1000;
   padding: 6px 14px; border-radius: var(--radius-pill);

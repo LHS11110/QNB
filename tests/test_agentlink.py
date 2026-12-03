@@ -189,6 +189,42 @@ class HubTests(Reset):
         agentlink.hub.set_capture_mode(7, "tab", "never")
         self.assertIn("거부", agentlink.hub.request_capture(7, timeout=0.1)["error"])
 
+    def test_capture_area_rect_and_scope_reach_the_tab_and_back(self):
+        hub = agentlink.hub
+        outbox = hub.attach(7, "tab", 7)
+        self.assertEqual(hub.links(7)[0]["captureScope"], "select")
+        hub.set_capture_mode(7, "tab", None, "full")
+        hub.set_capture_mode(7, "tab", "always", "sideways")   # an unknown scope is ignored
+        self.assertEqual((hub.links(7)[0]["capture"], hub.links(7)[0]["captureScope"]), ("always", "full"))
+        seen = []
+
+        def browser():
+            while not outbox:
+                time.sleep(0.01)
+            req = outbox.popleft()
+            seen.append(req)
+            hub.resolve_capture(7, "tab", req["reqId"], {
+                "ok": True, "mime": "image/jpeg", "width": 10, "height": 5,
+                "region": {"x": 10, "y": 20, "width": 300, "height": 200, "area": "selection", "extra": 1}}, JPEG)
+
+        threading.Thread(target=browser).start()
+        result = hub.request_capture(7, timeout=3, area="editor", rect={"x": 1, "y": 2, "width": 30, "height": 40})
+        self.assertEqual((seen[0]["area"], seen[0]["rect"]), ("editor", {"x": 1, "y": 2, "width": 30, "height": 40}))
+        self.assertEqual(result["region"], {"x": 10, "y": 20, "width": 300, "height": 200, "area": "selection"})
+        threading.Thread(target=browser).start()
+        hub.request_capture(7, timeout=3, area="everything")
+        self.assertEqual((seen[1]["area"], seen[1]["rect"]), ("auto", None))
+
+    def test_capture_rect_validation(self):
+        self.assertIsNone(agentlink.capture_rect(None))
+        self.assertEqual(agentlink.capture_rect({"x": 0, "y": 5.7, "width": 100, "height": 80}),
+                         {"x": 0, "y": 5, "width": 100, "height": 80})
+        for bad in ({"x": 0, "y": 0, "width": 2, "height": 80}, {"x": -1, "y": 0, "width": 20, "height": 20},
+                    {"x": 0, "y": 0, "width": 20}, {"x": 0, "y": 0, "width": 20, "height": 20, "z": 1},
+                    {"x": True, "y": 0, "width": 20, "height": 20}, [0, 0, 20, 20]):
+            with self.assertRaises(ValueError, msg=bad):
+                agentlink.capture_rect(bad)
+
     def test_detach_fails_pending_capture(self):
         agentlink.hub.attach(7, "tab", 7)
         threading.Timer(0.05, lambda: agentlink.hub.detach(7, "tab")).start()
@@ -265,10 +301,15 @@ class EndToEndTests(Reset):
             request, _ = channel.open(ws.sent.get(timeout=5))
             self.assertEqual(request["type"], "capture")
             self.assertEqual(request["format"], "jpeg")
+            self.assertEqual((request["area"], request["rect"]), ("auto", None))
             ws.inbox.put(channel.seal({"type": "capture_result", "reqId": request["reqId"], "ok": True,
                                        "mime": "image/jpeg", "width": 640, "height": 400}, JPEG))
 
         threading.Thread(target=browser, daemon=True).start()
+        bad = tool("qnb_capture_screen", {"area": "desk"})
+        self.assertTrue(bad["isError"])
+        bad = tool("qnb_capture_screen", {"rect": {"x": 0, "y": 0, "width": 1, "height": 1}})
+        self.assertTrue(bad["isError"])
         result = tool("qnb_capture_screen", {"max_width": 640, "timeout_seconds": 5})
         self.assertFalse(result["isError"], result)
         image = result["content"][1]

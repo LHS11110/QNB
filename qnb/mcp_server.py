@@ -87,13 +87,21 @@ EDITOR_TOOLS = [
     },
     {
         "name": "qnb_capture_screen",
-        "description": "사용자의 브라우저 탭에 지금 화면을 캡처해 달라고 요청하고 그 이미지를 반환합니다. 요청은 암호화된 링크로 "
-                       "전달되며, 사용자가 '항상 허용'하지 않았다면 브라우저에 허용 여부를 묻는 알림이 뜹니다(거부·시간 초과 시 "
-                       "오류). 화면 캡처는 사용자에게 표시됩니다.",
+        "description": "이 MCP 토큰 사용자의 브라우저 탭에 지금 화면을 캡처해 달라고 요청하고 그 이미지를 반환합니다. 요청은 "
+                       "암호화된 링크로 전달되며, 사용자가 '항상 허용'하지 않았다면 브라우저에 허용 여부를 묻는 알림이 뜹니다(거부·시간 "
+                       "초과 시 오류). area를 생략(auto)하면 사용자 설정을 따릅니다: '영역 선택'이면 사용자가 보낼 부분을 드래그하고, "
+                       "'전체 화면'이면 화면 전체를 보냅니다. area에 패널 이름을 주거나 rect로 좌표를 주면 그 부분만 캡처합니다. "
+                       "결과의 region이 실제로 캡처한 부분입니다. 화면 캡처는 사용자에게 표시됩니다.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string", "description": "캡처할 브라우저 탭 (생략하면 가장 최근에 포커스된 탭)"},
+                "area": {"type": "string", "enum": list(agentlink.CAPTURE_AREAS), "default": "auto",
+                         "description": "auto: 사용자 설정(영역 선택 또는 전체), full: 화면 전체, editor/sidebar/visualizer/terminal: 그 패널만"},
+                "rect": {"type": "object", "description": "이 부분만 캡처 (브라우저 화면 CSS 픽셀, area보다 우선)",
+                         "properties": {"x": {"type": "number"}, "y": {"type": "number"},
+                                        "width": {"type": "number"}, "height": {"type": "number"}},
+                         "required": ["x", "y", "width", "height"]},
                 "format": {"type": "string", "enum": ["jpeg", "png", "webp"], "default": "jpeg"},
                 "max_width": {"type": "integer", "minimum": 320, "maximum": 2560, "default": 1280},
                 "quality": {"type": "number", "minimum": 0.3, "maximum": 1, "default": 0.8},
@@ -446,7 +454,7 @@ def _editor_snapshot(workspace, actor, *, include_visible=True, include_selectio
         "encryption": "ECDH P-256 + HKDF-SHA256 + AES-256-GCM",
         "latestEventSeq": agentlink.hub.latest_seq(account_id),
         "tabs": [{"sessionId": l["sessionId"], "openFiles": l["openFiles"], "activePath": l["activePath"],
-                  "capture": l["capture"], "workspaceOwnerId": l["workspaceOwnerId"],
+                  "capture": l["capture"], "captureScope": l["captureScope"], "workspaceOwnerId": l["workspaceOwnerId"],
                   "connectedAt": round(l["connectedAt"], 3)} for l in links],
     }
     if not snap["connected"]:
@@ -488,10 +496,17 @@ def _capture_screen(args, actor):
     fmt = args.get("format") or "jpeg"
     if fmt not in agentlink.CAPTURE_FORMATS:
         raise RequestError("format은 jpeg, png, webp 중 하나여야 합니다.")
+    area = args.get("area") or "auto"
+    if area not in agentlink.CAPTURE_AREAS:
+        raise RequestError("area는 " + ", ".join(agentlink.CAPTURE_AREAS) + " 중 하나여야 합니다.")
+    try:
+        rect = agentlink.capture_rect(args.get("rect"))
+    except ValueError as err:
+        raise RequestError(str(err)) from None
     result = agentlink.hub.request_capture(
         actor.get("accountId"), session_id=args.get("session_id") or None, fmt=fmt,
         max_width=int(_number(args.get("max_width"), 1280, 320, 2560)),
-        quality=float(_number(args.get("quality"), 0.8, 0.3, 1.0)),
+        quality=float(_number(args.get("quality"), 0.8, 0.3, 1.0)), area=area, rect=rect,
         timeout=float(_number(args.get("timeout_seconds"), 30.0, 3.0, 60.0)))
     if not result.get("ok"):
         return result

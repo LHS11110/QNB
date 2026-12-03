@@ -56,6 +56,8 @@ MAX_EVENTS = 2000                     # per account
 MAX_SEQ = 2 ** 48                     # far below the 2^64 nonce space; reconnect long before
 DIR_C2S, DIR_S2C = 1, 2
 CAPTURE_FORMATS = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+CAPTURE_AREAS = ("auto", "full", "editor", "sidebar", "visualizer", "terminal")
+CAPTURE_SCOPES = ("select", "full")  # what an "auto" capture takes: the part the user drags, or the whole screen
 IMAGE_MAGIC = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n", "image/webp": b"RIFF"}
 EVENT_KINDS = ("file_open", "file_close", "file_focus", "cursor", "selection", "scroll",
                "window_focus", "window_blur", "visibility", "view")
@@ -336,7 +338,7 @@ class AgentLinkHub:
             acc["links"][session_id] = {
                 "sessionId": session_id, "workspaceOwnerId": workspace_owner_id, "outbox": outbox,
                 "connectedAt": time.time(), "lastEventAt": None, "openFiles": [], "activePath": None,
-                "capture": "ask", "nickname": (actor or {}).get("nickname"),
+                "capture": "ask", "captureScope": "select", "nickname": (actor or {}).get("nickname"),
             }
         self._record(account_id, session_id, {"kind": "link_open"}, workspace_owner_id)
         return outbox
@@ -409,13 +411,15 @@ class AgentLinkHub:
             if context.get("path"):
                 link["activePath"] = context["path"]
 
-    def set_capture_mode(self, account_id, session_id, mode):
-        if mode not in ("ask", "always", "never"):
-            return
+    def set_capture_mode(self, account_id, session_id, mode, scope=None):
         with self._cond:
             link = (self._accounts.get(account_id) or {"links": {}})["links"].get(session_id)
-            if link is not None:
+            if link is None:
+                return
+            if mode in ("ask", "always", "never"):
                 link["capture"] = mode
+            if scope in CAPTURE_SCOPES:
+                link["captureScope"] = scope
 
     def events(self, account_id, *, since=0, kinds=None, path=None, session_id=None, limit=100):
         with self._cond:
@@ -464,7 +468,13 @@ class AgentLinkHub:
             return links[active["sessionId"]]
         return max(links.values(), key=lambda l: (l["lastEventAt"] or 0, l["connectedAt"]))
 
-    def request_capture(self, account_id, *, session_id=None, fmt="jpeg", max_width=1280, quality=0.8, timeout=30.0):
+    def request_capture(self, account_id, *, session_id=None, fmt="jpeg", max_width=1280, quality=0.8, timeout=30.0,
+                        area="auto", rect=None):
+        """Ask one of this account's tabs for a picture. ``area`` "auto" follows the tab's own setting
+        (the user drags the part to send, or the whole screen); "full" or a panel name takes that
+        without asking where; ``rect`` (viewport CSS pixels) takes exactly that part."""
+        if area not in CAPTURE_AREAS:
+            area = "auto"
         link = self._choose_link(account_id, session_id)
         if link is None:
             return {"ok": False, "error": "암호화 링크로 연결된 IDE 탭이 없습니다. 브라우저에서 QNB IDE를 여세요."}
@@ -476,7 +486,7 @@ class AgentLinkHub:
         with self._cond:
             self._pending[req_id] = pending
             link["outbox"].append({"type": "capture", "reqId": req_id, "format": fmt,
-                                   "maxWidth": max_width, "quality": quality,
+                                   "maxWidth": max_width, "quality": quality, "area": area, "rect": rect,
                                    "deadlineMs": int(timeout * 1000)})
         self._record(account_id, link["sessionId"], {"kind": "capture_request", "reqId": req_id},
                      link["workspaceOwnerId"])
@@ -505,7 +515,8 @@ class AgentLinkHub:
                           "height": editorctx._int(result.get("height"), 1, 16384),
                           "devicePixelRatio": result.get("devicePixelRatio") if isinstance(
                               result.get("devicePixelRatio"), (int, float)) else None,
-                          "viewport": result.get("viewport") if isinstance(result.get("viewport"), dict) else None}
+                          "viewport": result.get("viewport") if isinstance(result.get("viewport"), dict) else None,
+                          "region": _region(result.get("region"))}
         else:
             result = {"ok": False, "error": _str(result.get("error"), 300) or "화면 캡처에 실패했습니다.",
                       "denied": bool(result.get("denied"))}
@@ -521,6 +532,30 @@ class AgentLinkHub:
                 p.result = {"ok": False, "error": "reset"}
                 p.event.set()
             self._pending.clear()
+
+
+def _region(raw):
+    """The part of the screen a capture shows, as the tab reports it (viewport CSS pixels)."""
+    if not isinstance(raw, dict):
+        return None
+    region = {key: editorctx._int(raw.get(key), 0, 16384) for key in ("x", "y", "width", "height")}
+    region["area"] = raw.get("area") if raw.get("area") in CAPTURE_AREAS + ("selection", "rect") else "full"
+    return region
+
+
+def capture_rect(raw):
+    """Validate an agent's ``rect`` argument: {x, y, width, height} in viewport CSS pixels, or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"x", "y", "width", "height"}:
+        raise ValueError("rect는 {x, y, width, height} 객체여야 합니다.")
+    out = {}
+    for key, low in (("x", 0), ("y", 0), ("width", 8), ("height", 8)):
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= 16384:
+            raise ValueError(f"rect.{key}는 {low}~16384 사이의 숫자여야 합니다.")
+        out[key] = int(value)
+    return out
 
 
 tickets = TicketStore()
@@ -590,7 +625,7 @@ def _dispatch(channel, ws, account_id, session_id, workspace, message, attachmen
         if message.get("reqId") is not None:
             ws.send(channel.seal({"type": "ack", "replyTo": message.get("reqId"), "version": res["version"]}))
     elif kind == "capture_mode":
-        hub.set_capture_mode(account_id, session_id, message.get("mode"))
+        hub.set_capture_mode(account_id, session_id, message.get("mode"), message.get("scope"))
     elif kind == "capture_result":
         hub.resolve_capture(account_id, session_id, message.get("reqId"), message, attachment)
     # unknown message types are ignored so newer tabs keep working with an older server
