@@ -150,8 +150,11 @@ class PostgresDialect:
         conn.execute(f"DROP SCHEMA IF EXISTS {self.q(SCHEMA)} CASCADE")
 
 
-def parse_mysql_url(url):
-    """Connection arguments for PyMySQL from ``mysql://user:pass@host:port/db?ssl_ca=…&unix_socket=…``."""
+def parse_mysql_url(url, default_database="qnb"):
+    """Connection arguments for PyMySQL from ``mysql://user:pass@host:port/db?ssl_ca=…&unix_socket=…``.
+
+    Without a database in the URL, ``default_database`` is used (None: connect to none, as the
+    categorical store does — it addresses its per-account databases by name)."""
     parts = urlsplit(url)
     if parts.scheme not in ("mysql", "mysql+pymysql"):
         raise ValueError("MySQL 연결 URL은 mysql://로 시작해야 합니다.")
@@ -161,14 +164,15 @@ def parse_mysql_url(url):
         "port": parts.port or 3306,
         "user": unquote(parts.username or ""),
         "password": unquote(parts.password or ""),
-        "database": unquote(parts.path.lstrip("/")) or "qnb",
+        "database": unquote(parts.path.lstrip("/")) or default_database,
         "charset": "utf8mb4",
     }
     if query.get("unix_socket"):
         args["unix_socket"] = query["unix_socket"]
     if query.get("ssl_ca"):
         # verify the certificate chain and the host name, like libpq's sslmode=verify-full
-        args["ssl"] = {"ca": query["ssl_ca"]}
+        # keyword form: PyMySQL 1.2 ignores the CA of an ssl={"ca": …} dict combined with ssl_verify_*
+        args["ssl_ca"] = query["ssl_ca"]
         args["ssl_verify_cert"] = True
         args["ssl_verify_identity"] = query.get("ssl_verify_identity", "true") != "false"
     return args
@@ -184,8 +188,8 @@ class MySQLDialect(PostgresDialect):
         self._pymysql = pymysql
         self.Error = pymysql.Error
 
-    def connect(self, dsn, timeout=5):
-        conn = self._pymysql.connect(**parse_mysql_url(dsn), connect_timeout=timeout, read_timeout=60,
+    def connect(self, dsn, timeout=5, default_database="qnb"):
+        conn = self._pymysql.connect(**parse_mysql_url(dsn, default_database), connect_timeout=timeout, read_timeout=60,
                                      write_timeout=60, autocommit=True)
         with conn.cursor() as cursor:  # strict: never silently truncate or coerce a value
             cursor.execute("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,ONLY_FULL_GROUP_BY'")

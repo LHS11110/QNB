@@ -1,5 +1,8 @@
 """Materialize categorical database instances in the designated PostgreSQL database.
 
+With ``QNB_PERSISTENCE=mysql`` the store is MySQL instead (qnb/catdb_mysql.py, same interface);
+:func:`Session` and :func:`session_for` pick the implementation.
+
 The store is a PostgreSQL server reserved for categorical databases (``QNB_CATDB_DSN``), separate
 from the SQLite account store and the proof-journal PostgreSQL. Each account and declared
 ``database <name>`` owns one PostgreSQL schema ``qnb_<account>_<name>``. An instance ``I`` of a
@@ -37,22 +40,27 @@ class StoreError(Exception):
     pass
 
 
+def mysql():
+    from . import appdb
+    return appdb.persistence() == "mysql"
+
+
 def dsn():
     """The categorical databases live on the same relational backend as everything else."""
     from . import dbbackend
     backend = dbbackend.active()
     if backend is not None:
         return backend.catdb_dsn
-    return os.environ.get("QNB_CATDB_DSN", "").strip()
+    return os.environ.get("QNB_CATDB_URL" if mysql() else "QNB_CATDB_DSN", "").strip()
 
 
 def configured():
     return bool(dsn())
 
 
-def connect():
+def connect(target=None):
     try:
-        return psycopg.connect(dsn(), connect_timeout=5, options="-c statement_timeout=15000")
+        return psycopg.connect(target or dsn(), connect_timeout=5, options="-c statement_timeout=15000")
     except psycopg.Error as exc:
         raise StoreError(f"범주형 데이터베이스에 연결하지 못했습니다: {exc}") from exc
 
@@ -116,11 +124,12 @@ def _violations_sql(ns, instance, definition):
     return sql.SQL(" UNION ALL ").join(parts)
 
 
-class Session:
+class PostgresSession:
     """The store as seen by one account; passed to :func:`qnb.category.verify_and_visualize`."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, url=None):
         self.owner = int(owner)
+        self._url = url
 
     # -- helpers ----------------------------------------------------------------
 
@@ -230,7 +239,7 @@ class Session:
     def apply(self, plan):
         """Apply store/drop operations in one transaction; nothing changes if any step fails."""
         report = []
-        with connect() as connection:
+        with connect(self._url) as connection:
             try:
                 with connection.transaction(), connection.cursor() as cursor:
                     self._lock(cursor)
@@ -276,7 +285,7 @@ class Session:
 
     def load(self, database, instance):
         ns = namespace(self.owner, database)
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             if not self._exists(cursor, ns):
                 return None
             cursor.execute(sql.SQL("SELECT definition FROM {} WHERE instance = %s").format(sql.Identifier(ns, CATALOG)), (instance,))
@@ -300,7 +309,7 @@ class Session:
     def overview(self):
         prefix = f"qnb_{self.owner}_"
         databases = []
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT nspname FROM pg_namespace WHERE starts_with(nspname, %s) ORDER BY nspname", (prefix,))
             for (ns,) in cursor.fetchall():
@@ -342,7 +351,7 @@ class Session:
 
     def migrations(self, database, limit=50):
         ns = namespace(self.owner, database)
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             if not self._exists(cursor, ns):
                 raise StoreError("해당 데이터베이스가 없습니다.")
             return self._read_migrations(cursor, ns, max(1, min(200, int(limit))))
@@ -354,7 +363,7 @@ class Session:
             raise StoreError(f"`{instance}`에 entity `{entity}`가 없습니다.")
         cols = [fk for fk, (src, _) in record["fks"].items() if src == entity]
         cols += [a for a, (src, _) in record["attrs"].items() if src == entity]
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(ns, table_name(instance, entity))))
             total = cursor.fetchone()[0]
             cursor.execute(sql.SQL("SELECT {} FROM {} ORDER BY id OFFSET %s LIMIT %s").format(
@@ -368,7 +377,7 @@ class Session:
         """Re-run the path equations inside the database (foreign keys are enforced by PostgreSQL)."""
         ns = namespace(self.owner, database)
         self._definition(ns, instance)
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT equation, entity, row_id, lhs, rhs FROM {} LIMIT 200").format(
                 sql.Identifier(ns, violations_view(instance))))
             broken = [dict(zip(("equation", "entity", "row", "lhs", "rhs"), r)) for r in cursor.fetchall()]
@@ -378,7 +387,7 @@ class Session:
         return self.apply([{"op": "drop", "database": database, "instance": instance}])[0]
 
     def _definition(self, ns, instance):
-        with connect() as connection, connection.cursor() as cursor:
+        with connect(self._url) as connection, connection.cursor() as cursor:
             if not self._exists(cursor, ns):
                 raise StoreError("해당 데이터베이스가 없습니다.")
             cursor.execute(sql.SQL("SELECT definition FROM {} WHERE instance = %s").format(sql.Identifier(ns, CATALOG)), (instance,))
@@ -388,7 +397,25 @@ class Session:
         return row[0]
 
 
+def Session(owner, url=None):  # noqa: N802 - kept as the constructor-like name callers use
+    """The account's store on the configured backend (PostgreSQL, or MySQL with QNB_PERSISTENCE=mysql)."""
+    if mysql():
+        from . import catdb_mysql
+        return catdb_mysql.Session(owner, url)
+    return PostgresSession(owner, url)
+
+
 def session_for(owner):
     """Return the account's store session, or None when no categorical database is designated."""
     return Session(owner) if configured() else None
+
+
+def postgres_namespaces(url):
+    """Every (owner, database) on a PostgreSQL categorical store."""
+    import re
+    with connect(url) as connection:
+        names = [r[0] for r in connection.execute(
+            "SELECT nspname FROM pg_namespace WHERE nspname LIKE 'qnb\\_%' ESCAPE '\\'").fetchall()]
+    found = [re.match(r"^qnb_(\d+)_([a-z][a-z0-9_]{0,23})$", n) for n in names]
+    return sorted((int(m.group(1)), m.group(2)) for m in found if m)
 

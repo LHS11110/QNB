@@ -3,7 +3,8 @@
 QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운영 환경은 PostgreSQL(Aurora `frelog` 클러스터)을 쓰고, MySQL로 바꿀 준비가 되어 있습니다.
 
 - 앱 데이터: 계정, 세션, 채팅, 일정, 정리, 공동 편집 등.
-- 범주형 DB(`.cat` 파일이 만드는 계정별 테이블)는 계속 PostgreSQL에 둡니다. 지연 외래 키(`DEFERRABLE INITIALLY DEFERRED`), 계정별 스키마, 뷰를 쓰기 때문입니다.
+- 범주형 DB(`.cat` 파일이 만드는 계정별 테이블)도 같은 쪽에 둡니다. `QNB_PERSISTENCE=mysql`이면 둘 다 MySQL, 아니면 둘 다 PostgreSQL입니다. MySQL 구현은 `qnb/catdb_mysql.py`, PostgreSQL 구현은 `qnb/catdb_store.py`입니다.
+- **RDS MySQL 준비 상태:** Aurora MySQL `qed-notebook`(MySQL 8.0.42)에 데이터베이스 `qnb`와 사용자 `qnb`, `qnb_catalog`를 만들었습니다. 앱 테이블도 빈 상태로 만들어 두었습니다. 연결 URL은 서버의 `.env`에 있고, `QNB_PERSISTENCE=mysql` 한 줄만 켜면 전환됩니다.
 
 ## 저장 구조
 
@@ -29,8 +30,11 @@ QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운�
 | `QNB_PERSISTENCE` | `postgres`(기본) 또는 `mysql`: 앱 DB 종류 |
 | `QNB_CLOUD_MYSQL_URL` | RDS MySQL 연결 URL (`mysql`일 때) |
 | `QNB_CLOUD_POSTGRES_DSN` | RDS PostgreSQL DSN (`postgres`일 때, 그리고 MySQL로 옮길 때 원본) |
-| `QNB_CLOUD_CATDB_DSN` | 범주형 DB(PostgreSQL). 클라우드 앱 DB와 함께 설정해야 합니다 |
-| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 컨테이너(Unix 소켓). 기본값이 있습니다 |
+| `QNB_CLOUD_CATDB_URL` | 범주형 DB의 RDS MySQL 연결 URL (`mysql`일 때). 데이터베이스 이름 없이 씁니다 |
+| `QNB_CLOUD_CATDB_DSN` | 범주형 DB의 RDS PostgreSQL DSN (`postgres`일 때, 그리고 MySQL로 옮길 때 원본) |
+| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL`, `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 컨테이너(Unix 소켓). 기본값이 있습니다 |
+
+클라우드의 앱 DB와 범주형 DB는 함께 설정하거나 함께 비웁니다. 관계형 DB는 한쪽에만 두기 때문입니다.
 
 MySQL URL 형식은 다음과 같습니다. 비밀번호의 특수문자는 URL 인코딩합니다.
 
@@ -78,14 +82,27 @@ class MySQLDialect(PostgresDialect):
 2. **DB와 사용자 만들기:** 마스터 사용자로 [`deploy/rds/init-mysql.sql`](../deploy/rds/init-mysql.sql)을 실행합니다(실행 명령은 파일 머리말에 있습니다).
    - `qnb` 데이터베이스를 `utf8mb4_bin`으로 만듭니다.
    - SSL 필수인 `qnb` 사용자를 만들고, `qnb.*`에만 권한을 줍니다.
-3. **설정:** `.env`에 `QNB_PERSISTENCE=mysql`과 `QNB_CLOUD_MYSQL_URL=...`을 넣습니다. `QNB_CLOUD_CATDB_DSN`은 그대로 둡니다.
+3. **설정:** `.env`에 `QNB_PERSISTENCE=mysql`, `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 넣습니다. PostgreSQL DSN은 데이터를 옮겨 올 원본이므로 그대로 둡니다.
 4. **재시작:** `docker compose up -d --build web`. 첫 시작 때 MySQL이 비어 있으면 앱 데이터를 PostgreSQL에서 MySQL로 자동으로 옮깁니다(`memdb.bootstrap`).
    - 원본은 같은 쪽의 PostgreSQL입니다. 클라우드 PostgreSQL에 연결되면 거기서, 아니면 로컬에서 가져옵니다.
    - 가장 최신 데이터가 있는 클라우드 PostgreSQL에 연결할 수 없으면, 옛 데이터로 옮기지 않고 기다립니다.
+   - 범주형 DB도 이어서 옮깁니다(`memdb.migrate_categorical`). 끝나면 앱 데이터의 `app_secrets`에 표시를 남겨 한 번만 실행합니다. 그래서 나중에 지운 범주형 DB가 PostgreSQL에서 되살아나지 않습니다.
    - PostgreSQL은 건드리지 않습니다.
+   - 2026-12-03에 운영 데이터로 미리 해 보았습니다. 앱 데이터 285행과 범주형 인스턴스 5개가 MySQL에서 그대로 읽혔고, 확인 후 MySQL은 다시 비웠습니다.
 5. **되돌리기:** `QNB_PERSISTENCE=postgres`로 바꾸면 PostgreSQL로 돌아갑니다. 단, MySQL에서 바뀐 내용은 PostgreSQL로 옮겨지지 않습니다.
 
-RDS 없이 MySQL을 쓰려면 `docker compose --profile mysql up -d`로 로컬 `mysql` 컨테이너(8.4)를 함께 띄웁니다. 이 컨테이너는 네트워크 없이 Unix 소켓으로만 접근할 수 있습니다.
+RDS 없이 MySQL을 쓰려면 `docker compose --profile mysql up -d`로 로컬 `mysql` 컨테이너(8.4)를 함께 띄웁니다. 이 컨테이너는 네트워크 없이 Unix 소켓으로만 접근할 수 있습니다. 범주형 DB 사용자는 처음 시작할 때 `deploy/mysql/init-local.sh`가 만듭니다.
+
+### RDS MySQL의 사용자와 권한
+
+| 사용자 | 권한 | 용도 |
+|---|---|---|
+| `qnb` | `qnb.*`에 SELECT·INSERT·UPDATE·DELETE·CREATE·ALTER·DROP·INDEX, `REQUIRE SSL` | 앱 DB |
+| `qnb_catalog` | `` `qnb\_%`.* ``에 위 권한과 REFERENCES·CREATE VIEW·SHOW VIEW, `REQUIRE SSL` | 계정별 범주형 DB를 만들고 지움 |
+
+`qnb\_%`는 `qnb_`로 시작하는 이름에만 맞고 `qnb` 자체에는 맞지 않습니다. 그래서 두 사용자는 서로의 데이터에 접근할 수 없습니다(실제 RDS에서 확인).
+
+**Python 3.13과 인증서:** 웹 컨테이너의 Python 3.13은 표준을 따르지 않는 인증서를 거부합니다. MySQL이 스스로 만든 인증서(Authority Key Identifier 없음)가 그 예입니다. RDS 인증서는 문제가 없습니다. PyMySQL 1.2에서는 CA를 `ssl={"ca": …}` 형태로 주면 무시되므로, `ssl_ca=` 인자로 넘깁니다(`appdb.parse_mysql_url`).
 
 ## 2. 테이블 구조와 ERD
 
@@ -210,6 +227,45 @@ erDiagram
 - **기본 키:** 위 표와 ERD의 기본 키는 SQLite에서의 키입니다. RDS 미러에서는 모든 테이블의 기본 키가 `_rowid`이고, 원래 키는 일반 열로 저장됩니다.
 - **외래 키가 없는 테이블:** `app_secrets`, `auth_challenges`, `proof_sync_queue`, `proof_sync_offsets`, `staged_doc_updates`는 외래 키가 없습니다. 이 중 `staged_doc_updates`는 `doc_id` 값으로 `staged_docs`를 가리킵니다(ERD에 표시).
 
+### 범주형 DB 테이블 (MySQL, `qnb/catdb_mysql.py`)
+
+`.cat` 파일에서 `database hr`를 선언하고 `instance I : Emp in hr`로 저장하면, 계정 `<n>`마다 MySQL 데이터베이스 `qnb_<n>_hr`가 생깁니다(PostgreSQL에서는 같은 이름의 스키마). 그 안의 구성은 다음과 같습니다.
+
+| 객체 | 구조 |
+|---|---|
+| `I.<Entity>` (entity마다) | `id VARCHAR(512) PRIMARY KEY`, 외래 키 열(`VARCHAR(512) NOT NULL`, 대상 entity 테이블의 `id` 참조), 속성 열(`String`→`LONGTEXT`, `Int`→`BIGINT`, `Float`→`DOUBLE`, `Bool`→`BOOLEAN`) |
+| `I$violations` (뷰) | `equation`, `entity`, `row_id`, `lhs`, `rhs`: 경로 등식을 어기는 행을 DB 안에서 다시 계산 |
+| `_qnb_instances` | `instance` PK, `schema_name`, `definition JSON`, `origin`, `row_counts JSON`, `updated_at` |
+| `_qnb_migrations` | `id` AUTO_INCREMENT PK, 원본/대상 인스턴스와 스키마, `operator`(Δ/Σ/Π), `mapping_def JSON`, `summary JSON`, `created_at` |
+
+```mermaid
+erDiagram
+    "I.Department" ||--o{ "I.Employee" : "worksIn"
+    "I.Employee" ||--o{ "I.Employee" : "manager"
+    "I.Employee" ||--o{ "I.Department" : "secretary"
+    "_qnb_instances" ||--|{ "I.Employee" : "definition이 기술"
+    "I.Employee" {
+        VARCHAR id PK
+        VARCHAR manager FK
+        VARCHAR worksIn FK
+        LONGTEXT name
+        BIGINT salary
+    }
+    "I.Department" {
+        VARCHAR id PK
+        VARCHAR secretary FK
+        LONGTEXT title
+    }
+    "_qnb_instances" {
+        VARCHAR instance PK
+        VARCHAR schema_name
+        JSON definition
+        JSON row_counts
+    }
+```
+
+예시는 README의 `Emp` 스키마(`Employee`, `Department`)입니다. 외래 키가 순환할 수 있으므로(직원 → 부서 → 비서인 직원), MySQL에서는 행을 넣는 동안 외래 키 검사를 끄고 넣은 뒤 쿼리로 확인합니다(아래 SQL).
+
 ## 3. 실제로 쓰는 주요 SQL
 
 ### 앱이 메모리 SQLite에 실행하는 SQL
@@ -314,3 +370,55 @@ PostgreSQL에서는 같은 일을 다음과 같이 합니다.
 | `INSERT … AS new ON DUPLICATE KEY UPDATE` | `INSERT … ON CONFLICT (_rowid) DO UPDATE SET c = excluded.c` |
 | `DELETE … WHERE _rowid IN (…)` | `DELETE … WHERE _rowid = ANY(%s)` |
 | 버퍼 없는 커서 | 서버 측 커서 |
+
+### 범주형 DB에 실행하는 SQL (MySQL, `qnb/catdb_mysql.py`)
+
+`instance … in <db>` 하나를 저장할 때 실행하는 SQL입니다. MySQL은 `CREATE`·`DROP`·`RENAME` 같은 DDL을 실행하면 바로 커밋하므로, 한 실행 전체를 트랜잭션 하나로 묶을 수 없습니다. 그래서 다음 순서를 따르고, 중간에 실패하면 지금까지 한 단계를 거꾸로 되돌립니다.
+
+1. 같은 이름의 인스턴스가 있으면 그 테이블을 옆으로 옮겨 둡니다.
+2. 새 테이블을 만들고, 행을 넣고, 검사합니다.
+3. 카탈로그 행을 트랜잭션 하나로 씁니다.
+4. 옮겨 둔 옛 테이블을 지웁니다.
+
+```sql
+SELECT GET_LOCK('qnb_catdb_<계정>', 15);                       -- 같은 계정의 저장 작업은 한 번에 하나
+SET SESSION FOREIGN_KEY_CHECKS = 0;                          -- 순환하는 외래 키도 넣을 수 있게
+CREATE DATABASE IF NOT EXISTS `qnb_7_hr` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+-- 1) 기존 인스턴스를 옆으로 (RENAME은 원자적이고, 외래 키가 바뀐 이름을 따라감)
+DROP VIEW IF EXISTS `qnb_7_hr`.`I$violations`;
+RENAME TABLE `qnb_7_hr`.`I.Employee` TO `qnb_7_hr`.`_qnb_old_3f9a…`, `qnb_7_hr`.`I.Department` TO `qnb_7_hr`.`_qnb_old_c1d2…`;
+-- 2) 새 테이블 (제약 이름을 직접 지정: 자동 이름 `<테이블>_ibfk_N`은 테이블 이름을 56자로 제한함)
+CREATE TABLE `qnb_7_hr`.`I.Employee` (id VARCHAR(512) PRIMARY KEY, `manager` VARCHAR(512) NOT NULL,
+    `worksIn` VARCHAR(512) NOT NULL, `name` LONGTEXT, `salary` BIGINT,
+    CONSTRAINT `qnbfk_…` FOREIGN KEY (`manager`) REFERENCES `qnb_7_hr`.`I.Employee` (id),
+    CONSTRAINT `qnbfk_…` FOREIGN KEY (`worksIn`) REFERENCES `qnb_7_hr`.`I.Department` (id))
+    ENGINE=InnoDB COMMENT='QNB categorical instance I : Emp, entity Employee';
+INSERT INTO `qnb_7_hr`.`I.Employee` (`id`, `manager`, `worksIn`, `name`, `salary`) VALUES (%s, %s, %s, %s, %s);  -- 500행씩
+-- PostgreSQL이라면 커밋할 때 검사하는 지연 외래 키를 직접 확인
+SELECT c.id, c.`worksIn` FROM `qnb_7_hr`.`I.Employee` c LEFT JOIN `qnb_7_hr`.`I.Department` p ON p.id = c.`worksIn`
+WHERE p.id IS NULL LIMIT 1;
+-- 경로 등식 뷰 (NOT (a <=> b)는 PostgreSQL의 a IS DISTINCT FROM b)
+CREATE VIEW `qnb_7_hr`.`I$violations` AS
+SELECT CAST('bossDept' AS CHAR) AS equation, CAST('Employee' AS CHAR) AS entity, t0.id AS row_id,
+       CAST((`t2`.id) AS CHAR) AS lhs, CAST((`t3`.id) AS CHAR) AS rhs
+FROM `qnb_7_hr`.`I.Employee` t0
+LEFT JOIN `qnb_7_hr`.`I.Employee` `t1` ON `t1`.id = `t0`.`manager`
+LEFT JOIN `qnb_7_hr`.`I.Department` `t2` ON `t2`.id = `t1`.`worksIn`
+LEFT JOIN `qnb_7_hr`.`I.Department` `t3` ON `t3`.id = `t0`.`worksIn`
+WHERE NOT ((`t2`.id) <=> (`t3`.id))
+UNION ALL …;
+SELECT equation, entity, row_id FROM `qnb_7_hr`.`I$violations` LIMIT 1;   -- 한 행이라도 있으면 실패
+-- 3) 카탈로그: 이 부분만 트랜잭션
+START TRANSACTION;
+DELETE FROM `qnb_7_hr`.`_qnb_instances` WHERE instance = %s;
+INSERT INTO `qnb_7_hr`.`_qnb_instances` (instance, schema_name, definition, origin, row_counts) VALUES (%s, %s, %s, %s, %s);
+COMMIT;
+-- 4) 성공한 뒤에야 옛 테이블 삭제
+DROP TABLE IF EXISTS `qnb_7_hr`.`_qnb_old_3f9a…`;
+SET SESSION FOREIGN_KEY_CHECKS = 1;  SELECT RELEASE_LOCK('qnb_catdb_<계정>');
+```
+
+- **실패하면:** 만든 뷰와 테이블을 지우고 `RENAME TABLE`로 옛 테이블을 원래 이름으로 되돌린 뒤, 옛 뷰를 다시 만듭니다. 그래서 아무것도 바뀌지 않습니다(`tests/test_catdb.py`의 `test_failed_run_changes_nothing`).
+- **남는 위험:** 2~3 단계 사이에 프로세스 자체가 죽으면 되돌리기가 실행되지 않습니다. 이때는 `_qnb_old_*` 테이블이 남습니다.
+- **조회:** 행은 `SELECT … ORDER BY id LIMIT %s OFFSET %s`로, 경로 등식 재검사는 ``SELECT … FROM `I$violations` LIMIT 200``으로 읽습니다. 계정의 데이터베이스 목록은 `information_schema.schemata WHERE schema_name LIKE 'qnb\_<n>\_%'`로 찾습니다.
+

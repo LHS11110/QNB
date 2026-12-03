@@ -1,7 +1,8 @@
 """Which relational backend QNB persists to: exactly one side, either the cloud (RDS) or local.
 
-Every relational store — the app database mirrored from memory (see memdb; PostgreSQL or MySQL,
-see appdb) and the categorical databases (catdb_store, always PostgreSQL) — lives on the same side.
+Every relational store — the app database mirrored from memory (see memdb) and the categorical
+databases (catdb_store / catdb_mysql) — lives on the same side, on PostgreSQL or, with
+``QNB_PERSISTENCE=mysql``, on MySQL (see appdb).
 At startup the cloud is used whenever it is configured and reachable; otherwise the local
 containers are used.
 
@@ -35,13 +36,14 @@ SCHEMA = appdb.SCHEMA
 LOCAL_POSTGRES = "host=/var/run/postgresql dbname=qnb user=qnb"
 LOCAL_CATDB = "host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog"
 LOCAL_MYSQL = "mysql://qnb@localhost/qnb?unix_socket=/var/run/mysqld/mysqld.sock"
+LOCAL_MYSQL_CATDB = "mysql://qnb_catalog@localhost/?unix_socket=/var/run/mysqld/mysqld.sock"
 
 
 @dataclass(frozen=True)
 class Backend:
     name: str  # "cloud" | "local"
     app_dsn: str  # the app database: PostgreSQL DSN or MySQL URL (appdb.current())
-    catdb_dsn: str
+    catdb_dsn: str  # the categorical store, of the same kind
 
     @property
     def label(self):
@@ -64,18 +66,26 @@ def _app_dsn(side, dialect):
     return os.environ.get(f"QNB_{side.upper()}_POSTGRES_DSN", "").strip() or ("" if side == "cloud" else LOCAL_POSTGRES)
 
 
+def _catdb_dsn(side, dialect):
+    """The categorical store of one side: QNB_<SIDE>_CATDB_URL (MySQL) or QNB_<SIDE>_CATDB_DSN."""
+    if dialect.name == "mysql":
+        return os.environ.get(f"QNB_{side.upper()}_CATDB_URL", "").strip() or ("" if side == "cloud" else LOCAL_MYSQL_CATDB)
+    return os.environ.get(f"QNB_{side.upper()}_CATDB_DSN", "").strip() or ("" if side == "cloud" else LOCAL_CATDB)
+
+
 def cloud_backend(dialect=None):
     dialect = dialect or appdb.current()
-    app, cat = _app_dsn("cloud", dialect), os.environ.get("QNB_CLOUD_CATDB_DSN", "").strip()
+    app, cat = _app_dsn("cloud", dialect), _catdb_dsn("cloud", dialect)
     if bool(app) != bool(cat):
-        name = "QNB_CLOUD_MYSQL_URL" if dialect.name == "mysql" else "QNB_CLOUD_POSTGRES_DSN"
-        raise RuntimeError(f"{name}과 QNB_CLOUD_CATDB_DSN은 함께 설정해야 합니다 (관계형 DB는 한쪽에만 둡니다).")
+        names = ("QNB_CLOUD_MYSQL_URL", "QNB_CLOUD_CATDB_URL") if dialect.name == "mysql" else \
+            ("QNB_CLOUD_POSTGRES_DSN", "QNB_CLOUD_CATDB_DSN")
+        raise RuntimeError(f"{names[0]}과 {names[1]}은 함께 설정해야 합니다 (관계형 DB는 한쪽에만 둡니다).")
     return Backend("cloud", app, cat) if app else None
 
 
 def local_backend(dialect=None):
-    return Backend("local", _app_dsn("local", dialect or appdb.current()),
-                   os.environ.get("QNB_LOCAL_CATDB_DSN", "").strip() or LOCAL_CATDB)
+    dialect = dialect or appdb.current()
+    return Backend("local", _app_dsn("local", dialect), _catdb_dsn("local", dialect))
 
 
 def connect(dsn, timeout=5, dialect=None):
@@ -124,6 +134,12 @@ def holds_data(backend, conn, dialect=None):
     d = dialect or appdb.current()
     if [t for t in d.tables(conn) if t != "backend_meta"]:
         return True
+    if d.name == "mysql":
+        from . import catdb_mysql, catdb_store  # noqa: PLC0415
+        try:
+            return bool(catdb_mysql.namespaces(backend.catdb_dsn))
+        except catdb_store.StoreError:
+            return False
     try:
         with appdb.POSTGRES.connect(backend.catdb_dsn, timeout=4) as cat:
             schemas = cat.execute(
@@ -145,15 +161,18 @@ def _pipe(dump_args, restore_args):
 def copy_backend(source, target):
     """Replace the target's app mirror and categorical databases with the source's."""
     LOG.warning("Copying %s → %s (newer data lives on %s)", source.name, target.name, source.name)
+    if appdb.current().name == "mysql":
+        from . import catdb_mysql, memdb  # noqa: PLC0415 - both import this module
+        memdb.copy_mirror(source.app_dsn, target.app_dsn)
+        catdb_mysql.drop_all(target.catdb_dsn)
+        owners = {owner for owner, _ in catdb_mysql.namespaces(source.catdb_dsn)}
+        catdb_mysql.copy_into({o: catdb_mysql.Session(o, source.catdb_dsn) for o in owners}, target.catdb_dsn)
+        return
     with appdb.POSTGRES.connect(target.catdb_dsn) as cat:  # categorical schemas the source no longer has would linger
         with cat.transaction():
             for (name,) in cat.execute("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'qnb\\_%' ESCAPE '\\'").fetchall():
                 cat.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
-    if appdb.current().name == "mysql":
-        from . import memdb  # noqa: PLC0415 - memdb imports this module
-        memdb.copy_mirror(source.app_dsn, target.app_dsn)
-    else:
-        _pipe(["-n", SCHEMA, "-d", source.app_dsn], ["-d", target.app_dsn])
+    _pipe(["-n", SCHEMA, "-d", source.app_dsn], ["-d", target.app_dsn])
     _pipe(["-d", source.catdb_dsn], ["-d", target.catdb_dsn])
 
 

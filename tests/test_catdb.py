@@ -542,3 +542,127 @@ class CategoricalDatabaseDiagramTests(unittest.TestCase):
         self.assertEqual(mapping["objectMap"], [["Person", "Employee"]])
         self.assertEqual(mapping["arrowMap"], [{"name": "label", "image": "name", "kind": "attr"}])
         self.assertEqual([f["name"] for f in mapping["frames"]], ["Flat", "Emp"])
+
+
+@unittest.skipUnless(os.environ.get("QNB_TEST_CATDB_URL"), "QNB_TEST_CATDB_URL에 테스트용 MySQL이 필요합니다")
+class MySQLCategoricalDatabaseStoreTests(unittest.TestCase):
+    """The MySQL store (QNB_PERSISTENCE=mysql): same behavior as the PostgreSQL one, and atomic runs."""
+
+    def setUp(self):
+        import secrets
+        from unittest.mock import patch
+        self.env = patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CATDB_URL": os.environ["QNB_TEST_CATDB_URL"]})
+        self.env.start()
+        from qnb import catdb_mysql, catdb_store
+        self.mysql = catdb_mysql
+        self.session = catdb_store.Session(910000 + secrets.randbelow(80000))
+        self.assertIsInstance(self.session, catdb_mysql.Session)
+
+    def tearDown(self):
+        conn = self.mysql.connect(os.environ["QNB_TEST_CATDB_URL"])
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE %s",
+                           (f"qnb\\_{self.session.owner}\\_%",))
+            for (name,) in cursor.fetchall():
+                cursor.execute(f"DROP DATABASE `{name}`")
+        conn.close()
+        self.env.stop()
+
+    def sql(self, statement, params=None):
+        conn = self.mysql.connect(os.environ["QNB_TEST_CATDB_URL"])
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(statement, params)
+                return cursor.fetchall()
+        finally:
+            conn.close()
+
+    def tables(self, ns):
+        return {r[0] for r in self.sql("SELECT table_name FROM information_schema.tables WHERE table_schema = %s", (ns,))}
+
+    def test_tables_round_trip_and_in_database_equation_check(self):
+        res = run(SCHEMA + "\n" + ROWS, self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        (db,) = self.session.overview()
+        self.assertEqual(db["instances"][0]["rowCounts"], {"Employee": 3, "Department": 2})
+        self.assertEqual(self.tables(db["namespace"]),
+                         {"I.Employee", "I.Department", "I$violations", "_qnb_instances", "_qnb_migrations"})
+        page = self.session.rows("hr", "I", "Employee")
+        self.assertEqual(page["columns"], ["id", "manager", "worksIn", "name", "salary"])
+        self.assertEqual((page["total"], page["rows"][1]), (3, ["e2", "e1", "d1", "Ada", 10]))
+        self.assertEqual(self.session.load("hr", "I")["rows"]["Department"]["d1"],
+                         {"secretary": "e1", "title": "Math -- dept"})
+        self.assertTrue(self.session.check("hr", "I")["ok"])
+        res = run(SCHEMA + "\ninstance J : Emp from hr.I in hr\n", self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        self.sql(f'UPDATE `{db["namespace"]}`.`I.Employee` SET manager = %s WHERE id = %s', ("e3", "e2"))
+        report = self.session.check("hr", "I")
+        self.assertFalse(report["ok"])
+        self.assertEqual({v["equation"] for v in report["violations"]}, {"bossDept"})
+        # foreign keys are enforced once the run is over
+        from pymysql.err import IntegrityError
+        with self.assertRaises(IntegrityError):
+            self.sql(f'INSERT INTO `{db["namespace"]}`.`I.Employee` (id, manager, worksIn) VALUES ("x", "e1", "nope")')
+
+    def test_failed_run_changes_nothing(self):
+        res = run(SCHEMA + "\n" + ROWS, self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        before = self.session.load("hr", "I")
+        ns = self.session.overview()[0]["namespace"]
+        tables_before = self.tables(ns)
+        changed = {"schema": before["schema"], "rows": {**before["rows"], "Department": {
+            **before["rows"]["Department"], "d2": {"secretary": "e3", "title": "Changed"}}}}
+        dangling = {"schema": before["schema"], "rows": {"Department": {"d9": {"secretary": "ghost", "title": "x"}},
+                                                         "Employee": {}}}
+        plan = [{"op": "store", "database": "hr", "instance": "I", **changed},
+                {"op": "store", "database": "hr", "instance": "K", **dangling}]
+        from qnb.catdb_store import StoreError
+        with self.assertRaises(StoreError) as caught:
+            self.session.apply(plan)
+        self.assertIn("ghost", str(caught.exception))
+        self.assertEqual(self.session.load("hr", "I"), before)       # replaced tables came back
+        self.assertIsNone(self.session.load("hr", "K"))
+        self.assertEqual(self.tables(ns), tables_before)             # nothing new, nothing renamed aside
+        self.assertTrue(self.session.check("hr", "I")["ok"])
+        # a successful replacement leaves no retired tables behind
+        self.session.apply(plan[:1])
+        self.assertEqual(self.session.load("hr", "I")["rows"]["Department"]["d2"]["title"], "Changed")
+        self.assertEqual(self.tables(ns), tables_before)
+        self.assertEqual(self.session.drop("hr", "I")["existed"], True)
+        self.assertEqual(self.tables(ns), {"_qnb_instances", "_qnb_migrations"})
+
+    def test_bool_float_and_long_names(self):
+        src = "\n".join([
+            "database flags",
+            "schema S",
+            "  entity Item",
+            "  attr ok : Item -> Bool",
+            "  attr weight : Item -> Float",
+            "instance I : S in flags",
+            "  Item a { ok = true, weight = 1.5 }",
+            "  Item b { ok = false }",
+        ])
+        res = run(src, self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        self.assertEqual(self.session.load("flags", "I")["rows"]["Item"],
+                         {"a": {"ok": True, "weight": 1.5}, "b": {"ok": False, "weight": None}})
+        self.assertEqual(self.session.rows("flags", "I", "Item")["rows"], [["a", True, 1.5], ["b", False, None]])
+        self.assertEqual(self.mysql.table_name("x" * 40, "y" * 23), "x" * 40 + "." + "y" * 23)  # 64 characters
+
+    def test_pi_and_migrations_catalog_round_trip(self):
+        res = run(SCHEMA + "\n" + ROWS, self.session)
+        self.assertEqual(res["exitCode"], 0, res["outputs"])
+        mig_src = SCHEMA + "\n" + "\n".join([
+            "schema Flat", "  entity Person", "  attr label : Person -> String",
+            "mapping F : Flat -> Emp", "  entity Person -> Employee", "  attr label -> name",
+        ])
+        live = catdb.run_migration_request(mig_src, [{"op": "delta", "mapping": "F"}], source_database="hr",
+                                           source_instance="I", target_database="hr", target_instance="PeopleFlat",
+                                           store=self.session, dry_run=False)
+        self.assertFalse(live["dryRun"])
+        self.assertEqual(len(self.session.load("hr", "PeopleFlat")["rows"]["Person"]), 3)
+        migs = self.session.migrations("hr")
+        self.assertEqual([(m["operator"], m["targetInstance"]) for m in migs], [("Δ_F", "PeopleFlat")])
+        self.assertIsInstance(migs[0]["mapping"], dict)
+        (db,) = self.session.overview()
+        self.assertEqual(len(db["migrations"]), 1)

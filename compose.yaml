@@ -25,9 +25,9 @@ services:
       # Relational data: an in-memory SQLite database (tmpfs below) written behind to exactly one
       # backend — the cloud (RDS) when configured and reachable at startup, otherwise the local
       # containers. The categorical databases follow the same choice. See qnb/dbbackend.py.
-      # QNB_PERSISTENCE picks the app database: postgres (default) or mysql. The first start on
-      # mysql copies the PostgreSQL data over (PostgreSQL is left as it is); the categorical
-      # databases stay on PostgreSQL. Local MySQL: `docker compose --profile mysql up -d`.
+      # QNB_PERSISTENCE picks the database: postgres (default) or mysql, for the app data and the
+      # categorical databases alike. The first start on mysql copies both over from PostgreSQL
+      # (PostgreSQL is left as it is). Local MySQL: `docker compose --profile mysql up -d`.
       QNB_PERSISTENCE: "${QNB_PERSISTENCE:-postgres}"
       QNB_DATABASE: /var/lib/qnb-memory/qnb.sqlite3
       QNB_LEGACY_DATABASE: /data/qnb.sqlite3
@@ -40,6 +40,9 @@ services:
       # mysql://qnb:<url-encoded password>@<endpoint>:3306/qnb?ssl_ca=/etc/ssl/rds/global-bundle.pem
       QNB_CLOUD_MYSQL_URL: "${QNB_CLOUD_MYSQL_URL:-}"
       QNB_LOCAL_MYSQL_URL: "${QNB_LOCAL_MYSQL_URL:-mysql://qnb:${QNB_LOCAL_MYSQL_PASSWORD:-qnb-local}@localhost/qnb?unix_socket=/var/run/mysqld/mysqld.sock}"
+      # mysql://qnb_catalog:<url-encoded password>@<endpoint>:3306/?ssl_ca=/etc/ssl/rds/global-bundle.pem
+      QNB_CLOUD_CATDB_URL: "${QNB_CLOUD_CATDB_URL:-}"
+      QNB_LOCAL_CATDB_URL: "${QNB_LOCAL_CATDB_URL:-mysql://qnb_catalog:${QNB_LOCAL_CATALOG_PASSWORD:-qnb-catalog-local}@localhost/?unix_socket=/var/run/mysqld/mysqld.sock}"
       QNB_DB_ALLOW_STALE: "${QNB_DB_ALLOW_STALE:-0}"
       QNB_DB_RESOLVE: "${QNB_DB_RESOLVE:-}"
     tmpfs:
@@ -105,7 +108,9 @@ services:
       MYSQL_DATABASE: qnb
       MYSQL_USER: qnb
       MYSQL_PASSWORD: "${QNB_LOCAL_MYSQL_PASSWORD:-qnb-local}"
+      QNB_LOCAL_CATALOG_PASSWORD: "${QNB_LOCAL_CATALOG_PASSWORD:-qnb-catalog-local}"
     volumes:
+      - ./deploy/mysql/init-local.sh:/docker-entrypoint-initdb.d/qnb-catalog.sh:ro
       - mysql-data:/var/lib/mysql
       - mysql-socket:/var/run/mysqld
     network_mode: none

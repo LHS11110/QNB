@@ -14,6 +14,7 @@ from qnb import appdb, dbbackend, memdb
 
 PG = os.environ.get("QNB_TEST_POSTGRES_DSN", "").strip()
 MY = os.environ.get("QNB_TEST_MYSQL_URL", "").strip()
+MY_CATDB = os.environ.get("QNB_TEST_CATDB_URL", "").strip()  # a MySQL user that may create qnb_* databases
 
 
 def memory(path):
@@ -37,9 +38,10 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual({k: args[k] for k in ("host", "port", "user", "password", "database", "charset")},
                          {"host": "db.example.com", "port": 3307, "user": "qnb", "password": "p@ss:word",
                           "database": "app", "charset": "utf8mb4"})
-        self.assertEqual((args["ssl"], args["ssl_verify_cert"], args["ssl_verify_identity"]), ({"ca": "/ca.pem"}, True, True))
+        self.assertEqual((args["ssl_ca"], args["ssl_verify_cert"], args["ssl_verify_identity"]), ("/ca.pem", True, True))
         local = appdb.parse_mysql_url("mysql://qnb:x@localhost/qnb?unix_socket=/run/m.sock")
-        self.assertEqual((local["unix_socket"], local["port"], "ssl" in local), ("/run/m.sock", 3306, False))
+        self.assertEqual((local["unix_socket"], local["port"], "ssl_ca" in local), ("/run/m.sock", 3306, False))
+        self.assertIsNone(appdb.parse_mysql_url("mysql://c:x@host/", default_database=None)["database"])
         with self.assertRaises(ValueError):
             appdb.parse_mysql_url("postgres://qnb@host/qnb")
 
@@ -49,10 +51,10 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(appdb.current().name, dialect)
                 self.assertEqual(memdb.enabled(), bool(value))
         with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "mysql://a@b/qnb",
-                                     "QNB_CLOUD_CATDB_DSN": "host=c"}):
+                                     "QNB_CLOUD_CATDB_URL": "mysql://c@d/"}):
             self.assertEqual(dbbackend.cloud_backend().app_dsn, "mysql://a@b/qnb")
             self.assertTrue(dbbackend.local_backend().app_dsn.startswith("mysql://"))
-        with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_DSN": "host=c"}):
+        with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_URL": "mysql://c@d/"}):
             with self.assertRaises(RuntimeError):  # one side holds everything: both or neither
                 dbbackend.cloud_backend()
 
@@ -77,6 +79,9 @@ class CaptureTests(unittest.TestCase):
 
 class BackendChoiceTests(unittest.TestCase):
     """The decision rules of dbbackend.select with the I/O replaced."""
+
+    def tearDown(self):
+        dbbackend._active = None  # select() records its fake choice; later tests must not inherit it
 
     def choose(self, *, cloud_up=True, cloud_meta=None, local_meta=None, local_data=True, cloud_data=False, env=None):
         writes, copies = [], []
@@ -210,7 +215,12 @@ class MySQLRoundTripTests(RoundTrip, unittest.TestCase):
     dsn = MY
 
     def test_copy_mirror_replaces_the_target(self):
-        target = MY.rsplit("/", 1)[0] + "/qnb_copy_target"
+        if not MY_CATDB:
+            self.skipTest("QNB_TEST_CATDB_URL (a user that may create qnb_* databases) is required")
+        from urllib.parse import urlsplit, urlunsplit
+        with closing(self.d.connect(MY_CATDB, default_database=None)) as admin:
+            self.d.execute(admin, "CREATE DATABASE IF NOT EXISTS qnb_copy_target")
+        target = urlunsplit(urlsplit(MY_CATDB)._replace(path="/qnb_copy_target"))
         with closing(memory(Path(self.tmp.name) / "a.sqlite3")) as mem:
             self.build(mem)
             memdb.ensure_mirror(self.conn, mem, self.d)
@@ -226,14 +236,30 @@ class MySQLRoundTripTests(RoundTrip, unittest.TestCase):
             self.assertNotIn("stale_table", self.d.tables(other))
             memdb.hydrate(other, fresh, self.d)
             self.assertEqual([tuple(r) for r in fresh.execute("SELECT id, name FROM items")], [(2, "x")])
-            self.d.drop_mirror(other)
+            self.d.execute(other, "DROP DATABASE qnb_copy_target")
 
 
-@unittest.skipUnless(PG and MY and importlib.util.find_spec("pymysql"), "both scratch databases are required")
+@unittest.skipUnless(PG and MY and MY_CATDB and importlib.util.find_spec("pymysql"), "both scratch databases are required")
 class MigrationTests(unittest.TestCase):
     """The first start on MySQL copies the PostgreSQL data over and leaves PostgreSQL as it was."""
 
+    OWNER = 987654
+    DEFINITION = {"name": "S", "entities": ["Item", "Box"], "fks": {"box": ["Item", "Box"]},
+                  "attrs": {"label": ["Item", "String"], "ok": ["Item", "Bool"]}, "equations": []}
+    ROWS = {"Item": {"a": {"box": "b1", "label": "한글", "ok": True}, "c": {"box": "b1", "label": None, "ok": False}},
+            "Box": {"b1": {}}}
+
+    def tearDown(self):
+        from qnb import catdb_mysql
+        with closing(appdb.POSTGRES.connect(PG)) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "qnb_{self.OWNER}_inv" CASCADE')
+        conn = catdb_mysql.connect(MY_CATDB)
+        with conn.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `qnb_{self.OWNER}_inv`")
+        conn.close()
+
     def test_first_mysql_start_copies_postgres(self):
+        from qnb import catdb_mysql, catdb_store
         pg, my = appdb.POSTGRES, appdb.MYSQL
         with closing(pg.connect(PG)) as conn, closing(my.connect(MY)) as mconn:
             pg.drop_mirror(conn)
@@ -242,23 +268,38 @@ class MigrationTests(unittest.TestCase):
             # the data written while QNB ran on PostgreSQL
             with closing(memory(Path(td) / "old.sqlite3")) as old, closing(pg.connect(PG)) as conn:
                 old.executescript("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL);"
-                                  "INSERT INTO accounts VALUES (1, 'a@x', 1.5), (5, 'b@x', NULL);")
+                                  "INSERT INTO accounts VALUES (1, 'a@x', 1.5), (5, 'b@x', NULL);"
+                                  "CREATE TABLE app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);")
                 memdb.ensure_mirror(conn, old, pg)
                 memdb.install_capture(old)
                 memdb.queue_everything(old)
                 memdb.flush_once(conn, old, dialect=pg)
+            # ...and a categorical database stored on PostgreSQL
+            catdb_store.PostgresSession(self.OWNER, PG).apply([{
+                "op": "store", "database": "inv", "instance": "I", "schema": self.DEFINITION, "rows": self.ROWS}])
             env = {"QNB_PERSISTENCE": "mysql", "QNB_DATABASE": str(Path(td) / "mem.sqlite3"),
                    "QNB_LEGACY_DATABASE": str(Path(td) / "none.sqlite3"),
                    "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_DSN": "", "QNB_CLOUD_POSTGRES_DSN": "",
-                   "QNB_LOCAL_MYSQL_URL": MY, "QNB_LOCAL_POSTGRES_DSN": PG}
+                   "QNB_CLOUD_CATDB_URL": "", "QNB_LOCAL_MYSQL_URL": MY, "QNB_LOCAL_POSTGRES_DSN": PG,
+                   "QNB_LOCAL_CATDB_DSN": PG, "QNB_LOCAL_CATDB_URL": MY_CATDB}
             with patch.dict(os.environ, env), patch.object(dbbackend, "probe", side_effect=lambda b, dialect=None: None), \
                     patch.object(dbbackend, "select", return_value=dbbackend.local_backend()), \
                     patch.object(memdb, "_run"), patch("atexit.register"):
                 memdb.bootstrap()
                 self.assertIn("migrated from local PostgreSQL (2 rows)", memdb._state["source"])
                 memdb.start()
+                copied = catdb_mysql.Session(self.OWNER, MY_CATDB).load("inv", "I")
+                self.assertEqual(copied["rows"], self.ROWS)
+                self.assertEqual(copied["schema"], self.DEFINITION)
+                # the marker makes it happen once: databases deleted later never come back from PostgreSQL
+                catdb_mysql.Session(self.OWNER, MY_CATDB).drop("inv", "I")
+                with closing(memory(os.environ["QNB_DATABASE"])) as mem:
+                    self.assertIn("copied 1 instances", mem.execute(
+                        "SELECT value FROM app_secrets WHERE name = ?", (memdb.CATDB_MARK,)).fetchone()[0])
+                    memdb.migrate_categorical(mem, dbbackend.local_backend())
+                self.assertIsNone(catdb_mysql.Session(self.OWNER, MY_CATDB).load("inv", "I"))
             with closing(my.connect(MY)) as mconn, closing(memory(Path(td) / "check.sqlite3")) as check:
-                self.assertEqual(memdb.hydrate(mconn, check, my), 2)
+                self.assertEqual(memdb.hydrate(mconn, check, my), 3)  # 2 accounts + the marker
                 self.assertEqual([tuple(r) for r in check.execute("SELECT rowid, email, score FROM accounts ORDER BY id")],
                                  [(1, "a@x", 1.5), (5, "b@x", None)])
                 with self.assertRaises(sqlite3.IntegrityError):  # the UNIQUE constraint came back with the DDL

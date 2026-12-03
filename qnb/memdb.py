@@ -288,6 +288,7 @@ def bootstrap():
             rows = hydrate(conn, mem)
             _state["source"] = f"{backend.name} {dialect.label} ({rows} rows)"
         elif source is not None:
+            _state["pg_source"] = source
             with closing(appdb.POSTGRES.connect(source.app_dsn)) as pg:
                 rows = hydrate(pg, mem, appdb.POSTGRES)
             _state["source"] = f"migrated from {source.name} PostgreSQL ({rows} rows)"
@@ -317,6 +318,7 @@ def start(interval=None):
                 pass
             with mem:
                 mem.execute(f"DELETE FROM {META} WHERE key = 'push_all'")
+        migrate_categorical(mem, backend)
         while flush_once(conn, mem):
             pass
         _state["last_flush"] = time.time()
@@ -324,6 +326,36 @@ def start(interval=None):
     _state["thread"] = thread
     thread.start()
     atexit.register(shutdown)
+
+
+CATDB_MARK = "catdb_migrated_from_postgres"
+
+
+def migrate_categorical(mem, backend):
+    """On MySQL, once: copy the categorical databases from PostgreSQL (the side the app data came
+    from) unless MySQL already holds some. A marker in the app data (``app_secrets``) records that
+    this ran, so databases deleted later are never brought back from PostgreSQL."""
+    if appdb.current().name != "mysql":
+        return
+    if mem.execute("SELECT 1 FROM app_secrets WHERE name = ?", (CATDB_MARK,)).fetchone():
+        return
+    from . import catdb_mysql, catdb_store  # noqa: PLC0415
+    if catdb_mysql.namespaces(backend.catdb_dsn):
+        note = "kept: MySQL already held categorical databases"
+    else:
+        source = _state.get("pg_source") or dbbackend.postgres_migration_source(backend)
+        if source is None:
+            note = "nothing to copy"
+        else:
+            owners = sorted({owner for owner, _ in catdb_store.postgres_namespaces(source.catdb_dsn)})
+            count = catdb_mysql.copy_into({o: catdb_store.PostgresSession(o, source.catdb_dsn) for o in owners},
+                                          backend.catdb_dsn)
+            note = f"copied {count} instances of {len(owners)} accounts from {source.name} PostgreSQL"
+            LOG.warning("Categorical databases %s (PostgreSQL is left as it is)", note)
+    with mem:
+        mem.execute("INSERT INTO app_secrets (name, value) VALUES (?, ?) "
+                    "ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                    (CATDB_MARK, f"{datetime.now(timezone.utc).isoformat()} {note}"))
 
 
 def flush_now():

@@ -21,7 +21,8 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 | `QNB_LOCAL_POSTGRES_DSN`, `QNB_LOCAL_CATDB_DSN` | 로컬 PostgreSQL. 기본값은 Compose `postgres`, `catdb` 서비스의 Unix 소켓 |
 | `QNB_FLUSH_INTERVAL` | 메모리 DB의 변경을 앱 DB에 쓰는 간격(초). 기본값 0.5 |
 | `QNB_PERSISTENCE` | 앱 DB 종류: `postgres`(기본) 또는 `mysql` |
-| `QNB_CLOUD_MYSQL_URL`, `QNB_LOCAL_MYSQL_URL` | `mysql`일 때 클라우드(RDS)와 로컬 MySQL 연결 URL |
+| `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL` | `mysql`일 때 RDS MySQL의 앱 DB와 범주형 DB 연결 URL. 함께 설정합니다 |
+| `QNB_LOCAL_MYSQL_URL`, `QNB_LOCAL_CATDB_URL` | `mysql`일 때 로컬 MySQL. 기본값은 Compose `mysql` 서비스의 Unix 소켓 |
 | `QNB_DB_ALLOW_STALE` | `1`이면 최신 데이터가 있는 클라우드에 연결할 수 없어도 로컬로 시작합니다 |
 | `QNB_DB_RESOLVE` | 양쪽 데이터의 선후를 알 수 없을 때 `local`(로컬→클라우드 복사) 또는 `cloud`(클라우드 유지)로 결정합니다 |
 
@@ -43,13 +44,13 @@ Linux KVM 호스트에 Docker Compose와 [hypervisor-for-agora](../hypervisor-fo
 2. `.env`에 `QNB_CLOUD_POSTGRES_DSN`, `QNB_CLOUD_CATDB_DSN`을 채웁니다. `deploy/rds/global-bundle.pem`(RDS 루트 CA)이 컨테이너의 `/etc/ssl/rds/`에 마운트되어 `sslmode=verify-full`로 서버 인증서를 검증합니다.
 3. `docker compose up -d --build web`으로 다시 시작합니다. 로컬 데이터가 더 최신이면 시작할 때 자동으로 RDS로 복사됩니다. RDS를 쓰는 동안에도 `postgres`, `catdb` 서비스는 RDS가 내려간 상태에서 시작할 때를 위해 실행해 둡니다.
 
-### 앱 DB를 MySQL로 쓰기
+### MySQL로 쓰기
 
-`QNB_PERSISTENCE=mysql`로 설정하면 앱 DB를 MySQL에 둡니다. 범주형 DB는 PostgreSQL에 그대로 둡니다.
+`QNB_PERSISTENCE=mysql`로 설정하면 앱 DB와 범주형 DB를 모두 MySQL에 둡니다.
 
-- **RDS:** RDS MySQL 8.0.19 이상 또는 Aurora MySQL 3.x에서 [`deploy/rds/init-mysql.sql`](deploy/rds/init-mysql.sql)을 실행하고, `.env`에 `QNB_CLOUD_MYSQL_URL`을 채웁니다.
+- **RDS:** RDS MySQL 8.0.19 이상 또는 Aurora MySQL 3.x에서 [`deploy/rds/init-mysql.sql`](deploy/rds/init-mysql.sql)을 실행해 사용자 `qnb`, `qnb_catalog`를 만듭니다. 그다음 `.env`에 `QNB_CLOUD_MYSQL_URL`, `QNB_CLOUD_CATDB_URL`을 채웁니다.
 - **로컬:** `docker compose --profile mysql up -d`로 `mysql` 컨테이너를 함께 띄웁니다.
-- **기존 데이터:** 첫 시작 때 MySQL이 비어 있으면 PostgreSQL의 앱 데이터를 자동으로 옮깁니다. PostgreSQL은 그대로 남습니다.
+- **기존 데이터:** 첫 시작 때 MySQL이 비어 있으면 PostgreSQL의 앱 데이터와 범주형 DB를 자동으로 옮깁니다. PostgreSQL은 그대로 남습니다.
 
 연결 설정, 테이블 구조와 ERD, 주요 SQL은 [docs/database.md](docs/database.md)에 정리했습니다.
 
@@ -166,7 +167,7 @@ instance I : Emp in hr
 | `GET /api/catdb/migrations?database=&limit=` | `_qnb_migrations` 마이그레이션 이력 조회 |
 | `POST /api/catdb/drop` `{database, instance}` | 인스턴스 테이블 삭제 |
 
-다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
+`QNB_PERSISTENCE=mysql`이면 계정과 데이터베이스마다 MySQL 데이터베이스 `qnb_<계정 ID>_<이름>`을 만듭니다(`qnb/catdb_mysql.py`, 구조와 SQL은 [docs/database.md](docs/database.md)). 다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
 
 ## 범주론 기반 멀티-에이전트 오케스트레이션 (Google Gemini API)
 
