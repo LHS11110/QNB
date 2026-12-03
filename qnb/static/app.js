@@ -515,7 +515,8 @@ function connectCollab() {
       collabSocket = socket;
       collabConnectPromise = null;
       updatePresenceHeader();
-      setTimeout(() => publishEditorContext(true), 0);
+      // the encrypted agent link (events, editor context, screen capture) lives beside the collab socket
+      window.QNBAgentLink?.start({ onReady: () => publishEditorContext(true) });
       resolve(socket);
     }, { once: true });
 
@@ -576,6 +577,7 @@ function disconnectCollab() {
   }
   stagedFilesState.clear();
   workspaceClients = [];
+  window.QNBAgentLink?.stop();
   window.QNBChannels?.disconnect();
   window.QNBPlanner?.reset();
 }
@@ -1994,7 +1996,7 @@ function retainEditors(keys) {
   }
 }
 
-/* ---------- live editor context, streamed to the backend for this user's own MCP agents ---------- */
+/* ---------- live editor context, streamed over the encrypted agent link (agentlink.js) to this user's own MCP agents ---------- */
 
 let contextEditor = null;
 let contextTimer = null;
@@ -2023,6 +2025,7 @@ function buildEditorContext() {
     language: path ? fileLanguage(path) : null,
     ...snapshot,
     focused: document.hasFocus() && !document.hidden,
+    hidden: document.hidden,
     dirty: Boolean(tab?.dirty),
     view: graphVisible ? "graph" : isMultiColumn() ? "columns" : "editor",
     cell,
@@ -2033,14 +2036,15 @@ function buildEditorContext() {
 
 function sendEditorContext() {
   contextTimer = null;
-  if (!collabSocket || collabSocket.readyState !== WebSocket.OPEN) return;
+  const link = window.QNBAgentLink;
+  if (!link?.isReady()) return;
   let context;
   try { context = buildEditorContext(); } catch { return; }
   const json = JSON.stringify(context);
   if (json === contextLastJson) return;
   contextLastJson = json;
   contextLastSent = Date.now();
-  try { collabSocket.send(JSON.stringify({ type: "editor_context", context })); } catch { /* reconnect resends */ }
+  link.sendContext(context); // also derives file open/close, cursor, selection and scroll events
 }
 
 /* Throttled: at most one snapshot per 150 ms, always including the latest state. */

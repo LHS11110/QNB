@@ -19,6 +19,7 @@
   <script src="/static/plotview.js" defer></script>
   <script src="/static/structviz.js" defer></script>
   <script src="/static/catedit.js" defer></script>
+  <script src="/static/agentview.js" defer></script>
   <script src="/static/visualizer.js" defer></script>
   <script src="/static/rustfn.js" defer></script>
   <script src="/static/reviewview.js" defer></script>
@@ -27,6 +28,7 @@
   <script src="/static/tutorial.js" defer></script>
   <script src="/static/vmmetrics.js" defer></script>
   <script src="/static/fileicons.js" defer></script>
+  <script src="/static/agentlink.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/terminal.js" defer></script>
   <script src="/static/ide-extras.js" defer></script>
@@ -65,8 +67,8 @@
         <button id="view-code" type="button" class="view-pill">코드 의존성</button>
         <button id="view-planner" type="button" class="view-pill">일정 · 프로젝트</button>
       </div>
-      <button id="examples-open" type="button" class="quiet icon-btn examples-btn" title="대화형 학습 예제 열기" aria-label="학습 예제">✦<span class="btn-text"> 학습 예제</span></button>
-      <button id="tutorial-open" type="button" class="quiet icon-btn examples-btn" title="언어별 단계 튜토리얼 열기" aria-label="튜토리얼">🎓<span class="btn-text"> 튜토리얼</span></button>
+      <button id="examples-open" type="button" class="quiet icon-btn examples-btn" title="대화형 학습 예제 열기" aria-label="학습 예제">✦<span class="btn-text">학습 예제</span></button>
+      <button id="tutorial-open" type="button" class="quiet icon-btn examples-btn" title="언어별 단계 튜토리얼 열기" aria-label="튜토리얼">🎓<span class="btn-text">튜토리얼</span></button>
       <div id="collab-presence" class="collab-presence" title="백엔드 Automerge 실시간 스테이징 연결 상태">
         <span id="collab-dot" class="collab-dot"></span>
         <span id="collab-label">동기화 대기</span>
@@ -181,8 +183,8 @@
               <span class="home-theme-label-dark">라이트</span>
             </button>
             <span id="nav-morph-pill">01 / 06 · LOCKED</span>
-            <a id="home-nav-login" href="/login" class="btn-hair-pill" style="padding: 7px 14px; font-size: 12.5px;">로그인</a>
-            <a id="home-nav-signup" href="/signup" class="btn-ink-pill" style="padding: 8px 17px; font-size: 12.5px;">무료 시작</a>
+            <a id="home-nav-login" href="/login" class="btn-hair-pill nav-cta-pill">로그인</a>
+            <a id="home-nav-signup" href="/signup" class="btn-ink-pill nav-cta-pill">무료 시작</a>
             <a id="home-nav-ide" href="/ide" class="btn-ink-pill" style="padding: 8px 17px; font-size: 12.5px;" hidden>IDE 열기 →</a>
           </div>
         </div>
@@ -1340,6 +1342,7 @@
               <button id="viz-tab-review" type="button" role="tab" aria-selected="false" class="viz-tab">명령 센터</button>
               <button id="viz-tab-verification" type="button" role="tab" aria-selected="false" class="viz-tab" title="함수와 Lean 정리를 연결하고 검증">✓ 함수 검증</button>
               <button id="viz-tab-plot" type="button" role="tab" aria-selected="false" class="viz-tab">📐 좌표계</button>
+              <button id="viz-tab-agents" type="button" role="tab" aria-selected="false" class="viz-tab" title="범주론 기반 멀티-에이전트 오케스트레이션 (Google Gemini API)">⊗ 에이전트</button>
             </div>
             <span id="viz-parallel-badge" class="viz-parallel-badge" hidden></span>
             <button id="viz-examples-shortcut" type="button" class="quiet viz-head-btn" title="학습 예제">✦ 예제</button>
@@ -1587,6 +1590,61 @@
               </div>
             </div>
             <div id="viz-proj-detail" class="viz-proj-detail"></div>
+          </section>
+
+          <section id="viz-pane-agents" class="viz-pane" hidden>
+            <div class="viz-scroll agent-studio-scroll">
+              <div class="agent-toolbar">
+                <select id="viz-agents-select" aria-label="에이전트 워크플로우 선택"></select>
+                <button id="viz-agents-save" type="button" class="catdb-btn" title="현재 워크플로우 저장">＋ 저장</button>
+                <button id="viz-agents-delete" type="button" class="catdb-btn danger" hidden>삭제</button>
+                <button id="viz-agents-compile" type="button" class="catdb-btn" title="배선 정적 검증 (Enter)">✓ 범주 검증</button>
+                <button id="viz-agents-dryrun" type="button" class="catdb-btn" title="오프라인 시뮬레이션 실행">⚡ 시뮬레이션</button>
+                <button id="viz-agents-run" type="button" class="catdb-btn primary" title="Google Gemini API로 실행 (Ctrl+Enter)">▶ Gemini 실행</button>
+              </div>
+
+              <div class="agent-config-strip">
+                <span id="viz-agents-key-badge" class="agent-key-badge warn">⚠ API 키 미설정</span>
+                <select id="viz-agents-model-select" aria-label="Google Gemini 모델"></select>
+                <button id="viz-agents-model-refresh" type="button" class="catdb-btn" title="모델 목록 새로고침">↻</button>
+                <button id="viz-agents-key-toggle" type="button" class="catdb-btn">🔑 API 키 설정</button>
+                <span id="viz-agents-status" class="agent-status-msg"></span>
+              </div>
+
+              <div id="viz-agents-key-bar" class="agent-key-bar" hidden>
+                <input id="viz-agents-key-input" type="password" placeholder="Google Gemini API 키 (AIza…)" autocomplete="off">
+                <button id="viz-agents-key-save" type="button" class="catdb-btn primary">암호화 저장</button>
+                <button id="viz-agents-key-clear" type="button" class="catdb-btn danger">키 삭제</button>
+              </div>
+
+              <div class="catedit-toolbar agent-comb-toolbar">
+                <button id="viz-agents-add-agent" type="button" title="순차 에이전트 추가 (A)">＋ 에이전트</button>
+                <button id="viz-agents-add-verifier" type="button" title="형식 검증기 게이트 추가 (V)">＋ 검증기</button>
+                <button id="viz-agents-wrap-parallel" type="button" title="병렬 텐서 f ⊗ g 감싸기 (P)">⊗ 병렬</button>
+                <button id="viz-agents-wrap-trace" type="button" title="피드백 트레이스 Tr^U 루프 (T)">Tr^U 루프</button>
+                <button id="viz-agents-wrap-lens" type="button" title="Optic Lens 상태 투영 (L)">Lens</button>
+                <button id="viz-agents-del-node" type="button" class="danger" title="선택 노드 제거 (Del)">삭제</button>
+              </div>
+
+              <div class="agent-canvas-wrap">
+                <canvas id="viz-agents-canvas" tabindex="0" aria-label="2D 모노이달 에이전트 오케스트레이션 배선 도식"></canvas>
+                <div class="graph-navigation" aria-label="에이전트 배선 도식 줌/맞춤">
+                  <button id="viz-agents-zoom-out" type="button" aria-label="축소">−</button>
+                  <button id="viz-agents-zoom-in" type="button" aria-label="확대">＋</button>
+                  <button id="viz-agents-fit" type="button">맞춤</button>
+                </div>
+              </div>
+
+              <div id="viz-agents-certs" class="agent-certs"></div>
+              <div id="viz-agents-inspector" class="agent-inspector"></div>
+
+              <div class="agent-runner-section">
+                <h4>입력 포트 (Domain) &amp; 실행</h4>
+                <div id="viz-agents-inputs" class="agent-inputs-grid"></div>
+                <div id="viz-agents-output" class="agent-output-box"></div>
+                <div id="viz-agents-trace" class="agent-trace-list"></div>
+              </div>
+            </div>
           </section>
         </aside>
       </div>

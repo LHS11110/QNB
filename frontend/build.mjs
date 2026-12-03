@@ -33,6 +33,15 @@ await Promise.all([
     legalComments: "eof",
   }),
   build({
+    entryPoints: [resolve(root, "capture.js")],
+    outfile: resolve(vendorDir, "capture.js"),
+    bundle: true,
+    minify: true,
+    format: "iife",
+    globalName: "QNBCapture",
+    legalComments: "eof",
+  }),
+  build({
     entryPoints: [resolve(root, "crdt_daemon.cjs")],
     outfile: resolve(repoRoot, "qnb/crdt_daemon.cjs"),
     bundle: true,

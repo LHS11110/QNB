@@ -21,7 +21,8 @@
     "codemirror": "6.0.2",
     "d3-force": "3.0.1",
     "katex": "0.16.22",
-    "markdown-it": "15.0.3"
+    "markdown-it": "15.0.3",
+    "modern-screenshot": "4.7.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

@@ -151,6 +151,14 @@ instance I : Emp in hr
 
 다른 PostgreSQL을 쓰려면 `QNB_CATDB_DSN`에 libpq 연결 문자열을 지정합니다. 비워 두면 선언과 검사는 동작하지만 `in`·`from`·`drop` 문장은 오류가 됩니다.
 
+## 범주론 기반 멀티-에이전트 오케스트레이션 (Google Gemini API)
+
+스튜디오의 **⊗ 에이전트** 탭에서 Traced Symmetric Monoidal Wiring Diagram / Agentic Operad 기반의 멀티-에이전트 파이프라인을 2차원 배선 도식으로 설계·정적 검증·실행할 수 있습니다 (`qnb/catagents.py`, `qnb/static/agentview.js`).
+
+- **범주론적 조합자**: `Compose`($g \circ f$), `Parallel`($f \otimes g$, `ThreadPoolExecutor` 병렬 실행), `Coproduct`($[f_1, \dots, f_k]$ 조건 분기), `Pullback`($f \times_H g$ 파이버 합의 게이트 및 중재자), `Trace`($\mathrm{Tr}^U$ 유한 피드백 루프), `Lens`(Get-Put / Put-Get / Put-Put 법칙을 정적 검증하는 상태 투영).
+- **Polynomial 도구 ($\mathbf{Poly}$) 및 형식 검증기**: Google 공식 `google-genai` SDK를 사용하며, Gemini API의 도구 호출과 JSON Schema 구조화 출력(`response_json_schema`)을 2단계(Phase 1 도구 루프 → Phase 2 공역 JSON 투영)로 안전하게 결합합니다. QNB의 `.cat` 검증기(`cat_verify`), CatDB 조회(`catdb_inspect` / `catdb_migrate_preview`), Z3 분기 분석(`z3_analyze`), 워크스페이스 읽기(`workspace_read`)를 도구 또는 결정론적 게이트로 연결할 수 있습니다.
+- **API 키 & 모델 설정**: `POST /api/agents/config`에 계정별 Gemini API 키를 암호화 저장하거나 환경변수(`GEMINI_API_KEY` / `GOOGLE_API_KEY`)를 사용하며, 키 없이도 `⚡ 시뮬레이션`(Dry-Run)으로 피드백 루프와 배선 동작을 테스트할 수 있습니다.
+
 ## MCP 연결 (Codex · Claude Code 등 CLI 에이전트)
 
 QNB MCP 서버는 백엔드 안에서 항상 실행되며 `https://qnb.p-e.kr/mcp`(Streamable HTTP)로 접속합니다. 예전 클라이언트는 `https://qnb.p-e.kr/mcp/sse`(HTTP+SSE)를 씁니다. 에이전트는 이 서버로 워크스페이스 파일을 읽고 쓰고, 사용자가 보고 있는 편집기 상태를 읽고, 증명·검증 도구를 부릅니다.
@@ -192,6 +200,22 @@ claude mcp add --transport http qnb https://qnb.p-e.kr/mcp --header "Authorizati
 
 - `curl https://qnb.p-e.kr/mcp/health`로 서버 상태를 봅니다. 401이 나오면 토큰이 없거나 틀린 것입니다. 에이전트를 실행한 셸에 `QNB_MCP_TOKEN`이 있는지 확인하세요.
 - 서버는 `initialize` 응답의 `instructions`로 사용 규칙을 알려 주고, 도구 설명에도 같은 규칙을 넣습니다.
+
+### 사용자 IDE 따라가기: 이벤트 · 편집기 상태 · 화면 캡처
+
+IDE 탭마다 백엔드와 **암호화된 전용 WebSocket**(`/api/agentlink/ws`, 프로토콜 `qnb-agentlink/1`)을 하나씩 엽니다. 이 연결로 파일 열기·닫기·탭 전환, 커서 이동, 드래그 선택, 스크롤, 창 포커스 이벤트와 편집기 상태가 실시간으로 올라옵니다. 백엔드는 이를 계정별로 모아 두고 MCP 도구가 응답할 때 사용합니다. 다른 계정에는 보이지 않습니다.
+
+| 도구 | 반환 |
+| --- | --- |
+| `qnb_editor_context` | 지금 보고 있는 파일, 커서와 그 줄, 선택 영역과 텍스트, 화면에 보이는 코드, 열린 파일, 연결된 탭(`link.tabs`) |
+| `qnb_editor_wait_for_change` | 편집기 상태가 바뀔 때까지 대기(최대 30초) |
+| `qnb_editor_events` | `since_seq` 이후 이벤트(`file_open` · `file_close` · `file_focus` · `cursor` · `selection` · `scroll` · `window_focus` · `window_blur` · `visibility` · `view` · `link_open` · `link_close` · `capture_*`). `kinds` · `path` · `session_id`로 거르고, `wait_seconds`를 주면 롱 폴링 |
+| `qnb_capture_screen` | 브라우저에 지금 화면을 캡처하라고 요청하고 결과를 MCP 이미지로 반환(`format` jpeg/png/webp, `max_width`) |
+
+화면 캡처는 사용자 허락이 필요합니다. 기본값은 **물어보기**입니다. 요청이 오면 화면 오른쪽 아래에 *이번만 허용 / 항상 허용 / 거부* 알림이 뜨고 25초 안에 답하지 않으면 거부로 처리합니다. 캡처한 뒤에는 "에이전트가 화면을 캡처했습니다"가 잠깐 표시됩니다. 허용 방식은 오른쪽 아래 🔒 표시를 눌러 바꿉니다. 알림과 🔒 표시는 캡처에 찍히지 않습니다. 캡처 이미지는 2 MiB 안에 들어가도록 브라우저가 화질과 크기를 줄입니다.
+
+**암호화**: 브라우저는 로그인 쿠키로 `POST /api/agentlink/ticket`을 호출해 60초짜리 1회용 티켓과 32바이트 비밀값을 받습니다. 티켓은 계정, 워크스페이스, 로그인 세션에 묶이며 MCP 토큰으로는 받을 수 없습니다. 이어서 ECDH P-256 임시 키를 교환하고, HKDF-SHA256(salt = 티켓 비밀값, info = 핸드셰이크 기록 해시)로 방향별 AES-256-GCM 키를 만듭니다. 이후 모든 프레임은 `순번 8바이트 ‖ 암호문+태그` 형식의 바이너리이며, 순번이 정확히 다음 번호가 아니거나 인증에 실패하면 연결을 끊습니다. 재전송, 순서 뒤바뀜, 반사, 변조가 모두 이 단계에서 막힙니다. 운영 환경에서는 이 위에 nginx의 TLS(`wss://`)가 한 겹 더 있습니다.
+
 ## 코드 의존성 그래프
 
 상단의 **코드 의존성** 또는 탐색기 하단의 **코드 의존성 그래프**를 누르면 VM 워크스페이스의 Python(`.py`), C++(`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp` 등), Java(`.java`) 소스를 분석해 다음 관계를 그래프로 표시합니다. 분석 경로에 폴더나 파일 하나를 지정할 수 있으며 기본값은 현재 탐색기 폴더입니다.

@@ -1383,7 +1383,7 @@ window.QNBVisualizer = (() => {
   function switchPane(pane) {
     activePane = pane;
     if (!studioOpen) setStudioVisible(true);
-    for (const key of ["lean", "python", "category", "project", "review", "verification", "plot"]) {
+    for (const key of ["lean", "python", "category", "project", "review", "verification", "plot", "agents"]) {
       $("viz-tab-" + key)?.classList.toggle("active", key === pane);
       $("viz-tab-" + key)?.setAttribute("aria-selected", String(key === pane));
       const box = $("viz-pane-" + key);
@@ -1393,6 +1393,7 @@ window.QNBVisualizer = (() => {
       setTimeout(() => drawCategoryCanvas(), 20);
     }
     if (pane === "plot") setTimeout(() => window.QNBPlot?.redraw(), 20);
+    if (pane === "agents") setTimeout(() => window.QNBAgents?.shown?.(), 20);
     if (pane === "review") window.QNBReview.show();
     if (pane === "verification") window.QNBVerification?.show();
     if (pane === "python") setTimeout(() => structView?.draw(), 20);
@@ -2531,7 +2532,9 @@ window.QNBVisualizer = (() => {
     $("viz-tab-review").onclick = () => switchPane("review");
     $("viz-tab-verification").onclick = () => switchPane("verification");
     $("viz-tab-plot").onclick = () => switchPane("plot");
+    $("viz-tab-agents").onclick = () => switchPane("agents");
     window.QNBPlot?.mount(host);
+    window.QNBAgents?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {
       structView = new QNBStructViz.View($("viz-struct-canvas"));
       for (const mode of ["structure", "graph"]) {

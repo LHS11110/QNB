@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import agentlink, auth, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1001,7 +1001,7 @@ def kernel():
 
 @app.before_request
 def validate_vm_socket_origin():
-    if request.endpoint not in ("vm_socket", "kernel_socket", "collab_socket", "channels_socket"):
+    if request.endpoint not in ("vm_socket", "kernel_socket", "collab_socket", "channels_socket", "agentlink_socket"):
         return
     try:
         origin = urlsplit(request.headers.get("Origin", ""))
@@ -1096,9 +1096,6 @@ def serve_collab_connection(ws):
                 elif msg_type == "cursor":
                     collab.staging.update_cursor(owner_id, data.get("path"), session_id, actor, data.get("cursorLine"))
                     res = None
-                elif msg_type == "editor_context":
-                    # what this user is looking at, for their own MCP agents (kept per account)
-                    res = editorctx.hub.update(account["id"], session_id, workspace, data.get("context"))
                 elif msg_type == "fs_mutate":
                     res = collab.staging.mutate_fs(
                         workspace,
@@ -1127,7 +1124,42 @@ def serve_collab_connection(ws):
         pass
     finally:
         collab.staging.unregister_client(owner_id, session_id)
-        editorctx.hub.remove_session(account["id"], session_id)
+
+
+@app.post("/api/agentlink/ticket")
+def agentlink_ticket():
+    """Single-use secret for the encrypted IDE ↔ agent link handshake (see qnb/agentlink.py)."""
+    token = request.cookies.get(COOKIE)
+    if g.get("auth_kind") != "browser" or not token:
+        raise RequestError("브라우저 로그인 세션에서만 발급할 수 있습니다.", 403)
+    response = jsonify(agentlink.tickets.issue(g.account["id"], g.workspace["owner_id"], runtime.digest(token or "")))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@sock.route("/api/agentlink/ws")
+def agentlink_socket(ws):
+    if not vm_connections.acquire(blocking=False):
+        ws.close()
+        return
+    try:
+        token = request.cookies.get(COOKIE)
+        account, workspace = session_context(token, strict=True)
+        if not account:
+            ws.send(json.dumps({"v": 1, "type": "error", "error": "로그인이 필요합니다.", "status": 401}, ensure_ascii=False))
+            return
+        owner_id = workspace["owner_id"]
+
+        def still_authorized():
+            acc, cur = session_context(token, strict=True)
+            return bool(acc) and cur["owner_id"] == owner_id
+
+        agentlink.serve(ws, account, workspace, runtime.digest(token), collab.actor_from_account(account),
+                        still_authorized=still_authorized, logger=app.logger)
+    except ConnectionClosed:
+        pass
+    finally:
+        vm_connections.release()
 
 
 @app.post("/api/channels/files")
@@ -1921,6 +1953,126 @@ def catdb_migrations():
     except ValueError:
         raise RequestError("limit 값이 올바르지 않습니다.") from None
     return jsonify(migrations=_catdb_call(session.migrations, _catdb_text(args, "database"), limit))
+
+
+agent_runs = BoundedSemaphore(8)
+
+
+@app.get("/api/agents/config")
+def agents_config_get():
+    cfg = store.get_agent_config(g.account["id"])
+    return jsonify(
+        config=cfg,
+        tools=catagents.list_tools(),
+        curatedModels=catagents.CURATED_MODELS,
+        defaultModel=catagents.DEFAULT_MODEL,
+    )
+
+
+@app.post("/api/agents/config")
+def agents_config_set():
+    data = payload()
+    cfg = store.set_agent_config(
+        g.account["id"],
+        api_key=data.get("apiKey"),
+        default_model=data.get("defaultModel"),
+        clear_key=bool(data.get("clearKey", False)),
+    )
+    return jsonify(config=cfg)
+
+
+@app.get("/api/agents/models")
+def agents_models():
+    api_key = store.resolve_gemini_api_key(g.account["id"])
+    models = catagents.GoogleGenAITransport.list_models(api_key)
+    cfg = store.get_agent_config(g.account["id"])
+    return jsonify(models=models, defaultModel=cfg.get("defaultModel") or catagents.DEFAULT_MODEL, hasKey=bool(api_key))
+
+
+@app.post("/api/agents/compile")
+def agents_compile():
+    data = payload()
+    spec = data.get("spec") if isinstance(data.get("spec"), dict) else data
+    if not isinstance(spec, dict):
+        raise RequestError("컴파일할 에이전트 워크플로우 `spec` 객체가 필요합니다.")
+    return jsonify(catagents.compile_workflow_json(spec))
+
+
+@app.post("/api/agents/run")
+def agents_run():
+    data = payload()
+    spec = data.get("spec")
+    if not isinstance(spec, dict):
+        raise RequestError("실행할 워크플로우 `spec` 객체가 필요합니다.")
+    inputs = data.get("inputs") if isinstance(data.get("inputs"), dict) else {}
+    dry_run = bool(data.get("dryRun") or data.get("mockMode"))
+    model = data.get("model") if isinstance(data.get("model"), str) else None
+    cfg = store.get_agent_config(g.account["id"])
+    chosen_model = (model or cfg.get("defaultModel") or catagents.DEFAULT_MODEL).strip() or catagents.DEFAULT_MODEL
+    api_key = store.resolve_gemini_api_key(g.account["id"], data.get("apiKey"))
+
+    owner_id = g.workspace["owner_id"]
+    vm_id = g.workspace["vm_id"]
+
+    def read_ws(path):
+        return collab.staging.read_effective_text(owner_id, vm_id, runtime.path(path))
+
+    if not agent_runs.acquire(timeout=10):
+        raise RequestError("다른 에이전트 오케스트레이션 작업이 실행 중입니다. 잠시 후 다시 시도하세요.", 429)
+    try:
+        res = catagents.execute_workflow(
+            spec,
+            inputs,
+            api_key=api_key,
+            model=chosen_model,
+            dry_run=dry_run,
+            read_file=read_ws,
+            catdb_session=_category_database(),
+        )
+        return jsonify(res)
+    finally:
+        agent_runs.release()
+
+
+@app.get("/api/agents/workflows")
+def agents_workflows_list():
+    return jsonify(
+        presets=catagents.list_presets(),
+        saved=store.list_agent_workflows(g.workspace["owner_id"]),
+    )
+
+
+@app.post("/api/agents/workflows")
+def agents_workflows_save():
+    owner = g.workspace["owner_id"]
+    if g.workspace["shared"] or g.account["id"] != owner:
+        raise RequestError("VM 워크스페이스 소유자만 에이전트 워크플로우를 저장할 수 있습니다.", 403)
+    data = payload()
+    saved = store.save_agent_workflow(
+        owner,
+        workflow_id=data.get("id"),
+        name=data.get("name") or "",
+        description=data.get("description") or "",
+        spec=data.get("spec"),
+    )
+    return jsonify(workflow=saved)
+
+
+@app.post("/api/agents/workflows/delete")
+def agents_workflows_delete_post():
+    owner = g.workspace["owner_id"]
+    if g.workspace["shared"] or g.account["id"] != owner:
+        raise RequestError("VM 워크스페이스 소유자만 에이전트 워크플로우를 삭제할 수 있습니다.", 403)
+    wf_id = payload().get("id")
+    return jsonify(store.delete_agent_workflow(owner, wf_id))
+
+
+@app.delete("/api/agents/workflows/<wf_id>")
+def agents_workflows_delete(wf_id):
+    owner = g.workspace["owner_id"]
+    if g.workspace["shared"] or g.account["id"] != owner:
+        raise RequestError("VM 워크스페이스 소유자만 에이전트 워크플로우를 삭제할 수 있습니다.", 403)
+    return jsonify(store.delete_agent_workflow(owner, wf_id))
 
 
 @app.get("/api/axioms")

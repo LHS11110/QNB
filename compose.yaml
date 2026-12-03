@@ -18,6 +18,8 @@ services:
       QNB_SMTP_FROM: "${QNB_SMTP_FROM:-}"
       QNB_SMTP_SECURITY: "${QNB_SMTP_SECURITY:-starttls}"
       QNB_SECRET_KEY: "${QNB_SECRET_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
       # Relational data: an in-memory SQLite database (tmpfs below) written behind to exactly one
       # PostgreSQL backend — the cloud (RDS) when configured and reachable at startup, otherwise the
       # local containers. The categorical databases follow the same choice. See qnb/dbbackend.py.

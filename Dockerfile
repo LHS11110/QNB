@@ -2,7 +2,7 @@ FROM node:22-slim AS frontend-assets
 WORKDIR /assets
 COPY frontend/package*.json ./
 RUN npm ci --ignore-scripts
-COPY frontend/editor.js frontend/graph.js frontend/crdt_daemon.cjs frontend/build.mjs ./
+COPY frontend/editor.js frontend/graph.js frontend/capture.js frontend/crdt_daemon.cjs frontend/build.mjs ./
 RUN mkdir -p /qnb/static/vendor && QNB_OUT_ROOT=/ node build.mjs
 
 FROM python:3.13-slim
@@ -16,6 +16,7 @@ COPY --from=frontend-assets /usr/local/bin/node /usr/local/bin/node
 COPY qnb ./qnb
 COPY --from=frontend-assets /qnb/static/vendor/editor.js /app/qnb/static/vendor/editor.js
 COPY --from=frontend-assets /qnb/static/vendor/graph.js /app/qnb/static/vendor/graph.js
+COPY --from=frontend-assets /qnb/static/vendor/capture.js /app/qnb/static/vendor/capture.js
 COPY --from=frontend-assets /qnb/static/vendor/katex /app/qnb/static/vendor/katex
 COPY --from=frontend-assets /qnb/crdt_daemon.cjs /app/qnb/crdt_daemon.cjs
 COPY --from=frontend-assets /assets/node_modules/@xterm/xterm/lib/xterm.js /app/qnb/static/vendor/xterm.js

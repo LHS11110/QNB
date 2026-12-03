@@ -1,5 +1,6 @@
 """MCP (Model Context Protocol) JSON-RPC 2.0 server and stdio CLI bridge for QNB staged workspaces."""
 
+import base64
 import json
 import os
 import queue
@@ -10,7 +11,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import channels, collab, editorctx, reviews, runtime, verification
+from . import agentlink, catagents, channels, collab, editorctx, reviews, runtime, verification
 from .runtime import RequestError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -23,6 +24,9 @@ SERVER_INSTRUCTIONS = (
     "스테이징 파일을 점유한 활성 사용자(브라우저/MCP)가 0명이 되면 자동으로 VM 디스크에 저장 후 스테이징에서 내립니다. "
     "qnb_editor_context로 이 토큰 사용자가 IDE에서 지금 보고 있는 파일 · 커서 줄 · 드래그한 선택 영역 · 화면에 보이는 코드 · "
     "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
+    "qnb_editor_events는 파일 열기/닫기/전환 · 커서 이동 · 드래그 선택 · 스크롤 이벤트 기록을 순서대로 돌려주고(롱 폴링 가능), "
+    "qnb_capture_screen은 사용자의 브라우저에 현재 화면 캡처를 요청해 이미지로 돌려줍니다. 이 정보는 모두 "
+    "브라우저와 서버 사이의 종단 암호화 WebSocket(ECDH P-256 + AES-256-GCM)으로만 전달됩니다. "
     "함수 검증은 함수 하나와 Lean 정리 하나를 1대1로 연결하며, 그 정리가 sorry 없이 Lean 검사를 통과해야 완료됩니다."
 )
 
@@ -60,6 +64,41 @@ EDITOR_TOOLS = [
                 "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 30, "default": 25},
             },
             "required": ["since_version"],
+        },
+    },
+    {
+        "name": "qnb_editor_events",
+        "description": "사용자 IDE의 상호작용 이벤트 기록을 순서대로 반환합니다: file_open, file_close, file_focus(탭 전환), "
+                       "cursor(커서 이동), selection(드래그로 선택한 영역과 텍스트, 선택 해제는 empty=true), scroll(보이는 줄 범위), "
+                       "window_focus / window_blur / visibility, view(편집기/그래프/다중 열 전환), link_open / link_close(탭 연결), "
+                       "capture_request / capture_result. since_seq 이후 것만 받고, wait_seconds를 주면 새 이벤트가 올 때까지 기다립니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_seq": {"type": "integer", "minimum": 0, "default": 0, "description": "이전 응답의 latestSeq"},
+                "kinds": {"type": "array", "items": {"type": "string"}, "description": "이 종류의 이벤트만"},
+                "path": {"type": "string", "description": "이 파일의 이벤트만"},
+                "session_id": {"type": "string", "description": "특정 브라우저 탭의 이벤트만"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 30, "default": 0,
+                                 "description": "조건에 맞는 새 이벤트가 없으면 이만큼 기다림(롱 폴링)"},
+            },
+        },
+    },
+    {
+        "name": "qnb_capture_screen",
+        "description": "사용자의 브라우저 탭에 지금 화면을 캡처해 달라고 요청하고 그 이미지를 반환합니다. 요청은 암호화된 링크로 "
+                       "전달되며, 사용자가 '항상 허용'하지 않았다면 브라우저에 허용 여부를 묻는 알림이 뜹니다(거부·시간 초과 시 "
+                       "오류). 화면 캡처는 사용자에게 표시됩니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "캡처할 브라우저 탭 (생략하면 가장 최근에 포커스된 탭)"},
+                "format": {"type": "string", "enum": ["jpeg", "png", "webp"], "default": "jpeg"},
+                "max_width": {"type": "integer", "minimum": 320, "maximum": 2560, "default": 1280},
+                "quality": {"type": "number", "minimum": 0.3, "maximum": 1, "default": 0.8},
+                "timeout_seconds": {"type": "number", "minimum": 3, "maximum": 60, "default": 30},
+            },
         },
     },
     {
@@ -226,6 +265,17 @@ TOOLS = [
             "required": ["path"],
         },
     },
+    {
+        "name": "qnb_compile_agent_workflow",
+        "description": "범주론 기반 멀티-에이전트 워크플로우(Traced Symmetric Monoidal Wiring Diagram / Lens / Pullback / Coproduct)를 정적 타입 및 법칙 검증하고 2D 배선 레이아웃을 생성합니다.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec": {"type": "object", "description": "워크플로우 root 및 노드/조합자 정의 JSON 객체"},
+            },
+            "required": ["spec"],
+        },
+    },
 ]
 
 
@@ -355,6 +405,12 @@ def _call_tool(name, args, workspace, actor, mcp_session_id):
     if name in EDITOR_TOOL_NAMES:
         return _call_editor_tool(name, args, workspace, actor)
 
+    if name == "qnb_compile_agent_workflow":
+        spec = args.get("spec")
+        if not isinstance(spec, dict):
+            raise RequestError("검증할 `spec` 객체가 필요합니다.")
+        return catagents.compile_workflow_json(spec)
+
     raise RequestError(f"알 수 없는 MCP 도구입니다: {name}", 404)
 
 
@@ -383,9 +439,64 @@ def _editor_snapshot(workspace, actor, *, include_visible=True, include_selectio
                     active["fileTextError"] = str(err)
             else:
                 active["fileTextError"] = "사용자가 이 MCP 토큰과 다른 워크스페이스의 파일을 보고 있습니다."
+    links = agentlink.hub.links(account_id)
+    snap["link"] = {
+        "protocol": agentlink.PROTOCOL,
+        "encryption": "ECDH P-256 + HKDF-SHA256 + AES-256-GCM",
+        "latestEventSeq": agentlink.hub.latest_seq(account_id),
+        "tabs": [{"sessionId": l["sessionId"], "openFiles": l["openFiles"], "activePath": l["activePath"],
+                  "capture": l["capture"], "workspaceOwnerId": l["workspaceOwnerId"],
+                  "connectedAt": round(l["connectedAt"], 3)} for l in links],
+    }
     if not snap["connected"]:
         snap["hint"] = "이 사용자의 IDE가 열려 있지 않습니다. 브라우저에서 QNB IDE를 열면 실시간으로 공유됩니다."
     return snap
+
+
+def _number(value, default, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return min(high, max(low, value))
+
+
+def _editor_events(args, actor):
+    account_id = actor.get("accountId")
+    since = args.get("since_seq", 0)
+    if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+        raise RequestError("since_seq는 0 이상의 정수여야 합니다.")
+    kinds = args.get("kinds")
+    if kinds is not None and (not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds)):
+        raise RequestError("kinds는 문자열 배열이어야 합니다.")
+    kinds = set(kinds or ()) or None
+    path = runtime.path(args["path"]) if args.get("path") else None
+    session_id = args.get("session_id") or None
+    limit = int(_number(args.get("limit"), 100, 1, 500))
+    wait = _number(args.get("wait_seconds"), 0.0, 0.0, 30.0)
+    if wait > 0:
+        agentlink.hub.wait_events(account_id, since, wait, lambda e: (
+            (not kinds or e["kind"] in kinds) and (not path or e.get("path") == path)
+            and (not session_id or e["sessionId"] == session_id)))
+    result = agentlink.hub.events(account_id, since=since, kinds=kinds, path=path, session_id=session_id, limit=limit)
+    result["connectedTabs"] = len(agentlink.hub.links(account_id))
+    if result["gap"]:
+        result["hint"] = "since_seq 이후 일부 오래된 이벤트는 보관 한도를 넘어 사라졌습니다."
+    return result
+
+
+def _capture_screen(args, actor):
+    fmt = args.get("format") or "jpeg"
+    if fmt not in agentlink.CAPTURE_FORMATS:
+        raise RequestError("format은 jpeg, png, webp 중 하나여야 합니다.")
+    result = agentlink.hub.request_capture(
+        actor.get("accountId"), session_id=args.get("session_id") or None, fmt=fmt,
+        max_width=int(_number(args.get("max_width"), 1280, 320, 2560)),
+        quality=float(_number(args.get("quality"), 0.8, 0.3, 1.0)),
+        timeout=float(_number(args.get("timeout_seconds"), 30.0, 3.0, 60.0)))
+    if not result.get("ok"):
+        return result
+    image = result.pop("image")
+    result["_content"] = [{"type": "image", "data": base64.b64encode(image).decode("ascii"), "mimeType": result["mime"]}]
+    return result
 
 
 def _target_path(args, workspace, actor):
@@ -415,6 +526,10 @@ def _call_editor_tool(name, args, workspace, actor):
         snap = _editor_snapshot(workspace, actor)
         snap["changed"] = version > since
         return snap
+    if name == "qnb_editor_events":
+        return _editor_events(args, actor)
+    if name == "qnb_capture_screen":
+        return _capture_screen(args, actor)
     if name == "qnb_function_verifications":
         path = _target_path(args, workspace, actor)
         reader = _reader(workspace)
@@ -628,7 +743,7 @@ def handle_jsonrpc(req, workspace, actor, *, mcp_session_id):
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False},
                                  "resources": {"subscribe": True, "listChanged": False}},
-                "serverInfo": {"name": "qnb-mcp", "version": "1.2.0"},
+                "serverInfo": {"name": "qnb-mcp", "version": "1.3.0"},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         }, 200

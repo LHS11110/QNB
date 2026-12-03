@@ -1,8 +1,12 @@
+import base64
+import hashlib
+import hmac
 import json
 import os
 import secrets
 import sqlite3
 import time
+import uuid
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -139,6 +143,28 @@ CREATE TABLE IF NOT EXISTS function_verifications (
     PRIMARY KEY (owner_id, path, function_key),
     UNIQUE (owner_id, lean_path, lean_decl)
 );
+CREATE TABLE IF NOT EXISTS app_secrets (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_agent_keys (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+    provider TEXT NOT NULL DEFAULT 'google-genai',
+    key_ciphertext TEXT NOT NULL DEFAULT '',
+    key_hint TEXT NOT NULL DEFAULT '',
+    default_model TEXT NOT NULL DEFAULT 'gemini-flash-latest',
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE IF NOT EXISTS agent_workflows (
+    id TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES accounts(id),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    spec_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS agent_workflows_owner ON agent_workflows (owner_id, updated_at);
 """
 
 PROOF_SCHEMA = """
@@ -1177,3 +1203,244 @@ def delete_verification(owner_id, path, function_key):
     if not deleted:
         raise RequestError("이 함수에는 연결된 Lean 정리가 없습니다.", 404)
     return {"deleted": function_key}
+
+
+# ---------- Categorical Multi-Agent Orchestration (Google Gemini key + workflows) ----------
+
+DEFAULT_AGENT_MODEL = "gemini-flash-latest"
+
+
+def _agent_master_key_bytes():
+    env_secret = os.environ.get("QNB_SECRET_KEY", "").strip()
+    if env_secret:
+        return hashlib.sha256(env_secret.encode("utf-8")).digest()
+    with database() as db:
+        row = db.execute("SELECT value FROM app_secrets WHERE name = 'agent_key_master'").fetchone()
+        if row and row["value"]:
+            return hashlib.sha256(row["value"].encode("utf-8")).digest()
+        generated = secrets.token_urlsafe(48)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO app_secrets (name, value) VALUES ('agent_key_master', ?)", (generated,))
+        row = db.execute("SELECT value FROM app_secrets WHERE name = 'agent_key_master'").fetchone()
+        return hashlib.sha256(row["value"].encode("utf-8")).digest()
+
+
+def _encrypt_agent_secret(plaintext: str) -> str:
+    if not plaintext:
+        return ""
+    raw = plaintext.encode("utf-8")
+    key_bytes = _agent_master_key_bytes()
+    try:
+        from cryptography.fernet import Fernet
+        fernet_key = base64.urlsafe_b64encode(key_bytes)
+        token = Fernet(fernet_key).encrypt(raw).decode("ascii")
+        return "fernet:" + token
+    except ImportError:
+        nonce = secrets.token_bytes(16)
+        stream = b"".join(
+            hashlib.sha256(key_bytes + nonce + i.to_bytes(4, "big")).digest()
+            for i in range((len(raw) + 31) // 32)
+        )[:len(raw)]
+        ct = bytes(a ^ b for a, b in zip(raw, stream))
+        mac = hmac.new(key_bytes, nonce + ct, hashlib.sha256).digest()
+        return "v1:" + base64.urlsafe_b64encode(nonce + mac + ct).decode("ascii")
+
+
+def _decrypt_agent_secret(ciphertext: str) -> str:
+    if not ciphertext:
+        return ""
+    key_bytes = _agent_master_key_bytes()
+    if ciphertext.startswith("fernet:"):
+        try:
+            from cryptography.fernet import Fernet, InvalidToken
+            fernet_key = base64.urlsafe_b64encode(key_bytes)
+            try:
+                return Fernet(fernet_key).decrypt(ciphertext[7:].encode("ascii")).decode("utf-8")
+            except InvalidToken:
+                return ""
+        except ImportError:
+            return ""
+    if ciphertext.startswith("v1:"):
+        try:
+            blob = base64.urlsafe_b64decode(ciphertext[3:].encode("ascii"))
+            if len(blob) < 48:
+                return ""
+            nonce, mac, ct = blob[:16], blob[16:48], blob[48:]
+            expected = hmac.new(key_bytes, nonce + ct, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected):
+                return ""
+            stream = b"".join(
+                hashlib.sha256(key_bytes + nonce + i.to_bytes(4, "big")).digest()
+                for i in range((len(ct) + 31) // 32)
+            )[:len(ct)]
+            return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return ""
+    return ""
+
+
+def _mask_api_key(api_key: str) -> str:
+    text = (api_key or "").strip()
+    if not text:
+        return ""
+    if len(text) <= 8:
+        return text[:2] + "…" + text[-2:]
+    return text[:4] + "…" + text[-4:]
+
+
+def get_agent_config(account_id: int) -> dict:
+    with database() as db:
+        row = db.execute("""
+            SELECT provider, key_ciphertext, key_hint, default_model, updated_at
+            FROM account_agent_keys WHERE account_id = ?
+        """, (account_id,)).fetchone()
+    has_env = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
+    if not row:
+        return {
+            "provider": "google-genai",
+            "hasAccountKey": False,
+            "hasEnvKey": has_env,
+            "keyHint": "",
+            "defaultModel": DEFAULT_AGENT_MODEL,
+            "updatedAt": None,
+        }
+    return {
+        "provider": row["provider"] or "google-genai",
+        "hasAccountKey": bool(row["key_ciphertext"]),
+        "hasEnvKey": has_env,
+        "keyHint": row["key_hint"] or "",
+        "defaultModel": row["default_model"] or DEFAULT_AGENT_MODEL,
+        "updatedAt": row["updated_at"],
+    }
+
+
+def set_agent_config(account_id: int, *, api_key=None, default_model=None, clear_key=False) -> dict:
+    model_val = None
+    if isinstance(default_model, str):
+        cleaned = default_model.strip()
+        if cleaned:
+            if len(cleaned) > 120:
+                raise RequestError("모델 이름이 너무 깁니다.")
+            model_val = cleaned
+
+    key_val = None
+    if isinstance(api_key, str):
+        cleaned_key = api_key.strip()
+        if cleaned_key:
+            if len(cleaned_key) > 512:
+                raise RequestError("API 키 길이가 허용 범위를 초과했습니다.")
+            key_val = cleaned_key
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("""
+            SELECT key_ciphertext, key_hint, default_model
+            FROM account_agent_keys WHERE account_id = ?
+        """, (account_id,)).fetchone()
+        next_ct = existing["key_ciphertext"] if existing else ""
+        next_hint = existing["key_hint"] if existing else ""
+        next_model = model_val or (existing["default_model"] if existing else DEFAULT_AGENT_MODEL)
+        if clear_key:
+            next_ct = ""
+            next_hint = ""
+        elif key_val is not None:
+            next_ct = _encrypt_agent_secret(key_val)
+            next_hint = _mask_api_key(key_val)
+        db.execute("""
+            INSERT INTO account_agent_keys (account_id, provider, key_ciphertext, key_hint, default_model, updated_at)
+            VALUES (?, 'google-genai', ?, ?, ?, unixepoch())
+            ON CONFLICT (account_id) DO UPDATE SET
+                key_ciphertext = excluded.key_ciphertext,
+                key_hint = excluded.key_hint,
+                default_model = excluded.default_model,
+                updated_at = excluded.updated_at
+        """, (account_id, next_ct, next_hint, next_model))
+    return get_agent_config(account_id)
+
+
+def resolve_gemini_api_key(account_id: int, override_key=None) -> str:
+    if isinstance(override_key, str) and override_key.strip():
+        return override_key.strip()
+    with database() as db:
+        row = db.execute("SELECT key_ciphertext FROM account_agent_keys WHERE account_id = ?", (account_id,)).fetchone()
+    if row and row["key_ciphertext"]:
+        decrypted = _decrypt_agent_secret(row["key_ciphertext"])
+        if decrypted:
+            return decrypted
+    return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+
+def list_agent_workflows(owner_id: int) -> list:
+    with database() as db:
+        rows = db.execute("""
+            SELECT id, owner_id AS ownerId, name, description, spec_json, created_at AS createdAt, updated_at AS updatedAt
+            FROM agent_workflows WHERE owner_id = ? ORDER BY updated_at DESC, rowid DESC
+        """, (owner_id,)).fetchall()
+    result = []
+    for row in rows:
+        try:
+            spec = json.loads(row["spec_json"])
+        except ValueError:
+            spec = {}
+        result.append({
+            "id": row["id"],
+            "ownerId": row["ownerId"],
+            "name": row["name"],
+            "description": row["description"],
+            "spec": spec,
+            "createdAt": row["createdAt"],
+            "updatedAt": row["updatedAt"],
+        })
+    return result
+
+
+def save_agent_workflow(owner_id: int, *, workflow_id=None, name: str, description: str = "", spec: dict) -> dict:
+    title = (name or "").strip()
+    if not title:
+        raise RequestError("워크플로우 이름을 입력하세요.")
+    if len(title) > 120:
+        raise RequestError("워크플로우 이름은 120자를 초과할 수 없습니다.")
+    if not isinstance(spec, dict):
+        raise RequestError("워크플로우 정의(`spec`) 객체가 필요합니다.")
+    spec_text = json.dumps(spec, ensure_ascii=False)
+    if len(spec_text.encode("utf-8")) > 262144:
+        raise RequestError("워크플로우 크기가 256 KiB를 초과합니다.", 413)
+    desc = (description or "").strip()[:500]
+    wf_id = (workflow_id or "").strip() or f"wf-{uuid.uuid4().hex[:12]}"
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT owner_id FROM agent_workflows WHERE id = ?", (wf_id,)).fetchone()
+        if existing and existing["owner_id"] != owner_id:
+            raise RequestError("다른 사용자의 워크플로우를 덮어쓸 수 없습니다.", 403)
+        db.execute("""
+            INSERT INTO agent_workflows (id, owner_id, name, description, spec_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, unixepoch(), unixepoch())
+            ON CONFLICT (id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                spec_json = excluded.spec_json,
+                updated_at = excluded.updated_at
+        """, (wf_id, owner_id, title, desc, spec_text))
+        saved = db.execute("""
+            SELECT id, owner_id AS ownerId, name, description, spec_json, created_at AS createdAt, updated_at AS updatedAt
+            FROM agent_workflows WHERE id = ?
+        """, (wf_id,)).fetchone()
+    return {
+        "id": saved["id"],
+        "ownerId": saved["ownerId"],
+        "name": saved["name"],
+        "description": saved["description"],
+        "spec": json.loads(saved["spec_json"]),
+        "createdAt": saved["createdAt"],
+        "updatedAt": saved["updatedAt"],
+    }
+
+
+def delete_agent_workflow(owner_id: int, workflow_id: str) -> dict:
+    wf_id = (workflow_id or "").strip()
+    if not wf_id:
+        raise RequestError("삭제할 워크플로우 ID가 필요합니다.")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        deleted = db.execute("DELETE FROM agent_workflows WHERE id = ? AND owner_id = ?", (wf_id, owner_id)).rowcount
+    return {"deleted": bool(deleted), "id": wf_id}
