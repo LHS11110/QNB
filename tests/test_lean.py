@@ -92,15 +92,54 @@ class ProofRecordsTests(unittest.TestCase):
         ]
         self.assertEqual(missing_names(diagnostics), {"Stored.actual": 3, "helper": 3, "Widget.value": 3})
 
-    def inspect(self, source, archives=()):
+    def inspect(self, source, archives=(), *, derivations=False):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             input_file, output, stored = (folder / name for name in ("Notebook.lean", "report.json", "saved.json"))
             input_file.write_text(source, encoding="utf-8")
             stored.write_text(json.dumps(archives), encoding="utf-8")
-            subprocess.run([LEAN, "--run", str(INSPECTOR), str(input_file), str(output), str(stored)],
-                           capture_output=True, check=True, timeout=20)
+            command = [LEAN, "--run", str(INSPECTOR), str(input_file), str(output), str(stored)]
+            if derivations:
+                command.append("derivations")
+            subprocess.run(command, capture_output=True, check=True, timeout=20)
             return json.loads(output.read_text())
+
+    @unittest.skipUnless(LEAN, "set QNB_TEST_LEAN to the Lean 4.10 guest binary")
+    def test_derivations_follow_elaborated_terms_and_include_checked_examples(self):
+        result = self.inspect("""theorem swap (P Q : Prop) : P ∧ Q → Q ∧ P := by
+  intro h
+  exact ⟨h.2, h.1⟩
+namespace Scoped
+example : ∃ n : Nat, n = 0 := ⟨0, rfl⟩
+example : True := by sorry
+end Scoped
+theorem zeroAdd (n : Nat) : 0 + n = n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    rw [Nat.add_succ, ih]
+""", derivations=True)
+
+        self.assertTrue(result["ok"], result)
+        swap, exists, zero_add = result["derivations"]
+        self.assertEqual((swap["name"], swap["line"]), ("swap", 1))
+        root = swap["tree"]
+        self.assertEqual(root["rule"], "∀I")
+        implication = root["premises"][0]["premises"][0]
+        self.assertEqual((implication["rule"], implication["binder"]), ("→I", "h : P ∧ Q"))
+        conjunction = implication["premises"][0]
+        self.assertEqual((conjunction["rule"], conjunction["type"]), ("∧I", "Q ∧ P"))
+        self.assertEqual([child["rule"] for child in conjunction["premises"]], ["∧E₂", "∧E₁"])
+        for child in conjunction["premises"]:
+            assumption, = child["premises"]
+            self.assertEqual((assumption["rule"], assumption["term"]), ("hyp", "h"))
+        self.assertEqual((exists["name"], exists["line"]), ("example", 5))
+        self.assertEqual(exists["tree"]["rule"], "∃I")
+        self.assertEqual(exists["tree"]["premises"][1]["rule"], "=I")
+        induction = zero_add["tree"]["premises"][0]
+        self.assertEqual(induction["rule"], "ℕ 귀납")
+        self.assertEqual([child["rule"] for child in induction["premises"]], ["hyp", "=I", "∀I"])
+        self.assertEqual({row["name"] for row in result["declarations"]}, {"swap", "zeroAdd"})
 
     @unittest.skipUnless(LEAN, "set QNB_TEST_LEAN to the Lean 4.10 guest binary")
     def test_recovery_loads_proof_and_reuses_local_dependencies(self):
@@ -151,7 +190,7 @@ end
         }):
             store.initialize()
             with store.database() as db:
-                db.execute("INSERT INTO accounts VALUES (1, 'test@example.com', 'hash', 1)")
+                db.execute("INSERT INTO accounts (id, email, password, vm_id) VALUES (1, 'test@example.com', 'hash', 1)")
             initial = self.inspect(premise)
             proofs = proof_records(premise, initial["declarations"])
             definitions = proof_records(premise, initial["definitions"])
@@ -189,7 +228,7 @@ theorem other (n : Nat) : n = n ∧ True := ⟨alternate n, True.intro⟩
         }):
             store.initialize()
             with store.database() as db:
-                db.execute("INSERT INTO accounts VALUES (1, 'test@example.com', 'hash', 1)")
+                db.execute("INSERT INTO accounts (id, email, password, vm_id) VALUES (1, 'test@example.com', 'hash', 1)")
             original, other = store.save_declarations(1, "/one.ipynb", rows, [], source, [], {})
             self.assertEqual(original["name"], "original")
             self.assertEqual(other["name"], "other")

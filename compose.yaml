@@ -2,51 +2,84 @@ services:
   web:
     image: qnb-web
     build: .
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${QNB_PORT:-8765}:8080"
     environment:
       QNB_VM_ID_BASE: "${QNB_VM_ID_BASE:-1900000000}"
-      QNB_VM_DISK_GIB: "${QNB_VM_DISK_GIB:-12}"
+      QNB_VM_DISK_GIB: "${QNB_VM_DISK_GIB:-6}"
       QNB_VM_ID_COUNT: "${QNB_VM_ID_COUNT:-32}"
       QNB_SECURE_COOKIE: "${QNB_SECURE_COOKIE:-0}"
+      # e.g. https://qnb.p-e.kr: links in emails / QR codes / install commands use it instead of the Host header.
+      QNB_PUBLIC_ORIGIN: "${QNB_PUBLIC_ORIGIN:-}"
+      # Email verification (SMTP). Without QNB_SMTP_HOST codes are written to the web container log.
+      QNB_SMTP_HOST: "${QNB_SMTP_HOST:-}"
+      QNB_SMTP_PORT: "${QNB_SMTP_PORT:-587}"
+      QNB_SMTP_USER: "${QNB_SMTP_USER:-}"
+      QNB_SMTP_PASSWORD: "${QNB_SMTP_PASSWORD:-}"
+      QNB_SMTP_FROM: "${QNB_SMTP_FROM:-}"
+      QNB_SMTP_SECURITY: "${QNB_SMTP_SECURITY:-starttls}"
+      QNB_SECRET_KEY: "${QNB_SECRET_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      # Relational data: an in-memory SQLite database (tmpfs below) written behind to exactly one
+      # MySQL backend — the cloud (RDS) when configured and reachable at startup, otherwise the local
+      # `mysql` container. The categorical databases follow the same choice. See qnb/dbbackend.py.
+      QNB_PERSISTENCE: mysql
+      QNB_DATABASE: /var/lib/qnb-memory/qnb.sqlite3
+      QNB_LEGACY_DATABASE: /data/qnb.sqlite3
+      QNB_CHAT_FILES: /data/chat-files
+      QNB_FLUSH_INTERVAL: "${QNB_FLUSH_INTERVAL:-0.5}"
+      # mysql://qnb:<url-encoded password>@<endpoint>:3306/qnb?ssl_ca=/etc/ssl/rds/global-bundle.pem
+      QNB_CLOUD_MYSQL_URL: "${QNB_CLOUD_MYSQL_URL:-}"
+      QNB_LOCAL_MYSQL_URL: "${QNB_LOCAL_MYSQL_URL:-mysql://qnb:${QNB_LOCAL_MYSQL_PASSWORD:-qnb-local}@localhost/qnb?unix_socket=/var/run/mysqld/mysqld.sock}"
+      # mysql://qnb_catalog:<url-encoded password>@<endpoint>:3306/?ssl_ca=/etc/ssl/rds/global-bundle.pem
+      QNB_CLOUD_CATDB_URL: "${QNB_CLOUD_CATDB_URL:-}"
+      QNB_LOCAL_CATDB_URL: "${QNB_LOCAL_CATDB_URL:-mysql://qnb_catalog:${QNB_LOCAL_CATALOG_PASSWORD:-qnb-catalog-local}@localhost/?unix_socket=/var/run/mysqld/mysqld.sock}"
+      QNB_DB_ALLOW_STALE: "${QNB_DB_ALLOW_STALE:-0}"
+      QNB_DB_RESOLVE: "${QNB_DB_RESOLVE:-}"
+    tmpfs:
+      - /var/lib/qnb-memory:size=512m,uid=10001,gid=10001,mode=0700
     volumes:
       - qnb-data:/data
+      - mysql-socket:/var/run/mysqld
+      - type: bind
+        source: ./deploy/rds/global-bundle.pem
+        target: /etc/ssl/rds/global-bundle.pem
+        read_only: true
       - type: bind
         source: "${QNB_VM_SOCKET_DIR:-/run/agora-runtime}"
         target: /run/agora-runtime
         read_only: true
         bind:
           create_host_path: false
-    networks: [frontend, graph]
-    depends_on: [neo4j]
-  persistence:
-    image: qnb-web
-    build: .
-    command: ["python", "-m", "qnb.persistence"]
+    # rds: outbound access to an external MySQL such as AWS RDS (graph is internal-only).
+    networks: [frontend, graph, rds]
+    depends_on:
+      neo4j: {condition: service_started}
+      mysql: {condition: service_started}
+    # Let the write-behind flush finish before the container is killed.
+    stop_grace_period: 30s
+  mysql:
+    # Local MySQL: the app database (qnb) and the categorical databases (qnb_<n>_<db>) when no cloud
+    # (RDS) is configured or reachable. No network: reachable only through its Unix socket.
+    image: mysql:8.4
+    command: ["mysqld", "--skip-networking", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_bin"]
     restart: unless-stopped
     environment:
-      QNB_POSTGRES_DSN: "host=/var/run/postgresql dbname=qnb user=qnb"
-      QNB_BATCH_SIZE: "${QNB_BATCH_SIZE:-100}"
-      QNB_BATCH_INTERVAL: "${QNB_BATCH_INTERVAL:-30}"
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: qnb
+      MYSQL_USER: qnb
+      MYSQL_PASSWORD: "${QNB_LOCAL_MYSQL_PASSWORD:-qnb-local}"
+      QNB_LOCAL_CATALOG_PASSWORD: "${QNB_LOCAL_CATALOG_PASSWORD:-qnb-catalog-local}"
     volumes:
-      - qnb-data:/data
-      - postgres-socket:/var/run/postgresql
-    networks: [graph]
-    depends_on: [postgres, neo4j]
-  postgres:
-    image: postgres:16
-    command: ["postgres", "-c", "listen_addresses="]
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: qnb
-      POSTGRES_DB: qnb
-      POSTGRES_HOST_AUTH_METHOD: trust
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-      - postgres-socket:/var/run/postgresql
+      - ./deploy/mysql/init-local.sh:/docker-entrypoint-initdb.d/qnb-catalog.sh:ro
+      - mysql-data:/var/lib/mysql
+      - mysql-socket:/var/run/mysqld
     network_mode: none
   neo4j:
     image: neo4j:5.26-community
+    restart: unless-stopped
     environment:
       NEO4J_AUTH: none
       NEO4J_server_memory_heap_initial__size: 256m
@@ -60,8 +93,9 @@ networks:
   frontend:
   graph:
     internal: true
+  rds:
 volumes:
   qnb-data:
   neo4j-data:
-  postgres-data:
-  postgres-socket:
+  mysql-data:
+  mysql-socket:

@@ -163,7 +163,7 @@ private partial def processWithRestores (actions : List (Nat × (Environment →
 
 def frontend (base : Environment) (source fileName : String)
     (actions : List (Nat × (Environment → IO Environment)) := [])
-    (replay := false) : IO (Environment × MessageLog) := do
+    (replay := false) : IO (Environment × MessageLog × Elab.InfoState) := do
   let ctx := Parser.mkInputContext source fileName
   let (_, parserState, messages) ← Parser.parseHeader ctx
   let opts := (({} : Options).setNat `maxHeartbeats 200000).setBool `autoImplicit replay
@@ -173,7 +173,7 @@ def frontend (base : Environment) (source fileName : String)
   let (_, result) ← ((processWithRestores (ordered.toList.map Prod.snd) replay).run { inputCtx := ctx }).run {
     commandState, parserState, cmdPos := parserState.pos
   }
-  return (result.commandState.env, result.commandState.messages)
+  return (result.commandState.env, result.commandState.messages, result.commandState.infoState)
 
 partial def savedImports (saved : SavedDeclaration) : IO (Array Import) := do
   let .entry _ source prerequisites _ _ _ := saved
@@ -274,18 +274,137 @@ partial def restore (base : Environment) (saved : SavedDeclaration) (target : En
   let dependencies := prerequisites.map fun item =>
     let .entry _ _ _ line _ _ := item
     (line, fun env => restore base item env restoredAxiomsRef)
-  let (origin, messages) ← frontend base source "<QNB archive>" dependencies true
+  let (origin, messages, _) ← frontend base source "<QNB archive>" dependencies true
   let currentAxioms ← restoredAxiomsRef.get
   let allowedForArchive := if isAxiom then currentAxioms.insert name.toName else currentAxioms
   if messages.hasErrors || !verified origin name.toName (usedAxioms origin name.toName) allowedForArchive then
     throw (IO.userError s!"Could not load stored declaration {name}")
   transfer origin target name.toName {} (some restoredAxiomsRef) isAxiom
 
+-- Read rules from elaborated expressions. The indices below select the
+-- premises after Lean's implicit type parameters and motives.
+private def logicalRule : Name → Option (String × Nat × List Nat)
+  | `And.intro => some ("∧I", 4, [2, 3])
+  | `And.left => some ("∧E₁", 3, [2])
+  | `And.right => some ("∧E₂", 3, [2])
+  | `And.casesOn => some ("∧E", 5, [3, 4])
+  | `And.rec | `And.elim => some ("∧E", 5, [4, 3])
+  | `Or.inl => some ("∨I₁", 3, [2])
+  | `Or.inr => some ("∨I₂", 3, [2])
+  | `Or.elim | `Or.casesOn => some ("∨E", 6, [3, 4, 5])
+  | `Or.rec => some ("∨E", 6, [5, 3, 4])
+  | `Exists.intro => some ("∃I", 4, [2, 3])
+  | `Exists.elim | `Exists.casesOn => some ("∃E", 5, [3, 4])
+  | `Exists.rec => some ("∃E", 5, [4, 3])
+  | `Iff.intro => some ("↔I", 4, [2, 3])
+  | `Iff.mp => some ("↔E₁", 4, [2, 3])
+  | `Iff.mpr => some ("↔E₂", 4, [2, 3])
+  | `False.elim => some ("⊥E", 2, [1])
+  | `True.intro => some ("⊤I", 0, [])
+  | `Eq.refl | `rfl => some ("=I", 2, [])
+  | `Eq.rec | `Eq.ndrec => some ("=E", 6, [5, 3])
+  | `Eq.subst => some ("=E", 6, [4, 5])
+  | `Eq.mp | `Eq.mpr => some ("=E", 4, [2, 3])
+  | `congrArg => some ("= 합동", 6, [4, 5])
+  | `Nat.rec | `Nat.recAux => some ("ℕ 귀납", 4, [3, 1, 2])
+  | `Nat.recOn => some ("ℕ 귀납", 4, [1, 2, 3])
+  | `List.rec => some ("List 귀납", 5, [4, 2, 3])
+  | `List.recOn => some ("List 귀납", 5, [2, 3, 4])
+  | _ => none
+
+private def proofText (e : Expr) (limit : Nat) : MetaM String := do
+  let text := (← Meta.ppExpr e).pretty
+  return if text.length > limit then text.take limit ++ "…" else text
+
+private partial def derive (e type : Expr) (budget : IO.Ref Nat) (depth := 0)
+    (isArgument := false) : MetaM Json := do
+  let conclude := fun rule (premises : List Json) (constant : String) (binder : String) => do
+    let term ← proofText e 180
+    let target ← proofText type 240
+    return Json.mkObj [("rule", toJson rule), ("term", toJson term), ("type", toJson target),
+      ("constant", toJson constant), ("binder", toJson binder), ("premises", toJson premises)]
+  if depth >= 18 || (← budget.get) == 0 then
+    return ← conclude "⋯" [] "" ""
+  budget.modify (· - 1)
+  let descend := fun child => do derive child (← Meta.inferType child) budget (depth + 1)
+  let argument := fun child => do derive child (← Meta.inferType child) budget (depth + 1) true
+  let core := e.consumeMData
+  -- Data arguments (for example an existential witness) carry their Lean type
+  -- without expanding numeral notation, coercions or typeclass dictionaries.
+  if isArgument && !core.isFVar && !(← Meta.isProp type) then
+    return ← conclude "term" [] "" ""
+  let head := core.getAppFn.consumeMData
+  if let .const name _ := head then
+    if let some (rule, arity, indices) := logicalRule name then
+      let args := core.getAppArgs
+      if args.size == arity then
+        return ← conclude rule (← indices.mapM fun i => argument args[i]!) name.toString ""
+  match core with
+  | .lam name domain body bi =>
+    Meta.withLocalDecl name bi domain fun localVar => do
+      let body := body.instantiate1 localVar
+      let binder := s!"{← proofText localVar 60} : {← proofText domain 120}"
+      let .forallE _ _ codomain _ ← Meta.whnf type
+        | conclude "λ" [← descend body] "" binder
+      let rule ← if type.consumeMData.isAppOf `Not then pure "¬I"
+        else if ← Meta.isProp type then
+          if codomain.hasLooseBVars || !(← Meta.isProp domain) then pure "∀I" else pure "→I"
+        else pure "ΠI"
+      conclude rule [← derive body (codomain.instantiate1 localVar) budget (depth + 1)] "" binder
+  | .letE name domain value body _ =>
+    let premise ← descend value
+    let (binder, continuation) ← Meta.withLetDecl name domain value fun localVar => do
+      let binder := s!"{← proofText localVar 60} : {← proofText domain 120}"
+      return (binder, ← descend (body.instantiate1 localVar))
+    conclude "let" [premise, continuation] "" binder
+  | .app fn arg =>
+    let fnType ← Meta.inferType fn
+    let rule ← if fnType.consumeMData.isAppOf `Not then pure "¬E"
+      else if ← Meta.isProp fnType then
+        match ← Meta.whnf fnType with
+        | .forallE _ domain codomain _ =>
+          if codomain.hasLooseBVars || !(← Meta.isProp domain) then pure "∀E" else pure "→E"
+        | _ => pure "app"
+      else pure "ΠE"
+    conclude rule [← descend fn, ← argument arg] "" ""
+  | .proj name index value =>
+    let rule := if name == `And then if index == 0 then "∧E₁" else "∧E₂" else "proj"
+    conclude rule [← descend value] name.toString ""
+  | .fvar _ => conclude "hyp" [] "" ""
+  | .const name _ => conclude "ref" [] name.toString ""
+  | _ => conclude "term" [] "" ""
+
+private def deriveDeclaration (context : Elab.ContextInfo) (name : Name) (line : Nat)
+    (proof type : Expr) (nodeLimit : Nat) : IO (Option Json) := do
+  try
+    let budget ← IO.mkRef nodeLimit
+    let tree ← context.runMetaM {} (derive proof type budget)
+    return some (Json.mkObj [("name", toJson name.toString), ("line", toJson line), ("tree", tree)])
+  catch _ =>
+    return none
+
+-- Lean checks examples in a temporary environment, retained in the command's InfoTree.
+private partial def checkedExample (tree : Elab.InfoTree) (axioms : NameSet)
+    (ctx? : Option Elab.ContextInfo := none) : Option (Nat × Elab.ContextInfo × ConstantInfo) := do
+  match tree with
+  | .context info child => checkedExample child axioms (info.mergeIntoOuter? ctx?)
+  | .node info children =>
+    if let (.ofTermInfo term, some ctx) := (info, ctx?) then
+      if term.isBinder then
+        if let .const name _ := term.expr then
+          if (match name with | .str _ "_example" => true | _ => false) && (declRangeExt.find? ctx.env name).isNone then
+            if let (some pos, some decl) := (term.stx.getPos?, ctx.env.find? name) then
+              if !decl.isUnsafe && !decl.isPartial && verified ctx.env name (usedAxioms ctx.env name) axioms then
+                return ((ctx.fileMap.toPosition pos).line, ctx, decl)
+    children.toList.findSome? (checkedExample · axioms (info.updateContext? ctx?))
+  | .hole _ => none
+
 def main (args : List String) : IO UInt32 := do
   if (← searchPathRef.get).isEmpty then
     initSearchPath (← findSysroot)
   let allowLocalAxioms := args.contains "allow-local-axioms"
-  let cleanArgs := args.filter (· != "allow-local-axioms")
+  let wantDerivations := args.contains "derivations"
+  let cleanArgs := args.filter fun arg => arg != "allow-local-axioms" && arg != "derivations"
   let (source, report, archives, started) ← match cleanArgs with
     | [source, report] => pure (source, report, [], "")
     | source :: report :: input :: rest =>
@@ -316,7 +435,7 @@ def main (args : List String) : IO UInt32 := do
       originsRef.modify (·.push (Json.mkObj [
         ("root", toJson root), ("names", toJson (added.toList.map Name.toString))]))
       return restored)
-  let (env, messages) ← frontend base input source actions
+  let (env, messages, infoState) ← frontend base input source actions
   let recovered ← recoveredRef.get
   let restoredAxioms ← restoredAxiomsRef.get
   let origins ← originsRef.get
@@ -361,5 +480,28 @@ def main (args : List String) : IO UInt32 := do
     ("recovered", toJson origins), ("rejected", toJson rejected),
     ("rejectedReasons", toJson (if messages.hasErrors then #[] else rejectedReasons)),
     ("localAxioms", toJson (if messages.hasErrors then #[] else localAxioms))]
-  IO.FS.writeFile report payload.compress
+  let mut derivations := #[]
+  if wantDerivations && !messages.hasErrors then
+    let context : Elab.ContextInfo := { env, fileMap := ctx.fileMap, ngen := {} }
+    let named := rows.filterMap fun row => do
+      let name ← (row.getObjValAs? String "name").toOption
+      let line ← (row.getObjValAs? Nat "startLine").toOption
+      let info ← env.find? name.toName
+      some (line, context, info)
+    let anonymous := infoState.trees.toArray.filterMap fun tree =>
+      checkedExample (tree.substitute infoState.assignment) restoredAxioms
+    let ordered := (named ++ anonymous).qsort (fun a b => a.1 < b.1)
+    -- Leave headroom in the guest runner's 64 KiB output for diagnostics and markers.
+    let mut remaining := min 16000 (54000 - payload.compress.utf8ByteSize)
+    for (line, localContext, info) in ordered do
+      if remaining < 500 || derivations.size >= 16 then break
+      let some value := declarationValue info | continue
+      let name := if (declRangeExt.find? localContext.env info.name).isSome then info.name else `example
+      if let some proof ← deriveDeclaration localContext name line value info.type (min 60 (remaining / 250)) then
+        let size := proof.compress.utf8ByteSize + 1
+        if size ≤ remaining then
+          derivations := derivations.push proof
+          remaining := remaining - size
+  IO.FS.writeFile report (if wantDerivations then payload.setObjVal! "derivations" (toJson derivations)
+    else payload).compress
   return 0

@@ -4,3 +4,11 @@ data
 .env
 **/__pycache__
 **/node_modules
+qnb/static/vendor
+qnb/crdt_daemon.cjs
+deploy/rds/dumps
+tests
+docs
+examples
+README.md
+compose.yaml

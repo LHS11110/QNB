@@ -150,6 +150,147 @@ def read_text(vm_id, file_path):
     return {key: result[key] for key in ("fileId", "etag", "resourceId") if key in result} | {"text": content}
 
 
+def read_text_any(vm_id, file_path, *, max_bytes=LARGE_FILE_LIMIT):
+    try:
+        return read_text(vm_id, file_path)
+    except RequestError as error:
+        if error.status != 413:
+            raise
+    info = workspace(vm_id, "stat", file_path)
+    if info.get("type") != "file":
+        raise RequestError("파일만 읽을 수 있습니다.", 400)
+    if info.get("size", 0) > max_bytes:
+        raise RequestError(f"편집 가능한 최대 크기({max_bytes // 1024} KiB)를 초과했습니다.", 413)
+    raw = bytearray()
+    version = ""
+    for chunk in file_chunks(vm_id, file_path):
+        version = chunk["version"]
+        raw.extend(base64.b64decode(chunk["content"], validate=True))
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RequestError("UTF-8 텍스트 파일만 편집할 수 있습니다.", 415) from error
+    return {"text": text, "etag": digest(text), "fileId": "", "resourceId": version, "chunked": True}
+
+
+def ensure_parent_directory(vm_id, file_path):
+    """Refuse to create a file whose folder no longer exists.
+
+    The guest file agent journals a write before touching the disk; if the parent folder is
+    gone it keeps replaying that write and every later workspace request fails. Checking
+    first keeps a deleted folder (e.g. removed in the terminal) from wedging the VM.
+    """
+    parent = posixpath.dirname(file_path) or "/"
+    if parent == "/":
+        return
+    info = workspace(vm_id, "stat", parent)
+    if info.get("type") != "directory":
+        raise RequestError("상위 폴더가 없어 파일을 만들 수 없습니다.", 404)
+
+
+def write_text_force(vm_id, file_path, text, *, file_id=None, etag=None, resource_id=None):
+    import uuid
+
+    content = text.encode("utf-8")
+    if len(content) <= FILE_LIMIT:
+        encoded = b64(content)
+        if file_id and etag:
+            try:
+                saved = workspace(
+                    vm_id, "write", file_path,
+                    requestId=uuid.uuid4().hex, content=encoded, fileId=file_id, etag=etag,
+                )
+                return {
+                    "fileId": saved.get("fileId", file_id),
+                    "etag": saved.get("etag", digest(text)),
+                    "resourceId": saved.get("resourceId", ""),
+                    "chunked": False,
+                }
+            except RequestError as error:
+                if error.status not in (404, 409):
+                    raise
+        try:
+            current = workspace(vm_id, "read", file_path)
+            saved = workspace(
+                vm_id, "write", file_path,
+                requestId=uuid.uuid4().hex, content=encoded,
+                fileId=current["fileId"], etag=current["etag"],
+            )
+            return {
+                "fileId": saved.get("fileId", current["fileId"]),
+                "etag": saved.get("etag", digest(text)),
+                "resourceId": saved.get("resourceId", ""),
+                "chunked": False,
+            }
+        except RequestError as error:
+            if error.status != 404:
+                raise
+            ensure_parent_directory(vm_id, file_path)
+            saved = workspace(
+                vm_id, "write", file_path,
+                requestId=uuid.uuid4().hex, content=encoded, create=True, overwrite=False,
+            )
+            return {
+                "fileId": saved.get("fileId", ""),
+                "etag": saved.get("etag", digest(text)),
+                "resourceId": saved.get("resourceId", ""),
+                "chunked": False,
+            }
+
+    if len(content) > LARGE_FILE_LIMIT:
+        raise RequestError("파일 크기는 8 MiB까지 지원합니다.", 413)
+    try:
+        stat_info = workspace(vm_id, "stat", file_path)
+        version = resource_id or stat_info["resourceId"]
+    except RequestError as error:
+        if error.status != 404:
+            raise
+        ensure_parent_directory(vm_id, file_path)
+        created = workspace(
+            vm_id, "write", file_path,
+            requestId=uuid.uuid4().hex, content="", create=True, overwrite=False,
+        )
+        version = created.get("resourceId") or workspace(vm_id, "stat", file_path)["resourceId"]
+
+    for attempt in range(2):
+        transfer = uuid.uuid4().hex
+        offset = 0
+        staged = False
+        try:
+            while offset < len(content):
+                piece = content[offset:offset + FILE_CHUNK_SIZE]
+                staged = True
+                ack = workspace(
+                    vm_id, "stage_chunk", file_path,
+                    transferId=transfer, offset=offset, content=b64(piece),
+                )
+                offset += len(piece)
+                if ack.get("offset") != offset:
+                    raise RequestError("VM 파일 조각 응답이 올바르지 않습니다.", 502)
+            saved = workspace(
+                vm_id, "commit_chunks", file_path,
+                transferId=transfer, size=len(content), version=version,
+            )
+            staged = False
+            return {
+                "fileId": file_id or "",
+                "etag": saved["resourceId"],
+                "resourceId": saved["resourceId"],
+                "chunked": True,
+            }
+        except RequestError as error:
+            if attempt == 0 and error.status == 409:
+                version = workspace(vm_id, "stat", file_path)["resourceId"]
+                continue
+            raise
+        finally:
+            if staged:
+                try:
+                    workspace(vm_id, "abort_chunks", file_path, transferId=transfer)
+                except RequestError:
+                    pass
+
+
 def file_chunks(vm_id, file_path):
     offset = 0
     fields = {}
@@ -230,20 +371,46 @@ def language(doc, cell):
     if not isinstance(metadata, dict):
         raise RequestError("노트북 셀 메타데이터가 올바르지 않습니다.")
     explicit = metadata.get("qnb_language")
-    if explicit in ("lean4", "python"):
+    if explicit in ("lean4", "python", "cpp", "java", "rust", "category"):
         return explicit
-    if source(cell).startswith("%%lean4 ") or source(cell).split("\n", 1)[0] == "%%lean4":
+    first_line = source(cell).split("\n", 1)[0].strip()
+    if first_line == "%%lean4" or first_line.startswith("%%lean4 "):
         return "lean4"
+    if first_line in ("%%cpp", "%%c++"):
+        return "cpp"
+    if first_line == "%%java":
+        return "java"
+    if first_line in ("%%rust", "%%rs"):
+        return "rust"
+    if first_line in ("%%category", "%%cat") or first_line.startswith(("%%category ", "%%cat ")):
+        return "category"
     metadata = doc.get("metadata") or {}
     kernel = metadata.get("kernelspec") if isinstance(metadata, dict) else None
     name = kernel.get("name", "python3") if isinstance(kernel, dict) else "python3"
     if not isinstance(name, str):
         raise RequestError("노트북의 커널 이름이 올바르지 않습니다.")
-    if name.lower() in ("lean4", "lean"):
+    lower = name.lower()
+    if lower in ("lean4", "lean"):
         return "lean4"
-    if name.lower().startswith("python"):
+    if lower in ("cpp", "c++"):
+        return "cpp"
+    if lower == "java":
+        return "java"
+    if lower in ("rust", "evcxr"):
+        return "rust"
+    if lower in ("category", "cat"):
+        return "category"
+    if lower.startswith("python"):
         return "python"
     raise RequestError(f"지원하지 않는 노트북 커널입니다 ({name}). 셀의 커널을 선택하세요.")
+
+
+def code_cell_source(cell, lang):
+    """Strip an optional %%cpp / %%java / %%rust / %%python / %%category cell magic header line."""
+    code = source(cell).replace("\r\n", "\n")
+    if re.match(r"^%%(?:cpp|c\+\+|java|rust|rs|python|category|cat)(?:[ \t][^\n]*)?(?:\n|$)", code):
+        return code.partition("\n")[2]
+    return code
 
 
 def lean_cell_source(cell):
@@ -254,7 +421,7 @@ def lean_cell_source(cell):
     return code
 
 
-def lean_command(document, directory, marker, archives, *, allow_local_axioms=False):
+def lean_command(document, directory, marker, archives, *, allow_local_axioms=False, want_derivations=False):
     # Only encoded data and shell-quoted arguments enter the fixed VM command.
     from shlex import quote
 
@@ -267,7 +434,7 @@ def lean_command(document, directory, marker, archives, *, allow_local_axioms=Fa
         if not archives
         else f"printf '%s' '{b64(gzip.compress(saved, mtime=0))}' | /usr/bin/base64 -d | /usr/bin/gzip -d > \"$tmp/archives.json\""
     )
-    extra_flag = " allow-local-axioms" if allow_local_axioms else ""
+    flags = (" allow-local-axioms" if allow_local_axioms else "") + (" derivations" if want_derivations else "")
     return f"""(
 set -e
 cd -- {working}
@@ -289,12 +456,12 @@ if [ ! -x "$bin" ] && [ -x "$lean_root/bin/leanc" ]; then
 fi
 export LEAN_PATH="$PWD:/workspace"
 if [ -x "$bin" ]; then
-  LEAN_SYSROOT="$lean_root" "$bin" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{extra_flag}
+  LEAN_SYSROOT="$lean_root" "$bin" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{flags}
 else
   if [ ! -f "$tmp/Inspect.lean" ]; then
     printf '%s' '{INSPECTOR_GZ}' | /usr/bin/base64 -d | /usr/bin/gzip -d > "$tmp/Inspect.lean"
   fi
-  "$lean" --run "$tmp/Inspect.lean" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{extra_flag}
+  "$lean" --run "$tmp/Inspect.lean" "$tmp/Notebook.lean" "$tmp/report.json" "$tmp/archives.json" '{marker}-started'{flags}
 fi
 printf '\\n%s\\n' '{marker}'
 /bin/cat "$tmp/report.json"
@@ -385,16 +552,18 @@ def recovery_line(diagnostics, selected, line):
     return line
 
 
-def lean_attempt(vm_id, file_path, document, marker, archives, *, preparing=False, allow_local_axioms=False):
+def lean_attempt(vm_id, file_path, document, marker, archives, *, preparing=False,
+                 allow_local_axioms=False, want_derivations=False):
     command = lean_command(
-        document, posixpath.dirname(file_path), marker, archives, allow_local_axioms=allow_local_axioms
+        document, posixpath.dirname(file_path), marker, archives,
+        allow_local_axioms=allow_local_axioms, want_derivations=want_derivations,
     )
     if len(command.encode()) > 65536:
         raise RequestError("Lean 소스와 저장된 선언이 VM 실행 한도를 초과했습니다.", 413)
     started = marker + "-started\n"
     # A readiness probe is safe to retry. Notebook code is retried only before elaboration.
     for _ in range(3):
-        result = vm(vm_id, {"language": "bash", "code": command})
+        result = vm(vm_id, {"language": "bash", "code": command, "stateless": True})
         if not result.get("timedOut") or (not preparing and started in result.get("output", "")):
             break
     if "exitCode" not in result:
@@ -433,13 +602,15 @@ def ensure_lean_ready(vm_id, marker):
         lean_ready_until[vm_id] = time.monotonic() + LEAN_READY_TTL
 
 
-def _run_lean_with_recovery(vm_id, file_path, document, marker, lookup, *, allow_local_axioms=False):
+def _run_lean_with_recovery(vm_id, file_path, document, marker, lookup, *,
+                            allow_local_axioms=False, want_derivations=False):
     entries, bindings = [], {}
     attempted = set()
     ensure_lean_ready(vm_id, marker)
     while True:
         inspection, output = lean_attempt(
-            vm_id, file_path, document, marker, entries, allow_local_axioms=allow_local_axioms
+            vm_id, file_path, document, marker, entries,
+            allow_local_axioms=allow_local_axioms, want_derivations=want_derivations,
         )
         if inspection is None:
             lean_ready_until.pop(vm_id, None)
@@ -487,10 +658,10 @@ def _resolve_imported(inspection, bindings):
     return imported
 
 
-def check_lean(vm_id, file_path, document, offset, marker, lookup):
+def check_lean(vm_id, file_path, document, offset, marker, lookup, *, derivations=None):
     try:
         inspection, output, entries, bindings = _run_lean_with_recovery(
-            vm_id, file_path, document, marker, lookup
+            vm_id, file_path, document, marker, lookup, want_derivations=derivations is not None,
         )
         if inspection is None:
             return 1, output, [], [], [], [], {}
@@ -516,6 +687,8 @@ def check_lean(vm_id, file_path, document, offset, marker, lookup):
         elif rejected:
             notes.append("검증 조건을 충족하지 않아 DB 저장에서 제외된 정리 · " + ", ".join(rejected))
         output = "\n".join(filter(None, [output, *notes]))
+        if derivations is not None:
+            derivations.extend(inspection.get("derivations", []))
     except RequestError:
         lean_ready_until.pop(vm_id, None)
         raise
