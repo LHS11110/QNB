@@ -1877,6 +1877,11 @@
     <header id="screen-viewer-head" class="screen-viewer-head">
       <strong id="screen-viewer-title">🖥 공유 화면</strong>
       <div class="spacer"></div>
+      <div id="screen-viewer-audio" class="screen-viewer-audio silent">
+        <button id="screen-viewer-mute" type="button" class="quiet" title="공유 화면 소리 끄기">🔊</button>
+        <input id="screen-viewer-volume" type="range" min="0" max="200" step="5" value="100" aria-label="공유 화면 시스템 오디오 볼륨 (%)">
+        <span id="screen-viewer-volume-value" class="screen-viewer-volume-value">100%</span>
+      </div>
       <button id="screen-viewer-full" type="button" class="quiet" title="전체 화면 (더블클릭)">⛶ 전체 화면</button>
       <button id="screen-viewer-close" type="button" class="quiet" title="닫기 (Esc)" aria-label="공유 화면 닫기">✕</button>
     </header>
@@ -2041,6 +2046,23 @@
       </div>
       <p class="ws-meta">MCP 서버는 QNB 백엔드 내부에서 상시 실행·대기합니다. 로컬 실행 없이 원격 HTTP/SSE URL로 연결하거나, 필요 시 <code>python3 -m qnb.mcp_server</code> stdio 브리지를 사용할 수 있습니다.</p>
       <p class="ws-meta">Streamable HTTP: <code id="mcp-live-url">https://qnb.p-e.kr/mcp</code> · SSE: <code id="mcp-sse-url">https://qnb.p-e.kr/mcp/sse</code></p>
+      <div class="mcp-autoreg">
+        <h4>자동 등록</h4>
+        <p class="ws-meta">설치된 에이전트에 QNB MCP 서버를 등록합니다. 각 도구가 공식으로 제공하는 방법(설치 링크, <code>mcp add</code> 명령)만 쓰고, 등록 전에 그 도구나 스크립트가 확인을 받습니다. 등록마다 새 MCP 토큰이 발급되며 아래 목록에서 언제든 삭제할 수 있습니다.</p>
+        <div class="mcp-autoreg-buttons">
+          <button id="mcp-auto-terminal" type="button" class="primary">⌨ 터미널 한 줄로 등록</button>
+          <button id="mcp-auto-vscode" type="button">VS Code에 설치</button>
+          <button id="mcp-auto-cursor" type="button">Cursor에 설치</button>
+        </div>
+        <div id="mcp-auto-pairing" class="recovery-box" hidden>
+          <p class="ws-meta">macOS · Linux · WSL 터미널에 붙여 넣으세요. 설치된 Claude Code · Codex · Gemini CLI · VS Code를 찾아 등록합니다. 코드는 한 번만 쓸 수 있고 <span id="mcp-auto-expiry">10분</span> 뒤 만료됩니다.</p>
+          <div class="ws-invite-form">
+            <code id="mcp-auto-command" class="mcp-auto-command"></code>
+            <button id="mcp-auto-copy" type="button" class="quiet">복사</button>
+          </div>
+        </div>
+        <p id="mcp-auto-status" class="ws-meta" role="status" hidden></p>
+      </div>
       <form id="mcp-token-form" class="ws-invite-form">
         <input id="mcp-token-label" type="text" maxlength="48" placeholder="예: Claude Code Remote" aria-label="MCP 토큰 이름">
         <button id="mcp-token-create" type="submit" class="primary">토큰 발급</button>

@@ -1287,6 +1287,9 @@ async function refreshAccountDialog() {
 $("account-open").onclick = async () => {
   try {
     $("mcp-token-created").hidden = true;
+    $("mcp-auto-pairing").hidden = true;
+    clearInterval(mcpPairingTimer);
+    mcpAutoStatus("");
     await refreshAccountDialog();
     if (!$("account-dialog").open) $("account-dialog").showModal();
   } catch (error) { status(error.message, true); }
@@ -1299,28 +1302,104 @@ $("mcp-token-form")?.addEventListener("submit", async (event) => {
   try {
     const res = await api("mcp-tokens", { label: $("mcp-token-label").value.trim() || "CLI Agent" });
     $("mcp-token-label").value = "";
-    $("mcp-token-secret").textContent = res.token;
-    const httpUrl = `${location.origin}/mcp`;
-    const sseUrl = `${location.origin}/mcp/sse?token=${res.token}`;
-    const snippetObj = {
-      mcpServers: {
-        qnb: {
-          type: "http",
-          url: httpUrl,
-          headers: {
-            Authorization: `Bearer ${res.token}`,
-          },
-        },
-      },
-    };
-    $("mcp-config-snippet").textContent =
-      `${JSON.stringify(snippetObj, null, 2)}\n\n# Claude Code CLI 원격 바로 등록 (백엔드 상시 대기 서버):\nclaude mcp add --transport http qnb ${httpUrl} --header "Authorization: Bearer ${res.token}"\n\n# 레거시 HTTP+SSE URL:\n${sseUrl}`;
-    $("mcp-token-created").hidden = false;
+    showCreatedMcpToken(res);
     await refreshAccountDialog();
   } catch (error) {
     alertIn("mcp-token-error", error.message);
   }
 });
+
+function showCreatedMcpToken(res) {
+  $("mcp-token-secret").textContent = res.token;
+  const httpUrl = `${location.origin}/mcp`;
+  const sseUrl = `${location.origin}/mcp/sse?token=${res.token}`;
+  const snippetObj = {
+    mcpServers: {
+      qnb: {
+        type: "http",
+        url: httpUrl,
+        headers: {
+          Authorization: `Bearer ${res.token}`,
+        },
+      },
+    },
+  };
+  $("mcp-config-snippet").textContent =
+    `${JSON.stringify(snippetObj, null, 2)}\n\n# Claude Code CLI 원격 바로 등록 (백엔드 상시 대기 서버):\nclaude mcp add --transport http qnb ${httpUrl} --header "Authorization: Bearer ${res.token}"\n\n# 레거시 HTTP+SSE URL:\n${sseUrl}`;
+  $("mcp-token-created").hidden = false;
+}
+
+/* ---------- MCP auto-registration: official install links and a one-line installer ---------- */
+
+let mcpPairingTimer = null;
+
+function mcpAutoStatus(message) {
+  $("mcp-auto-status").textContent = message || "";
+  $("mcp-auto-status").hidden = !message;
+}
+
+$("mcp-auto-terminal")?.addEventListener("click", async () => {
+  alertIn("mcp-token-error");
+  mcpAutoStatus("");
+  try {
+    const res = await api("mcp-pairing", {});
+    $("mcp-auto-command").textContent = res.command;
+    $("mcp-auto-pairing").hidden = false;
+    const end = Date.now() + res.expiresIn * 1000;
+    clearInterval(mcpPairingTimer);
+    const tick = () => {
+      const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+      $("mcp-auto-expiry").textContent = left ? `${Math.floor(left / 60)}분 ${String(left % 60).padStart(2, "0")}초` : "지금";
+      if (!left) {
+        clearInterval(mcpPairingTimer);
+        $("mcp-auto-pairing").hidden = true;
+        mcpAutoStatus("등록 코드가 만료됐습니다. 다시 누르면 새 코드를 받습니다.");
+      }
+    };
+    tick();
+    mcpPairingTimer = setInterval(tick, 1000);
+  } catch (error) {
+    alertIn("mcp-token-error", error.message);
+  }
+});
+
+$("mcp-auto-copy")?.addEventListener("click", () => {
+  navigator.clipboard?.writeText($("mcp-auto-command").textContent || "");
+  $("mcp-auto-copy").textContent = "복사됨!";
+  setTimeout(() => { $("mcp-auto-copy").textContent = "복사"; }, 1400);
+});
+
+/* VS Code (vscode:mcp/install) and Cursor (cursor://anysphere.cursor-deeplink/mcp/install) publish
+ * these links for installing an MCP server; the editor shows the server and asks before adding it. */
+function mcpInstallLink(client, token) {
+  const url = `${location.origin}/mcp`;
+  const headers = { Authorization: `Bearer ${token}` };
+  if (client === "vscode") {
+    return `vscode:mcp/install?${encodeURIComponent(JSON.stringify({ name: "qnb", type: "http", url, headers }))}`;
+  }
+  const config = btoa(JSON.stringify({ url, headers }));
+  return `cursor://anysphere.cursor-deeplink/mcp/install?name=qnb&config=${encodeURIComponent(config)}`;
+}
+
+async function installMcpInEditor(client) {
+  const label = client === "vscode" ? "VS Code" : "Cursor";
+  alertIn("mcp-token-error");
+  try {
+    const res = await api("mcp-tokens", { label: `${label} (자동 등록)` });
+    const link = document.createElement("a");
+    link.href = mcpInstallLink(client, res.token);
+    link.rel = "noopener";
+    link.click();
+    showCreatedMcpToken(res);
+    mcpAutoStatus(`${label}를 열었습니다. ${label}에서 'qnb' 서버 설치를 확인하세요. 열리지 않으면 ${label}가 설치돼 있는지 확인하거나 아래 설정을 직접 붙여 넣으세요.`);
+    await refreshAccountDialog();
+  } catch (error) {
+    alertIn("mcp-token-error", error.message);
+  }
+}
+
+$("mcp-auto-vscode")?.addEventListener("click", () => installMcpInEditor("vscode"));
+$("mcp-auto-cursor")?.addEventListener("click", () => installMcpInEditor("cursor"));
 
 $("mcp-token-copy")?.addEventListener("click", () => {
   navigator.clipboard?.writeText($("mcp-token-secret").textContent || "");

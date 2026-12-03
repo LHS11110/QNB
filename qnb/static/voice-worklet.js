@@ -3,7 +3,9 @@
 /* Voice channel DSP running on the audio thread.
  * Wire format: 16 kHz mono G.711 mu-law, 640 samples (40 ms) per frame.
  * qnb-capture  : microphone → resample → mu-law frames posted to the main thread.
- * qnb-playback : server-relayed frames per speaker → jitter buffer → resample → mix.
+ * qnb-playback : server-relayed frames per speaker → jitter buffer → resample → per-speaker gain → mix.
+ * qnb-tap      : screen-share system audio → planar Float32 stereo blocks for the Opus encoder.
+ * qnb-stream   : decoded screen-share audio (planar Float32, any rate) → jitter buffer → resample.
  */
 
 const WIRE_RATE = 16000;
@@ -76,8 +78,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     super();
     this.step = WIRE_RATE / sampleRate;
     this.speakers = new Map();
+    this.gains = new Map(); // slot -> listener's volume for that speaker (1 = unchanged)
     this.levelClock = 0;
     this.port.onmessage = ({ data }) => {
+      if (data.gains) { this.gains = new Map(Object.entries(data.gains).map(([k, v]) => [Number(k), v])); return; }
       if (data.reset) { this.speakers.clear(); return; }
       if (data.drop) { this.speakers.delete(data.drop); return; }
       let speaker = this.speakers.get(data.slot);
@@ -101,7 +105,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const out = outputs[0][0];
     out.fill(0);
-    for (const speaker of this.speakers.values()) {
+    for (const [slot, speaker] of this.speakers) {
+      const gain = this.gains.get(slot) ?? 1;
       const size = speaker.buffer.length;
       const buffered = speaker.write - speaker.read;
       if (!speaker.playing) {
@@ -113,8 +118,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         const a = speaker.buffer[speaker.read % size];
         const b = speaker.buffer[(speaker.read + 1) % size];
         const sample = a + (b - a) * speaker.position;
-        out[i] += sample;
-        speaker.energy += sample * sample;
+        out[i] += sample * gain;
+        speaker.energy += sample * sample; // speaking indicator ignores the listener's volume
         speaker.count++;
         speaker.position += this.step;
         while (speaker.position >= 1) { speaker.position -= 1; speaker.read++; }
@@ -136,5 +141,90 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   }
 }
 
+const TAP_BLOCK = 960; // 20 ms at 48 kHz
+
+class TapProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.left = new Float32Array(TAP_BLOCK);
+    this.right = new Float32Array(TAP_BLOCK);
+    this.filled = 0;
+  }
+
+  process(inputs, outputs) {
+    for (const channel of outputs[0] || []) channel.fill(0);
+    const input = inputs[0];
+    if (!input || !input.length) return true;
+    const l = input[0];
+    const r = input[1] || input[0];
+    for (let i = 0; i < l.length; i++) {
+      this.left[this.filled] = l[i];
+      this.right[this.filled] = r[i];
+      if (++this.filled === TAP_BLOCK) {
+        const block = new Float32Array(TAP_BLOCK * 2);
+        block.set(this.left, 0);
+        block.set(this.right, TAP_BLOCK);
+        this.port.postMessage({ planar: block, frames: TAP_BLOCK }, [block.buffer]);
+        this.filled = 0;
+      }
+    }
+    return true;
+  }
+}
+
+class StreamProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.size = sampleRate * 2;
+    this.left = new Float32Array(this.size);
+    this.right = new Float32Array(this.size);
+    this.read = 0;
+    this.write = 0;
+    this.position = 0;
+    this.step = 1;
+    this.playing = false;
+    this.port.onmessage = ({ data }) => {
+      if (data.reset) { this.read = this.write = 0; this.position = 0; this.playing = false; return; }
+      const { planar, frames, channels, rate } = data;
+      this.step = rate / sampleRate;
+      for (let i = 0; i < frames; i++) {
+        const at = this.write % this.size;
+        this.left[at] = planar[i];
+        this.right[at] = channels > 1 ? planar[frames + i] : planar[i];
+        this.write++;
+      }
+      // Keep latency bounded: more than 400 ms queued → skip ahead to ~120 ms.
+      const rateIn = rate || sampleRate;
+      if (this.write - this.read > rateIn * 0.4) {
+        this.read = this.write - Math.round(rateIn * 0.12);
+        this.position = 0;
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const [outL, outR] = outputs[0];
+    outL.fill(0);
+    if (outR) outR.fill(0);
+    if (!this.playing) {
+      if (this.write - this.read < (this.step * sampleRate) * 0.1) return true; // 100 ms jitter buffer
+      this.playing = true;
+    }
+    for (let i = 0; i < outL.length; i++) {
+      if (this.write - this.read < 2) { this.playing = false; break; }
+      const a = this.read % this.size;
+      const b = (this.read + 1) % this.size;
+      const t = this.position;
+      outL[i] = this.left[a] + (this.left[b] - this.left[a]) * t;
+      if (outR) outR[i] = this.right[a] + (this.right[b] - this.right[a]) * t;
+      this.position += this.step;
+      while (this.position >= 1) { this.position -= 1; this.read++; }
+    }
+    return true;
+  }
+}
+
 registerProcessor("qnb-capture", CaptureProcessor);
+registerProcessor("qnb-tap", TapProcessor);
+registerProcessor("qnb-stream", StreamProcessor);
 registerProcessor("qnb-playback", PlaybackProcessor);

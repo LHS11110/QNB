@@ -146,6 +146,7 @@ window.QNBChannels = (() => {
         if (viewer.session && !members.some((m) => m.sessionId === viewer.session && m.sharing)) closeViewer(false);
         // Only a confirmed share can be ended by presence: snapshots queued before screen_start still say "not sharing".
         if (share.confirmed && !members.some((m) => m.sessionId === selfSessionId && m.sharing)) stopScreenShare(false);
+        applyVoiceGains();
         renderChannelList();
         renderVoiceBar();
         break;
@@ -614,6 +615,7 @@ window.QNBChannels = (() => {
       voice.slot = result.slot;
       if (voice.muted) request("voice_mute", { muted: true }).catch(() => {});
       voice.output.gain.value = voice.deafened ? 0 : 1;
+      applyVoiceGains();
       if (!silent) setNotice("");
     } catch (error) {
       const denied = error?.name === "NotAllowedError" || error?.name === "SecurityError";
@@ -677,6 +679,79 @@ window.QNBChannels = (() => {
   }
 
 
+  /* ------------------------------ per-user volume ------------------------------ */
+  /* Each listener chooses how loud every other member sounds (0–200 %). Stored per account, not per
+   * slot: slots change on every join. Applied inside the playback worklet, so it affects only this
+   * browser and never what others hear. */
+
+  const VOLUME_KEY = "qnb:voice:volumes";
+  const userVolumes = (() => { try { return JSON.parse(localStorage.getItem(VOLUME_KEY) || "{}") || {}; } catch { return {}; } })();
+
+  function volumeOf(accountId) {
+    const value = userVolumes[accountId];
+    return typeof value === "number" && value >= 0 && value <= 2 ? value : 1;
+  }
+
+  function setVolume(accountId, value) {
+    const v = Math.max(0, Math.min(2, Math.round(value * 100) / 100));
+    if (v === 1) delete userVolumes[accountId]; else userVolumes[accountId] = v;
+    try { localStorage.setItem(VOLUME_KEY, JSON.stringify(userVolumes)); } catch { /* private mode */ }
+    applyVoiceGains();
+  }
+
+  function applyVoiceGains() {
+    if (!voice.playback || !voice.channel) return;
+    const gains = {};
+    for (const m of members) if (m.voiceChannel === voice.channel && m.slot && m.sessionId !== selfSessionId) gains[m.slot] = volumeOf(m.accountId);
+    voice.playback.port.postMessage({ gains });
+  }
+
+  const volumeLabel = (v) => (v === 0 ? "🔇" : v === 1 ? "🔊" : `${Math.round(v * 100)}%`);
+
+  function openVolumePopover(person, anchor) {
+    document.querySelector(".voice-volume-pop")?.remove();
+    const pop = element("div", undefined, "voice-volume-pop");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", `${person.nickname} 님 볼륨`);
+    const title = element("div", `${person.nickname} 님 볼륨`, "voice-volume-title");
+    const row = element("div", undefined, "voice-volume-row");
+    const range = Object.assign(document.createElement("input"), { type: "range", min: "0", max: "200", step: "5" });
+    range.value = String(Math.round(volumeOf(person.accountId) * 100));
+    range.setAttribute("aria-label", `${person.nickname} 님 볼륨 (%)`);
+    const value = element("span", "", "voice-volume-value");
+    const sync = () => {
+      const v = volumeOf(person.accountId);
+      range.value = String(Math.round(v * 100));
+      value.textContent = `${Math.round(v * 100)}%`;
+      mute.textContent = v === 0 ? "음소거 해제" : "음소거";
+      renderChannelList();
+    };
+    range.addEventListener("input", () => { setVolume(person.accountId, Number(range.value) / 100); sync(); });
+    row.append(range, value);
+    const actions = element("div", undefined, "voice-volume-actions");
+    let beforeMute = volumeOf(person.accountId) || 1;
+    const mute = button("음소거", () => {
+      const v = volumeOf(person.accountId);
+      if (v === 0) setVolume(person.accountId, beforeMute || 1);
+      else { beforeMute = v; setVolume(person.accountId, 0); }
+      sync();
+    }, "quiet");
+    const reset = button("100%", () => { setVolume(person.accountId, 1); sync(); }, "quiet");
+    actions.append(mute, reset);
+    pop.append(title, row, actions, element("p", "내 브라우저에서만 적용됩니다.", "voice-volume-note"));
+    const close = () => { pop.remove(); document.removeEventListener("pointerdown", outside, true); document.removeEventListener("keydown", onKey, true); };
+    const outside = (event) => { if (!pop.contains(event.target) && !anchor.contains(event.target)) close(); };
+    const onKey = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(); } };
+    const box = anchor.getBoundingClientRect();
+    const host = panel.getBoundingClientRect();
+    pop.style.left = Math.max(4, Math.min(host.width - 224, box.left - host.left - 8)) + "px";
+    pop.style.top = (box.bottom - host.top + 4) + "px";
+    panel.append(pop);
+    sync();
+    setTimeout(() => { document.addEventListener("pointerdown", outside, true); document.addEventListener("keydown", onKey, true); });
+    range.focus();
+  }
+
   /* ------------------------------ screen sharing ------------------------------ */
   /* The sharer captures the screen (getDisplayMedia), encodes VP8 with WebCodecs and sends each
    * chunk as a binary message: SCREEN_MAGIC, flags (bit 0 = keyframe), uint32 frame number,
@@ -691,12 +766,77 @@ window.QNBChannels = (() => {
   const SCREEN_KEY_INTERVAL = SCREEN_FPS * 8;
   const SCREEN_HEADER = 1 + 4 + 2 + 2;
   const share = { stream: null, video: null, canvas: null, ctx: null, encoder: null, timer: null,
-    seq: 0, forceKey: true, width: 0, height: 0, sinceKey: 0, busy: false, confirmed: false };
+    seq: 0, forceKey: true, width: 0, height: 0, sinceKey: 0, busy: false, confirmed: false,
+    audioCtx: null, audioEncoder: null, audioSeq: 0 };
   const viewer = { session: null, slot: 0, name: "", decoder: null, expect: null, waitingKey: true,
-    width: 0, height: 0, lastAsk: 0 };
+    width: 0, height: 0, lastAsk: 0, audio: null };
+  /* System audio of a share travels in the same packets with flag bit 7 set: Opus (WebCodecs),
+   * 48 kHz stereo, 20 ms per packet; the header's frame number is the audio sequence number. */
+  const SCREEN_AUDIO_FLAG = 0x80;
+  const SCREEN_AUDIO = { codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 };
+  const SCREEN_VOLUME_KEY = "qnb:screen:volume";
 
   const screenSupported = () => Boolean(navigator.mediaDevices?.getDisplayMedia && window.VideoEncoder && window.VideoFrame);
   const viewSupported = () => Boolean(window.VideoDecoder && window.EncodedVideoChunk);
+  const audioShareSupported = () => Boolean(window.AudioEncoder && window.AudioData && window.AudioWorkletNode);
+
+  function sendScreenAudio(chunk) {
+    if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 2 * 1024 * 1024) return;
+    const seq = share.audioSeq = (share.audioSeq + 1) >>> 0;
+    const packet = new Uint8Array(SCREEN_MAGIC.length + SCREEN_HEADER + chunk.byteLength);
+    packet.set(SCREEN_MAGIC, 0);
+    const view = new DataView(packet.buffer, SCREEN_MAGIC.length, SCREEN_HEADER);
+    view.setUint8(0, SCREEN_AUDIO_FLAG);
+    view.setUint32(1, seq);
+    chunk.copyTo(packet.subarray(SCREEN_MAGIC.length + SCREEN_HEADER));
+    socket.send(packet);
+  }
+
+  /* Encode the shared tab/system audio. Returns false when there is none or it can't be encoded. */
+  async function startShareAudio(stream) {
+    const track = stream.getAudioTracks()[0];
+    if (!track) return false;
+    if (!audioShareSupported() || !(await AudioEncoder.isConfigSupported(SCREEN_AUDIO)).supported) {
+      track.stop();
+      setNotice("이 브라우저는 오디오 인코딩(WebCodecs Opus)을 지원하지 않아 화면만 공유합니다.");
+      return false;
+    }
+    const ctx = new AudioContext({ sampleRate: SCREEN_AUDIO.sampleRate });
+    try {
+      await ctx.audioWorklet.addModule("/static/voice-worklet.js");
+      const source = ctx.createMediaStreamSource(new MediaStream([track]));
+      const tap = new AudioWorkletNode(ctx, "qnb-tap", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+        channelCount: 2, channelCountMode: "explicit" });
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      source.connect(tap).connect(sink).connect(ctx.destination);
+      const encoder = new AudioEncoder({ output: sendScreenAudio, error: () => stopShareAudio() });
+      encoder.configure(SCREEN_AUDIO);
+      let timestamp = 0;
+      tap.port.onmessage = ({ data }) => {
+        if (encoder.state !== "configured" || encoder.encodeQueueSize > 8) return;
+        const audio = new AudioData({ format: "f32-planar", sampleRate: SCREEN_AUDIO.sampleRate, numberOfFrames: data.frames,
+          numberOfChannels: 2, timestamp, data: data.planar });
+        timestamp += Math.round(data.frames * 1_000_000 / SCREEN_AUDIO.sampleRate);
+        try { encoder.encode(audio); } finally { audio.close(); }
+      };
+      await ctx.resume();
+      Object.assign(share, { audioCtx: ctx, audioEncoder: encoder, audioSeq: 0 });
+      track.addEventListener("ended", () => stopShareAudio());
+      return true;
+    } catch (error) {
+      ctx.close().catch(() => {});
+      track.stop();
+      setNotice("시스템 오디오를 공유하지 못해 화면만 공유합니다: " + (error?.message || error));
+      return false;
+    }
+  }
+
+  function stopShareAudio() {
+    try { if (share.audioEncoder && share.audioEncoder.state !== "closed") share.audioEncoder.close(); } catch { /* closed */ }
+    share.audioCtx?.close().catch(() => {});
+    Object.assign(share, { audioCtx: null, audioEncoder: null, audioSeq: 0 });
+  }
 
   function fitSize(width, height) {
     const scale = Math.min(1, SCREEN_MAX.width / width, SCREEN_MAX.height / height);
@@ -765,8 +905,14 @@ window.QNBChannels = (() => {
     try {
       const support = await VideoEncoder.isConfigSupported({ codec: "vp8", width: 1280, height: 720 });
       if (!support.supported) throw new Error("이 브라우저는 VP8 영상 인코딩을 지원하지 않습니다.");
+      // Ask for tab/system audio too (the browser's picker lets the user include or leave it out).
+      // restrictOwnAudio keeps this page's own output — the voice chat — out of the captured audio.
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: SCREEN_FPS, max: 15 } }, audio: false,
+        video: { frameRate: { ideal: SCREEN_FPS, max: 15 } },
+        audio: audioShareSupported()
+          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true, suppressLocalAudioPlayback: false }
+          : false,
+        systemAudio: "include",
       });
       share.stream = stream;
       const track = stream.getVideoTracks()[0];
@@ -785,6 +931,7 @@ window.QNBChannels = (() => {
       share.sinceKey = 0;
       await request("screen_start");
       share.confirmed = true;
+      share.withAudio = await startShareAudio(stream);
       share.timer = setInterval(captureScreenFrame, Math.round(1000 / SCREEN_FPS));
       setNotice("");
     } catch (error) {
@@ -802,6 +949,7 @@ window.QNBChannels = (() => {
   function stopScreenShare(notify = true) {
     const was = Boolean(share.stream || share.encoder);
     clearInterval(share.timer);
+    stopShareAudio();
     for (const track of share.stream?.getTracks() || []) track.stop();
     try { if (share.encoder && share.encoder.state !== "closed") share.encoder.close(); } catch { /* closed */ }
     if (share.video) share.video.srcObject = null;
@@ -845,6 +993,10 @@ window.QNBChannels = (() => {
     if (!viewer.session || buffer.byteLength < 4 + SCREEN_HEADER) return;
     const view = new DataView(buffer);
     if (view.getUint16(2) !== viewer.slot) return;
+    if (view.getUint8(4) & SCREEN_AUDIO_FLAG) {
+      receiveScreenAudio(view.getUint32(5), new Uint8Array(buffer, 4 + SCREEN_HEADER));
+      return;
+    }
     stats.screenReceived++;
     const key = (view.getUint8(4) & 1) === 1;
     const seq = view.getUint32(5);
@@ -872,6 +1024,75 @@ window.QNBChannels = (() => {
     }));
   }
 
+  function screenVolume() {
+    try {
+      const v = Number(localStorage.getItem(SCREEN_VOLUME_KEY));
+      return localStorage.getItem(SCREEN_VOLUME_KEY) !== null && v >= 0 && v <= 2 ? v : 1;
+    } catch { return 1; }
+  }
+
+  function setScreenVolume(value) {
+    const v = Math.max(0, Math.min(2, Math.round(value * 100) / 100));
+    try { localStorage.setItem(SCREEN_VOLUME_KEY, String(v)); } catch { /* private mode */ }
+    if (viewer.audio?.gain) viewer.audio.gain.gain.value = v;
+    renderScreenVolume();
+  }
+
+  function renderScreenVolume() {
+    const v = screenVolume();
+    const range = $("screen-viewer-volume");
+    if (!range) return;
+    range.value = String(Math.round(v * 100));
+    $("screen-viewer-volume-value").textContent = `${Math.round(v * 100)}%`;
+    const mute = $("screen-viewer-mute");
+    mute.textContent = v === 0 ? "🔇" : "🔊";
+    mute.title = v === 0 ? "공유 화면 소리 켜기" : "공유 화면 소리 끄기";
+    const hasAudio = Boolean(viewer.audio?.heard);
+    $("screen-viewer-audio").classList.toggle("silent", !hasAudio);
+    $("screen-viewer-audio").title = hasAudio ? "공유 화면의 시스템 오디오 볼륨 (내 브라우저에서만)" : "이 공유에서는 아직 소리가 오지 않았습니다";
+  }
+
+  function viewerAudio() {
+    if (viewer.audio) return viewer.audio.decoder ? viewer.audio : null;
+    if (!window.AudioDecoder || !window.EncodedAudioChunk || !voice.ctx || !voice.output) return null;
+    const node = new AudioWorkletNode(voice.ctx, "qnb-stream", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    const gain = voice.ctx.createGain();
+    gain.gain.value = screenVolume();
+    node.connect(gain).connect(voice.output); // deafen silences the shared screen's audio as well
+    const audio = { node, gain, decoder: null, heard: false };
+    audio.decoder = new AudioDecoder({
+      output: (data) => {
+        const frames = data.numberOfFrames;
+        const channelsIn = data.numberOfChannels;
+        const planar = new Float32Array(frames * channelsIn);
+        for (let c = 0; c < channelsIn; c++) {
+          data.copyTo(planar.subarray(c * frames, (c + 1) * frames), { planeIndex: c, format: "f32-planar" });
+        }
+        node.port.postMessage({ planar, frames, channels: channelsIn, rate: data.sampleRate }, [planar.buffer]);
+        data.close();
+        if (!audio.heard) { audio.heard = true; renderScreenVolume(); }
+      },
+      error: () => { audio.decoder = null; },
+    });
+    audio.decoder.configure({ codec: SCREEN_AUDIO.codec, sampleRate: SCREEN_AUDIO.sampleRate, numberOfChannels: SCREEN_AUDIO.numberOfChannels });
+    viewer.audio = audio;
+    return audio;
+  }
+
+  function receiveScreenAudio(seq, data) {
+    const audio = viewerAudio();
+    if (!audio || audio.decoder.state !== "configured" || audio.decoder.decodeQueueSize > 20) return;
+    audio.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: seq * 20_000, data }));
+  }
+
+  function closeViewerAudio() {
+    const audio = viewer.audio;
+    viewer.audio = null;
+    if (!audio) return;
+    try { if (audio.decoder && audio.decoder.state !== "closed") audio.decoder.close(); } catch { /* closed */ }
+    try { audio.node.disconnect(); audio.gain.disconnect(); } catch { /* gone with the context */ }
+  }
+
   async function watchScreen(person) {
     if (!viewSupported()) {
       setNotice("이 브라우저는 영상 디코딩(WebCodecs)을 지원하지 않아 공유 화면을 볼 수 없습니다.");
@@ -886,6 +1107,7 @@ window.QNBChannels = (() => {
       newDecoder();
       $("screen-viewer-title").textContent = `🖥 ${viewer.name} 님의 화면`;
       $("screen-viewer-wait").hidden = false;
+      renderScreenVolume();
       const canvas = $("screen-viewer-canvas");
       canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
       $("screen-viewer").hidden = false;
@@ -899,6 +1121,7 @@ window.QNBChannels = (() => {
   function closeViewer(notify = true) {
     const was = viewer.session;
     try { if (viewer.decoder && viewer.decoder.state !== "closed") viewer.decoder.close(); } catch { /* closed */ }
+    closeViewerAudio();
     Object.assign(viewer, { session: null, slot: 0, decoder: null, expect: null, waitingKey: true });
     const panelNode = $("screen-viewer");
     if (panelNode) panelNode.hidden = true;
@@ -919,7 +1142,7 @@ window.QNBChannels = (() => {
     const panelNode = $("screen-viewer");
     if (!head || !panelNode) return;
     head.addEventListener("pointerdown", (event) => {
-      if (event.target.closest("button") || document.fullscreenElement) return;
+      if (event.target.closest("button, input") || document.fullscreenElement) return;
       const box = panelNode.getBoundingClientRect();
       const dx = event.clientX - box.left;
       const dy = event.clientY - box.top;
@@ -967,6 +1190,13 @@ window.QNBChannels = (() => {
       if (person.sessionId === selfSessionId) name.append(" (나)");
       node.append(avatar, name);
       if (person.muted) node.append(element("span", "🔇", "voice-flag"));
+      if (person.sessionId !== selfSessionId && voice.channel === channel.id) {
+        const v = volumeOf(person.accountId);
+        const vol = button(volumeLabel(v), (event) => { event.stopPropagation(); openVolumePopover(person, vol); },
+          "voice-volume-btn" + (v !== 1 ? " changed" : ""), `${person.nickname} 님 볼륨 조절 (지금 ${Math.round(v * 100)}%)`);
+        node.append(vol);
+        node.addEventListener("contextmenu", (event) => { event.preventDefault(); openVolumePopover(person, vol); });
+      }
       if (person.sharing) {
         node.append(element("span", "LIVE", "voice-live"));
         const mine = person.sessionId === selfSessionId;
@@ -1021,7 +1251,7 @@ window.QNBChannels = (() => {
     entry.remove.hidden = !isOwner();
     if (isVoice) {
       const people = members.filter((m) => m.voiceChannel === channel.id);
-      const sig = JSON.stringify([voice.channel, viewer.session, ...people.map((m) => [m.sessionId, m.slot, m.muted, m.nickname, m.sharing])]);
+      const sig = JSON.stringify([voice.channel, viewer.session, ...people.map((m) => [m.sessionId, m.slot, m.muted, m.nickname, m.sharing, volumeOf(m.accountId)])]);
       if (sig !== entry.sig) {
         entry.sig = sig;
         entry.list.replaceChildren(...memberNodes(channel));
@@ -1063,7 +1293,8 @@ window.QNBChannels = (() => {
       section.dataset.category = category.id;
       const head = element("div", undefined, "channel-category-head");
       head.draggable = true;
-      const caret = element("span", "▾", "channel-category-caret");
+      const caret = element("span", "", "channel-category-caret");
+      caret.setAttribute("aria-hidden", "true");
       const label = element("span", "", "channel-category-name");
       head.setAttribute("role", "button");
       head.tabIndex = 0;
@@ -1383,6 +1614,13 @@ window.QNBChannels = (() => {
   $("voice-screen").onclick = () => (share.stream ? stopScreenShare() : startScreenShare());
   $("screen-viewer-close").onclick = () => closeViewer();
   $("screen-viewer-full").onclick = toggleViewerFullscreen;
+  $("screen-viewer-volume").addEventListener("input", (event) => setScreenVolume(Number(event.target.value) / 100));
+  let screenVolumeBeforeMute = 1;
+  $("screen-viewer-mute").onclick = () => {
+    const v = screenVolume();
+    if (v === 0) setScreenVolume(screenVolumeBeforeMute || 1);
+    else { screenVolumeBeforeMute = v; setScreenVolume(0); }
+  };
   $("screen-viewer-canvas").ondblclick = toggleViewerFullscreen;
   $("channels-send").onclick = sendMessage;
   $("channels-input").addEventListener("input", autoGrow);

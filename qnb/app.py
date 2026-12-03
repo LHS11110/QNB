@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import agentlink, auth, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import agentlink, auth, mcp_pairing, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -65,7 +65,7 @@ def too_large(_error):
 PUBLIC_ENDPOINTS = {
     "session_status", "signup", "login", "login_mfa", "email_verify_link",
     "passkey_login_options", "passkey_login_verify",
-    "qr_login_start", "qr_login_poll",
+    "qr_login_start", "qr_login_poll", "mcp_pairing_redeem",
 }
 
 WORKSPACE_SAFE_ENDPOINTS = PUBLIC_ENDPOINTS | {
@@ -792,6 +792,42 @@ def mcp_tokens_delete():
     if type(token_id) is not int or token_id < 1:
         raise RequestError("삭제할 토큰 ID가 필요합니다.")
     return jsonify(store.delete_mcp_token(g.account["id"], token_id))
+
+
+@app.post("/api/mcp-pairing")
+def mcp_pairing_create():
+    """Short single-use code for `curl …/mcp-install.sh | sh -s -- CODE` (see qnb/mcp_pairing.py)."""
+    if g.get("auth_kind") != "browser":
+        raise RequestError("브라우저 로그인 세션에서만 등록 코드를 만들 수 있습니다.", 403)
+    issued = mcp_pairing.pairings.issue(g.account["id"], g.workspace["owner_id"])
+    origin = external_origin()
+    issued["command"] = f"curl -fsSL {origin}/mcp-install.sh | sh -s -- {issued['code']}"
+    response = jsonify(issued)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/mcp-pairing/redeem")
+def mcp_pairing_redeem():
+    data = payload()
+    client_key = request.headers.get("X-Real-IP") or request.remote_addr or "?"
+    try:
+        entry = mcp_pairing.pairings.redeem(data.get("code"), client_key)
+    except mcp_pairing.PairingError as err:
+        raise RequestError(str(err), err.status) from err
+    token = store.create_mcp_token(entry["account_id"], mcp_pairing.host_label(data.get("host")))
+    response = jsonify(token=token["token"], label=token["label"], url=f"{external_origin()}/mcp", name="qnb")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/mcp-install.sh")
+def mcp_install_script():
+    try:
+        script = mcp_pairing.install_script(external_origin())
+    except mcp_pairing.PairingError as err:
+        raise RequestError(str(err), err.status) from err
+    return Response(script, mimetype="text/x-shellscript", headers={"Cache-Control": "no-store"})
 
 
 def _mcp_session_id_from_request():

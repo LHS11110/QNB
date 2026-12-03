@@ -171,6 +171,19 @@ CLI는 브라우저 로그인을 쓸 수 없어서, 계정마다 발급한 **MCP
 - 토큰은 발급한 계정의 권한을 그대로 가지며 만료되지 않습니다. 비밀번호처럼 다루고, 노출되면 같은 목록에서 삭제하세요. 목록에서 토큰마다 마지막 사용 시각을 볼 수 있습니다.
 - 다른 사람이 공유한 워크스페이스에 접속하려면 헤더 `X-QNB-Workspace-Owner: <소유자 ID>`를 추가합니다.
 
+### 자동 등록
+
+계정 → **MCP**의 **자동 등록**에서 토큰을 복사하지 않고 바로 등록할 수 있습니다. 각 도구가 공식으로 제공하는 방법만 쓰며, 도구나 스크립트가 등록 전에 확인을 받습니다. 등록할 때마다 새 MCP 토큰이 발급되고 목록에서 언제든 삭제할 수 있습니다.
+
+- **VS Code에 설치 / Cursor에 설치**: 편집기의 MCP 설치 링크(`vscode:mcp/install`, `cursor://anysphere.cursor-deeplink/mcp/install`)를 엽니다. 편집기가 서버 정보를 보여 주고 설치 여부를 묻습니다.
+- **터미널 한 줄로 등록** (macOS · Linux · WSL): 10분 동안 한 번만 쓸 수 있는 등록 코드가 들어간 명령이 나옵니다.
+
+  ```bash
+  curl -fsSL https://qnb.p-e.kr/mcp-install.sh | sh -s -- ABCD-EFGH
+  ```
+
+  스크립트는 설치된 Claude Code · Codex CLI · Gemini CLI · VS Code를 찾아 무엇을 할지 보여 주고, 확인을 받은 뒤 코드를 새 토큰으로 바꿔 각 도구의 `mcp add` 명령(VS Code는 `code --add-mcp`)으로 등록합니다. 명령줄에는 코드만 들어가므로 셸 기록에 토큰이 남지 않습니다. Codex는 토큰을 환경변수로 읽기 때문에 토큰을 `~/.config/qnb/mcp-token`(권한 600)에 저장하고, 셸 설정에 `QNB_MCP_TOKEN`을 추가할지 묻습니다. 잘못된 코드는 접속 주소마다 10분에 10번까지만 시도할 수 있습니다.
+
 ### Codex
 
 ```bash
