@@ -1,20 +1,23 @@
-"""In-memory relational store with write-behind persistence to PostgreSQL.
+"""In-memory relational store with write-behind persistence to PostgreSQL or MySQL.
 
 The app keeps using SQLite through ``store.database()``, but the database file lives on a tmpfs
 (``QNB_DATABASE``, RAM) so every query runs at memory speed. All 160 request threads of the single
 web process share it, and it survives a restarted gunicorn worker (not a container restart).
 
-Durability comes from PostgreSQL — the one backend chosen by :mod:`dbbackend` (RDS or local):
+Durability comes from the app database — PostgreSQL or MySQL (``QNB_PERSISTENCE``, see :mod:`appdb`)
+on the one side chosen by :mod:`dbbackend` (RDS or local):
 
 * capture: triggers on every table append ``(table, rowid)`` to ``_qnb_changes`` inside the same
   transaction as the change, so rolled-back work leaves nothing behind;
 * write-behind: a background thread flushes captured rows every ``QNB_FLUSH_INTERVAL`` seconds
-  (default 0.5) into schema ``qnb_store`` (one table per SQLite table, keyed by ``_rowid``) and
-  only then deletes the captured entries; while PostgreSQL is unreachable they simply wait;
-* hydration: an empty memory (new container) is rebuilt from ``qnb_store`` — the SQLite DDL is kept
-  in ``qnb_store._sqlite_schema`` so tables, indexes and triggers come back exactly;
-* first start: if ``qnb_store`` is empty, the former on-disk SQLite database
-  (``QNB_LEGACY_DATABASE``) is imported once, pushed to PostgreSQL and renamed ``*.imported-<time>``.
+  (default 0.5) into the mirror (one table per SQLite table, keyed by ``_rowid``) and only then
+  deletes the captured entries; while the database is unreachable they simply wait;
+* hydration: an empty memory (new container) is rebuilt from the mirror — the SQLite DDL is kept
+  in ``_sqlite_schema`` so tables, indexes and triggers come back exactly;
+* first start on MySQL: if its mirror is empty, the PostgreSQL mirror of the same side (the data
+  before the switch) is loaded and everything is written to MySQL; PostgreSQL is left untouched;
+* first start ever: if the mirror is empty, the former on-disk SQLite database
+  (``QNB_LEGACY_DATABASE``) is imported once, pushed to the database and renamed ``*.imported-<time>``.
 
 It also projects newly proven theorems to Neo4j (formerly the separate persistence service).
 Work committed less than one flush interval before a crash of the whole container can be lost;
@@ -33,14 +36,11 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import psycopg
-from psycopg import sql
-
-from . import dbbackend, store
+from . import appdb, dbbackend, store
 from .runtime import RequestError
 
 LOG = logging.getLogger(__name__)
-SCHEMA = dbbackend.SCHEMA
+SCHEMA = appdb.SCHEMA
 CHANGES = "_qnb_changes"
 META = "_qnb_meta"
 INTERNAL = ("sqlite_", "_qnb_")
@@ -53,7 +53,7 @@ _flush_lock = threading.Lock()
 
 
 def enabled():
-    return os.environ.get("QNB_PERSISTENCE", "").strip().lower() == "postgres"
+    return bool(appdb.persistence())
 
 
 def _memory():
@@ -62,18 +62,7 @@ def _memory():
     return db
 
 
-def _pg_type(declared):
-    """PostgreSQL column type for a SQLite declared type (SQLite affinity rules)."""
-    t = (declared or "").upper()
-    if "INT" in t:
-        return "BIGINT"
-    if any(k in t for k in ("CHAR", "CLOB", "TEXT")):
-        return "TEXT"
-    if "BLOB" in t or not t:
-        return "BYTEA"
-    if any(k in t for k in ("REAL", "FLOA", "DOUB")):
-        return "DOUBLE PRECISION"
-    return "NUMERIC"
+_pg_type = appdb.PostgresDialect.column_type
 
 
 def _user_tables(db):
@@ -86,55 +75,48 @@ def _columns(db, table):
 
 
 def _from_pg(value):
-    if isinstance(value, memoryview):
+    if isinstance(value, (memoryview, bytearray)):
         return bytes(value)
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else float(value)
     return value
 
 
-# ------------------------------------------------------------------ PostgreSQL mirror
+# ------------------------------------------------------------------ database mirror
 
-def ensure_mirror(pg, mem):
-    """Create / extend qnb_store tables to match the in-memory schema and record its DDL."""
-    with pg.transaction():
-        pg.execute("SELECT pg_advisory_xact_lock(48105003)")
-        pg.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(SCHEMA)))
-        pg.execute(sql.SQL("""CREATE TABLE IF NOT EXISTS {}._sqlite_schema (
-            name TEXT PRIMARY KEY, type TEXT NOT NULL, tbl TEXT NOT NULL, ord INTEGER NOT NULL, sql TEXT NOT NULL)""")
-                   .format(sql.Identifier(SCHEMA)))
+def ensure_mirror(conn, mem, dialect=None):
+    """Create / extend the mirror tables to match the in-memory schema and record its DDL."""
+    d = dialect or appdb.current()
+    with d.transaction(conn, lock=appdb.LOCK_MIRROR):
+        d.create_namespace(conn)
+        d.create_schema_table(conn)
         for table in _user_tables(mem):
-            cols = _columns(mem, table)
-            pg.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {}.{} (_rowid BIGINT PRIMARY KEY)").format(
-                sql.Identifier(SCHEMA), sql.Identifier(table)))
-            present = {r[0] for r in pg.execute(
-                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
-                (SCHEMA, table))}
-            for name, declared in cols:
+            d.create_table(conn, table)
+            present = d.columns(conn, table)
+            for name, declared in _columns(mem, table):
                 if name not in present:
-                    pg.execute(sql.SQL("ALTER TABLE {}.{} ADD COLUMN {} {}").format(
-                        sql.Identifier(SCHEMA), sql.Identifier(table), sql.Identifier(name), sql.SQL(_pg_type(declared))))
-        pg.execute(sql.SQL("DELETE FROM {}._sqlite_schema").format(sql.Identifier(SCHEMA)))
+                    d.add_column(conn, table, name, declared)
+        d.execute(conn, f"DELETE FROM {d.table('_sqlite_schema')}")
         rows = mem.execute("""SELECT name, type, tbl_name, sql FROM sqlite_master
                               WHERE sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid""")
+        insert = f"INSERT INTO {d.table('_sqlite_schema')} (name, type, tbl, ord, {d.q('sql')}) VALUES (%s, %s, %s, %s, %s)"
         for ord_, r in enumerate(rows):
             if r["name"].startswith(INTERNAL) or r["tbl_name"].startswith(INTERNAL):
                 continue
-            pg.execute(sql.SQL("INSERT INTO {}._sqlite_schema VALUES (%s, %s, %s, %s, %s)").format(sql.Identifier(SCHEMA)),
-                       (r["name"], r["type"], r["tbl_name"], ord_, r["sql"]))
+            d.execute(conn, insert, (r["name"], r["type"], r["tbl_name"], ord_, r["sql"]))
 
 
-def mirror_has_data(pg):
-    row = pg.execute("SELECT to_regclass(%s)", (f"{SCHEMA}._sqlite_schema",)).fetchone()
-    if not row[0]:
+def mirror_has_data(conn, dialect=None):
+    d = dialect or appdb.current()
+    if not d.table_exists(conn, "_sqlite_schema"):
         return False
-    return bool(pg.execute(sql.SQL("SELECT count(*) FROM {}._sqlite_schema").format(sql.Identifier(SCHEMA))).fetchone()[0])
+    return bool(d.execute(conn, f"SELECT count(*) FROM {d.table('_sqlite_schema')}").fetchone()[0])
 
 
-def hydrate(pg, mem):
-    """Rebuild the in-memory database from qnb_store (tables, rows with their rowids, indexes, triggers)."""
-    ddl = pg.execute(sql.SQL("SELECT name, type, tbl, sql FROM {}._sqlite_schema ORDER BY ord").format(
-        sql.Identifier(SCHEMA))).fetchall()
+def hydrate(conn, mem, dialect=None):
+    """Rebuild the in-memory database from the mirror (tables, rows with their rowids, indexes, triggers)."""
+    d = dialect or appdb.current()
+    ddl = d.execute(conn, f"SELECT name, type, tbl, {d.q('sql')} FROM {d.table('_sqlite_schema')} ORDER BY ord").fetchall()
     mem.execute("PRAGMA foreign_keys = OFF")
     total = 0
     with mem:
@@ -144,31 +126,24 @@ def hydrate(pg, mem):
         for name, kind, tbl, statement in ddl:
             if kind != "table":
                 continue
-            cols = [c for c, _ in _columns(mem, name)]
-            present = {r[0] for r in pg.execute(
-                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s", (SCHEMA, name))}
-            cols = [c for c in cols if c in present]
-            select = sql.SQL("SELECT _rowid, {} FROM {}.{} ORDER BY _rowid").format(
-                sql.SQL(", ").join(map(sql.Identifier, cols)), sql.Identifier(SCHEMA), sql.Identifier(name))
+            present = d.columns(conn, name)
+            cols = [c for c, _ in _columns(mem, name) if c in present]
+            select = f"SELECT {d.ROWID}, {', '.join(map(d.q, cols))} FROM {d.table(name)} ORDER BY {d.ROWID}"
             placeholders = ", ".join("?" for _ in range(len(cols) + 1))
             names = ", ".join(['rowid'] + [f'"{c}"' for c in cols])
-            with pg.transaction(), pg.cursor(name=f"hydrate_{name}") as cursor:  # server-side cursor: streamed
-                cursor.execute(select)
-                while True:
-                    chunk = cursor.fetchmany(1000)
-                    if not chunk:
-                        break
-                    mem.executemany(f'INSERT INTO "{name}" ({names}) VALUES ({placeholders})',
-                                    ([_from_pg(v) for v in row] for row in chunk))
-                    total += len(chunk)
+            for chunk in d.stream(conn, select):
+                mem.executemany(f'INSERT INTO "{name}" ({names}) VALUES ({placeholders})',
+                                ([_from_pg(v) for v in row] for row in chunk))
+                total += len(chunk)
         for name, kind, tbl, statement in ddl:
             if kind in ("index", "trigger", "view"):
                 mem.execute(statement)
     return total
 
 
-def flush_once(pg, mem, limit=BATCH):
-    """Write captured changes to PostgreSQL; returns the number of rows written (0 = nothing pending)."""
+def flush_once(conn, mem, limit=BATCH, dialect=None):
+    """Write captured changes to the mirror; returns the number of rows written (0 = nothing pending)."""
+    d = dialect or appdb.current()
     pending = mem.execute(f"SELECT seq, tbl, rid FROM {CHANGES} ORDER BY seq LIMIT ?", (limit,)).fetchall()
     if not pending:
         return 0
@@ -177,7 +152,7 @@ def flush_once(pg, mem, limit=BATCH):
     for row in pending:
         by_table[row["tbl"]].add(row["rid"])
     written = 0
-    with pg.transaction():
+    with d.transaction(conn):
         for table, rids in by_table.items():
             cols = [c for c, _ in _columns(mem, table)]
             if not cols:  # table dropped meanwhile
@@ -186,23 +161,35 @@ def flush_once(pg, mem, limit=BATCH):
             rows = mem.execute(f'SELECT rowid AS _qnb_rowid, * FROM "{table}" WHERE rowid IN ({marks})', list(rids)).fetchall()
             present = set()
             if rows:
-                target = sql.SQL("{}.{}").format(sql.Identifier(SCHEMA), sql.Identifier(table))
-                all_cols = ["_rowid", *cols]
-                upsert = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT (_rowid) DO UPDATE SET {}").format(
-                    target, sql.SQL(", ").join(map(sql.Identifier, all_cols)),
-                    sql.SQL(", ").join(sql.Placeholder() for _ in all_cols),
-                    sql.SQL(", ").join(sql.SQL("{0} = excluded.{0}").format(sql.Identifier(c)) for c in cols))
-                with pg.cursor() as cursor:
-                    cursor.executemany(upsert, [tuple(r[c] if c != "_rowid" else r["_qnb_rowid"] for c in all_cols) for r in rows])
+                d.executemany(conn, d.upsert_sql(table, cols),
+                              [(r["_qnb_rowid"], *(r[c] for c in cols)) for r in rows])
                 present = {r["_qnb_rowid"] for r in rows}
             gone = sorted(rids - present)
             if gone:
-                pg.execute(sql.SQL("DELETE FROM {}.{} WHERE _rowid = ANY(%s)").format(
-                    sql.Identifier(SCHEMA), sql.Identifier(table)), (gone,))
+                d.delete_rows(conn, table, gone)
             written += len(rids)
     with mem:
         mem.execute(f"DELETE FROM {CHANGES} WHERE seq <= ?", (last,))
     return written
+
+
+def copy_mirror(source_dsn, target_dsn, dialect=None):
+    """Replace the target's mirror with the source's (same dialect), through a scratch SQLite copy."""
+    import tempfile
+    d = dialect or appdb.current()
+    with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / "copy.sqlite3")) as scratch, \
+            closing(d.connect(source_dsn)) as source, closing(d.connect(target_dsn)) as target:
+        scratch.row_factory = sqlite3.Row
+        hydrate(source, scratch, d)
+        d.drop_mirror(target)
+        if d.name == "postgres":  # the meta row lives in the dropped schema: recreate it empty
+            d.create_namespace(target)
+        d.create_meta(target)
+        ensure_mirror(target, scratch, d)
+        install_capture(scratch)
+        queue_everything(scratch)
+        while flush_once(target, scratch, dialect=d):
+            pass
 
 
 # ------------------------------------------------------------------ capture
@@ -292,12 +279,21 @@ def bootstrap():
         Path(str(path) + suffix).unlink(missing_ok=True)
     backend = dbbackend.select()
     _state["backend"] = backend
-    with closing(_memory()) as mem, closing(dbbackend.connect(backend.postgres_dsn)) as pg:
+    dialect = appdb.current()
+    with closing(_memory()) as mem, closing(dbbackend.connect(backend.app_dsn)) as conn:
         mem.execute("PRAGMA journal_mode = WAL")
         legacy = Path(os.environ.get("QNB_LEGACY_DATABASE", "/data/qnb.sqlite3"))
-        if mirror_has_data(pg):
-            rows = hydrate(pg, mem)
-            _state["source"] = f"{backend.name} PostgreSQL ({rows} rows)"
+        source = dbbackend.postgres_migration_source(backend) if dialect.name == "mysql" and not mirror_has_data(conn) else None
+        if mirror_has_data(conn):
+            rows = hydrate(conn, mem)
+            _state["source"] = f"{backend.name} {dialect.label} ({rows} rows)"
+        elif source is not None:
+            with closing(appdb.POSTGRES.connect(source.app_dsn)) as pg:
+                rows = hydrate(pg, mem, appdb.POSTGRES)
+            _state["source"] = f"migrated from {source.name} PostgreSQL ({rows} rows)"
+            _set_meta(mem, "push_all", "1")  # start() writes every row to MySQL
+            LOG.warning("MySQL holds no QNB data yet: loaded %s rows from %s PostgreSQL to copy them over "
+                        "(PostgreSQL is left as it is)", rows, source.name)
         elif legacy.exists() and legacy.resolve() != path.resolve():
             _import_legacy(mem, legacy)
             _state["source"] = f"legacy SQLite import ({legacy})"
@@ -312,14 +308,16 @@ def start(interval=None):
     """After the schema code ran: mirror the schema, capture changes and start the flusher."""
     interval = float(interval or os.environ.get("QNB_FLUSH_INTERVAL", "0.5"))
     backend = _state["backend"]
-    with closing(_memory()) as mem, closing(dbbackend.connect(backend.postgres_dsn)) as pg:
-        ensure_mirror(pg, mem)
+    with closing(_memory()) as mem, closing(dbbackend.connect(backend.app_dsn)) as conn:
+        ensure_mirror(conn, mem)
         install_capture(mem)
         if _get_meta(mem, "push_all") == "1":
             queue_everything(mem)
+            while flush_once(conn, mem):  # write everything before forgetting that it must be written
+                pass
             with mem:
                 mem.execute(f"DELETE FROM {META} WHERE key = 'push_all'")
-        while flush_once(pg, mem):
+        while flush_once(conn, mem):
             pass
         _state["last_flush"] = time.time()
     thread = threading.Thread(target=_run, args=(interval,), name="qnb-memdb-flusher", daemon=True)
@@ -330,10 +328,10 @@ def start(interval=None):
 
 def flush_now():
     """Flush everything pending (used at shutdown and by tests)."""
-    with _flush_lock, closing(_memory()) as mem, closing(dbbackend.connect(_state["backend"].postgres_dsn)) as pg:
+    with _flush_lock, closing(_memory()) as mem, closing(dbbackend.connect(_state["backend"].app_dsn)) as conn:
         total = 0
         while True:
-            n = flush_once(pg, mem)
+            n = flush_once(conn, mem)
             total += n
             if not n:
                 break
@@ -342,14 +340,15 @@ def flush_now():
 
 
 def _run(interval):
-    pg = None
+    d = appdb.current()
+    conn = None
     graph_due = 0.0
     while not _state["stop"].is_set():
         try:
-            if pg is None or pg.closed:
-                pg = dbbackend.connect(_state["backend"].postgres_dsn)
+            if conn is None or d.is_closed(conn):
+                conn = dbbackend.connect(_state["backend"].app_dsn)
             with _flush_lock, closing(_memory()) as mem:
-                n = flush_once(pg, mem)
+                n = flush_once(conn, mem)
                 _state["flushed_rows"] += n
                 _state["last_flush"] = time.time()
                 _state["last_error"] = None
@@ -361,17 +360,20 @@ def _run(interval):
                         graph_due = time.time() + 10
             if n:
                 continue  # more may be waiting
-        except (psycopg.Error, sqlite3.Error, OSError) as error:
+        except (d.Error, sqlite3.Error, OSError) as error:
             _state["last_error"] = str(error).strip().splitlines()[0] if str(error).strip() else repr(error)
-            LOG.warning("PostgreSQL write-behind will retry: %s", _state["last_error"])
-            if pg is not None:
-                pg.close()
-            pg = None
+            LOG.warning("%s write-behind will retry: %s", d.label, _state["last_error"])
+            if conn is not None:
+                try:
+                    conn.close()
+                except (d.Error, OSError):
+                    pass
+            conn = None
             _state["stop"].wait(5)
             continue
         _state["stop"].wait(interval)
-    if pg is not None:
-        pg.close()
+    if conn is not None:
+        conn.close()
 
 
 def shutdown(timeout=10):
@@ -381,7 +383,7 @@ def shutdown(timeout=10):
         thread.join(timeout)
     try:
         flush_now()
-    except (psycopg.Error, sqlite3.Error, OSError) as error:
+    except (appdb.current().Error, sqlite3.Error, OSError) as error:
         LOG.error("Final flush failed; pending changes remain in memory only: %s", error)
 
 
@@ -395,6 +397,7 @@ def status():
         pass
     return {
         "enabled": enabled(),
+        "database": appdb.current().label if enabled() else None,
         "backend": backend.name if backend else None,
         "backendLabel": backend.label if backend else None,
         "memory": str(store.database_path()),

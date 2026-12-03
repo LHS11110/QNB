@@ -10,9 +10,10 @@ from unittest.mock import patch
 if importlib.util.find_spec("psycopg") is None:
     raise unittest.SkipTest("psycopg is required for the in-memory store")
 
-from qnb import dbbackend, memdb
+from qnb import appdb, dbbackend, memdb
 
 PG = os.environ.get("QNB_TEST_POSTGRES_DSN", "").strip()
+MY = os.environ.get("QNB_TEST_MYSQL_URL", "").strip()
 
 
 def memory(path):
@@ -28,6 +29,32 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(memdb._pg_type("REAL"), "DOUBLE PRECISION")
         self.assertEqual(memdb._pg_type(""), "BYTEA")
         self.assertEqual(memdb._pg_type("BOOLEAN"), "NUMERIC")
+
+    def test_mysql_type_mapping_and_url(self):
+        self.assertEqual([appdb.MySQLDialect.column_type(t) for t in ("INTEGER", "TEXT", "REAL", "", "BOOLEAN")],
+                         ["BIGINT", "LONGTEXT", "DOUBLE", "LONGBLOB", "DECIMAL(65,30)"])
+        args = appdb.parse_mysql_url("mysql://qnb:p%40ss%3Aword@db.example.com:3307/app?ssl_ca=/ca.pem")
+        self.assertEqual({k: args[k] for k in ("host", "port", "user", "password", "database", "charset")},
+                         {"host": "db.example.com", "port": 3307, "user": "qnb", "password": "p@ss:word",
+                          "database": "app", "charset": "utf8mb4"})
+        self.assertEqual((args["ssl"], args["ssl_verify_cert"], args["ssl_verify_identity"]), ({"ca": "/ca.pem"}, True, True))
+        local = appdb.parse_mysql_url("mysql://qnb:x@localhost/qnb?unix_socket=/run/m.sock")
+        self.assertEqual((local["unix_socket"], local["port"], "ssl" in local), ("/run/m.sock", 3306, False))
+        with self.assertRaises(ValueError):
+            appdb.parse_mysql_url("postgres://qnb@host/qnb")
+
+    def test_persistence_picks_the_dialect(self):
+        for value, dialect in (("postgres", "postgres"), ("mysql", "mysql"), ("MySQL", "mysql"), ("", "postgres")):
+            with patch.dict(os.environ, {"QNB_PERSISTENCE": value}):
+                self.assertEqual(appdb.current().name, dialect)
+                self.assertEqual(memdb.enabled(), bool(value))
+        with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "mysql://a@b/qnb",
+                                     "QNB_CLOUD_CATDB_DSN": "host=c"}):
+            self.assertEqual(dbbackend.cloud_backend().app_dsn, "mysql://a@b/qnb")
+            self.assertTrue(dbbackend.local_backend().app_dsn.startswith("mysql://"))
+        with patch.dict(os.environ, {"QNB_PERSISTENCE": "mysql", "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_DSN": "host=c"}):
+            with self.assertRaises(RuntimeError):  # one side holds everything: both or neither
+                dbbackend.cloud_backend()
 
     def test_capture_records_changes_and_drops_rolled_back_work(self):
         with tempfile.TemporaryDirectory() as td, closing(memory(Path(td) / "m.sqlite3")) as db:
@@ -105,27 +132,34 @@ class BackendChoiceTests(unittest.TestCase):
         self.assertEqual(self.choose(**args, env={"QNB_DB_RESOLVE": "cloud"})[:2], ("cloud", []))
 
 
-@unittest.skipUnless(PG, "QNB_TEST_POSTGRES_DSN (a scratch PostgreSQL database) is required")
-class PostgresRoundTripTests(unittest.TestCase):
+class RoundTrip:
+    """Flush, extend and hydrate the mirror on a real database (one subclass per dialect)."""
+    dialect = None
+    dsn = None
+
     def setUp(self):
-        self.pg = dbbackend.connect(PG)
-        self.pg.execute("DROP SCHEMA IF EXISTS qnb_store CASCADE")
+        self.d = self.dialect
+        self.conn = self.d.connect(self.dsn)
+        self.d.drop_mirror(self.conn)
         self.tmp = tempfile.TemporaryDirectory()
 
     def tearDown(self):
-        self.pg.execute("DROP SCHEMA IF EXISTS qnb_store CASCADE")
-        self.pg.close()
+        self.d.drop_mirror(self.conn)
+        self.conn.close()
         self.tmp.cleanup()
+
+    def build(self, mem):
+        mem.executescript("""
+            CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag BOOLEAN);
+            CREATE INDEX items_name ON items (name);
+            CREATE TABLE log (msg TEXT);
+            CREATE TRIGGER items_log AFTER INSERT ON items BEGIN INSERT INTO log VALUES (NEW.name); END;
+        """)
 
     def test_flush_and_hydrate_round_trip(self):
         with closing(memory(Path(self.tmp.name) / "a.sqlite3")) as mem:
-            mem.executescript("""
-                CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, data BLOB, flag BOOLEAN);
-                CREATE INDEX items_name ON items (name);
-                CREATE TABLE log (msg TEXT);
-                CREATE TRIGGER items_log AFTER INSERT ON items BEGIN INSERT INTO log VALUES (NEW.name); END;
-            """)
-            memdb.ensure_mirror(self.pg, mem)
+            self.build(mem)
+            memdb.ensure_mirror(self.conn, mem, self.d)
             memdb.install_capture(mem)
             with mem:
                 mem.execute("INSERT INTO items VALUES (1, 'a', 1.5, x'00ff', 1)")
@@ -133,23 +167,106 @@ class PostgresRoundTripTests(unittest.TestCase):
                 mem.execute("INSERT INTO items VALUES (9, 'gone', 2.0, NULL, 1)")
                 mem.execute("UPDATE items SET name = 'a2' WHERE id = 1")
                 mem.execute("DELETE FROM items WHERE id = 9")
-            self.assertGreater(memdb.flush_once(self.pg, mem), 0)
-            self.assertEqual(memdb.flush_once(self.pg, mem), 0)
+                mem.execute("INSERT INTO log VALUES ('한글 😀 Case')")
+            self.assertGreater(memdb.flush_once(self.conn, mem, dialect=self.d), 0)
+            self.assertEqual(memdb.flush_once(self.conn, mem, dialect=self.d), 0)
             # a column added later is mirrored too
             mem.execute("ALTER TABLE items ADD COLUMN note TEXT")
-            memdb.ensure_mirror(self.pg, mem)
+            memdb.ensure_mirror(self.conn, mem, self.d)
             with mem:
                 mem.execute("UPDATE items SET note = 'hi' WHERE id = 7")
-            memdb.flush_once(self.pg, mem)
-        self.assertTrue(memdb.mirror_has_data(self.pg))
+            memdb.flush_once(self.conn, mem, dialect=self.d)
+        self.assertTrue(memdb.mirror_has_data(self.conn, self.d))
         with closing(memory(Path(self.tmp.name) / "b.sqlite3")) as fresh:
-            self.assertEqual(memdb.hydrate(self.pg, fresh), 2 + 3)  # items + log rows
+            self.assertEqual(memdb.hydrate(self.conn, fresh, self.d), 2 + 4)  # items + log rows
             rows = [tuple(r) for r in fresh.execute("SELECT rowid, id, name, score, data, flag, note FROM items ORDER BY id")]
             self.assertEqual(rows, [(1, 1, "a2", 1.5, b"\x00\xff", 1, None), (7, 7, "b", None, None, 0, "hi")])
+            self.assertIn(("한글 😀 Case",), [tuple(r) for r in fresh.execute("SELECT msg FROM log")])
             self.assertEqual({r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger')")},
                              {"items_name", "items_log"})
             fresh.execute("INSERT INTO items (name) VALUES ('after')")  # restored trigger still fires
-            self.assertEqual(fresh.execute("SELECT count(*) FROM log").fetchone()[0], 4)
+            self.assertEqual(fresh.execute("SELECT count(*) FROM log").fetchone()[0], 5)
+
+    def test_backend_meta(self):
+        with self.d.transaction(self.conn, lock=appdb.LOCK_META):
+            self.d.create_namespace(self.conn)
+            self.d.create_meta(self.conn)
+        self.assertIsNone(dbbackend.read_meta(self.conn, self.d))
+        dbbackend.write_meta(self.conn, 3, False, self.d)
+        dbbackend.write_meta(self.conn, 4, True, self.d)
+        self.assertEqual(dbbackend.read_meta(self.conn, self.d), dbbackend.Meta(4, True))
+        self.assertFalse(dbbackend.has_mirror(self.conn, self.d))
+
+
+@unittest.skipUnless(PG, "QNB_TEST_POSTGRES_DSN (a scratch PostgreSQL database) is required")
+class PostgresRoundTripTests(RoundTrip, unittest.TestCase):
+    dialect = appdb.POSTGRES
+    dsn = PG
+
+
+@unittest.skipUnless(MY and importlib.util.find_spec("pymysql"), "QNB_TEST_MYSQL_URL (a scratch MySQL database) is required")
+class MySQLRoundTripTests(RoundTrip, unittest.TestCase):
+    dialect = appdb.MYSQL
+    dsn = MY
+
+    def test_copy_mirror_replaces_the_target(self):
+        target = MY.rsplit("/", 1)[0] + "/qnb_copy_target"
+        with closing(memory(Path(self.tmp.name) / "a.sqlite3")) as mem:
+            self.build(mem)
+            memdb.ensure_mirror(self.conn, mem, self.d)
+            memdb.install_capture(mem)
+            with mem:
+                mem.execute("INSERT INTO items VALUES (2, 'x', 0.5, NULL, 1)")
+            memdb.flush_once(self.conn, mem, dialect=self.d)
+        with closing(self.d.connect(target)) as other:
+            self.d.drop_mirror(other)
+            self.d.create_table(other, "stale_table")
+        memdb.copy_mirror(MY, target, self.d)
+        with closing(self.d.connect(target)) as other, closing(memory(Path(self.tmp.name) / "c.sqlite3")) as fresh:
+            self.assertNotIn("stale_table", self.d.tables(other))
+            memdb.hydrate(other, fresh, self.d)
+            self.assertEqual([tuple(r) for r in fresh.execute("SELECT id, name FROM items")], [(2, "x")])
+            self.d.drop_mirror(other)
+
+
+@unittest.skipUnless(PG and MY and importlib.util.find_spec("pymysql"), "both scratch databases are required")
+class MigrationTests(unittest.TestCase):
+    """The first start on MySQL copies the PostgreSQL data over and leaves PostgreSQL as it was."""
+
+    def test_first_mysql_start_copies_postgres(self):
+        pg, my = appdb.POSTGRES, appdb.MYSQL
+        with closing(pg.connect(PG)) as conn, closing(my.connect(MY)) as mconn:
+            pg.drop_mirror(conn)
+            my.drop_mirror(mconn)
+        with tempfile.TemporaryDirectory() as td:
+            # the data written while QNB ran on PostgreSQL
+            with closing(memory(Path(td) / "old.sqlite3")) as old, closing(pg.connect(PG)) as conn:
+                old.executescript("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL);"
+                                  "INSERT INTO accounts VALUES (1, 'a@x', 1.5), (5, 'b@x', NULL);")
+                memdb.ensure_mirror(conn, old, pg)
+                memdb.install_capture(old)
+                memdb.queue_everything(old)
+                memdb.flush_once(conn, old, dialect=pg)
+            env = {"QNB_PERSISTENCE": "mysql", "QNB_DATABASE": str(Path(td) / "mem.sqlite3"),
+                   "QNB_LEGACY_DATABASE": str(Path(td) / "none.sqlite3"),
+                   "QNB_CLOUD_MYSQL_URL": "", "QNB_CLOUD_CATDB_DSN": "", "QNB_CLOUD_POSTGRES_DSN": "",
+                   "QNB_LOCAL_MYSQL_URL": MY, "QNB_LOCAL_POSTGRES_DSN": PG}
+            with patch.dict(os.environ, env), patch.object(dbbackend, "probe", side_effect=lambda b, dialect=None: None), \
+                    patch.object(dbbackend, "select", return_value=dbbackend.local_backend()), \
+                    patch.object(memdb, "_run"), patch("atexit.register"):
+                memdb.bootstrap()
+                self.assertIn("migrated from local PostgreSQL (2 rows)", memdb._state["source"])
+                memdb.start()
+            with closing(my.connect(MY)) as mconn, closing(memory(Path(td) / "check.sqlite3")) as check:
+                self.assertEqual(memdb.hydrate(mconn, check, my), 2)
+                self.assertEqual([tuple(r) for r in check.execute("SELECT rowid, email, score FROM accounts ORDER BY id")],
+                                 [(1, "a@x", 1.5), (5, "b@x", None)])
+                with self.assertRaises(sqlite3.IntegrityError):  # the UNIQUE constraint came back with the DDL
+                    check.execute("INSERT INTO accounts (email) VALUES ('a@x')")
+                my.drop_mirror(mconn)
+            with closing(pg.connect(PG)) as conn:  # PostgreSQL untouched
+                self.assertTrue(memdb.mirror_has_data(conn, pg))
+                pg.drop_mirror(conn)
 
 
 if __name__ == "__main__":

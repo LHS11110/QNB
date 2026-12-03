@@ -1,15 +1,16 @@
-"""Which relational backend QNB persists to: exactly one, either the cloud (RDS) or local PostgreSQL.
+"""Which relational backend QNB persists to: exactly one side, either the cloud (RDS) or local.
 
-Every relational store — the app database mirrored from memory (see memdb) and the categorical
-databases (catdb_store) — lives on the same side. At startup the cloud is used whenever it is
-configured and reachable; otherwise the local PostgreSQL containers are used.
+Every relational store — the app database mirrored from memory (see memdb; PostgreSQL or MySQL,
+see appdb) and the categorical databases (catdb_store, always PostgreSQL) — lives on the same side.
+At startup the cloud is used whenever it is configured and reachable; otherwise the local
+containers are used.
 
 So that the two never silently diverge, each side's app database carries a marker
-``qnb_store.backend_meta``: an ``epoch`` that grows whenever that side becomes the active one, and
+``backend_meta``: an ``epoch`` that grows whenever that side becomes the active one, and
 ``superseded`` once the other side took over with newer data.
 
 * cloud reachable, local holds newer data (higher epoch, not superseded) → copy local → cloud first
-  (pg_dump / pg_restore of the app schema and the whole categorical database), then use the cloud;
+  (the app mirror and the whole categorical database), then use the cloud;
 * cloud reachable otherwise → use the cloud and mark local superseded;
 * cloud configured but unreachable while local is superseded → the newest data is in the cloud, so
   wait for it instead of serving stale local data (``QNB_DB_ALLOW_STALE=1`` starts on local anyway;
@@ -27,30 +28,24 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 
+from . import appdb
+
 LOG = logging.getLogger(__name__)
-SCHEMA = "qnb_store"
-META_DDL = f"""
-CREATE SCHEMA IF NOT EXISTS {SCHEMA};
-CREATE TABLE IF NOT EXISTS {SCHEMA}.backend_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    epoch BIGINT NOT NULL,
-    superseded BOOLEAN NOT NULL DEFAULT FALSE,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-"""
+SCHEMA = appdb.SCHEMA
 LOCAL_POSTGRES = "host=/var/run/postgresql dbname=qnb user=qnb"
 LOCAL_CATDB = "host=/var/run/catdb dbname=qnb_catalog user=qnb_catalog"
+LOCAL_MYSQL = "mysql://qnb@localhost/qnb?unix_socket=/var/run/mysqld/mysqld.sock"
 
 
 @dataclass(frozen=True)
 class Backend:
     name: str  # "cloud" | "local"
-    postgres_dsn: str
+    app_dsn: str  # the app database: PostgreSQL DSN or MySQL URL (appdb.current())
     catdb_dsn: str
 
     @property
     def label(self):
-        return "클라우드(RDS)" if self.name == "cloud" else "로컬 PostgreSQL"
+        return "클라우드(RDS)" if self.name == "cloud" else f"로컬 {appdb.current().label}"
 
 
 @dataclass(frozen=True)
@@ -62,71 +57,75 @@ class Meta:
 _active = None
 
 
-def cloud_backend():
-    pg, cat = (os.environ.get(k, "").strip() for k in ("QNB_CLOUD_POSTGRES_DSN", "QNB_CLOUD_CATDB_DSN"))
-    if bool(pg) != bool(cat):
-        raise RuntimeError("QNB_CLOUD_POSTGRES_DSN과 QNB_CLOUD_CATDB_DSN은 함께 설정해야 합니다 (관계형 DB는 한쪽에만 둡니다).")
-    return Backend("cloud", pg, cat) if pg else None
+def _app_dsn(side, dialect):
+    """The app database of one side for the given dialect, from the environment."""
+    if dialect.name == "mysql":
+        return os.environ.get(f"QNB_{side.upper()}_MYSQL_URL", "").strip() or ("" if side == "cloud" else LOCAL_MYSQL)
+    return os.environ.get(f"QNB_{side.upper()}_POSTGRES_DSN", "").strip() or ("" if side == "cloud" else LOCAL_POSTGRES)
 
 
-def local_backend():
-    return Backend("local",
-                   os.environ.get("QNB_LOCAL_POSTGRES_DSN", "").strip() or LOCAL_POSTGRES,
+def cloud_backend(dialect=None):
+    dialect = dialect or appdb.current()
+    app, cat = _app_dsn("cloud", dialect), os.environ.get("QNB_CLOUD_CATDB_DSN", "").strip()
+    if bool(app) != bool(cat):
+        name = "QNB_CLOUD_MYSQL_URL" if dialect.name == "mysql" else "QNB_CLOUD_POSTGRES_DSN"
+        raise RuntimeError(f"{name}과 QNB_CLOUD_CATDB_DSN은 함께 설정해야 합니다 (관계형 DB는 한쪽에만 둡니다).")
+    return Backend("cloud", app, cat) if app else None
+
+
+def local_backend(dialect=None):
+    return Backend("local", _app_dsn("local", dialect or appdb.current()),
                    os.environ.get("QNB_LOCAL_CATDB_DSN", "").strip() or LOCAL_CATDB)
 
 
-def connect(dsn, timeout=5):
-    # autocommit: every `with conn.transaction()` block is a real transaction (never a savepoint inside an
-    # implicit one that a later close() would roll back)
-    return psycopg.connect(dsn, connect_timeout=timeout, autocommit=True, options="-c statement_timeout=60000")
+def connect(dsn, timeout=5, dialect=None):
+    """A connection to an app database (autocommit; use the dialect's transaction())."""
+    return (dialect or appdb.current()).connect(dsn, timeout)
 
 
-def probe(backend):
+def probe(backend, dialect=None):
     """An open connection to the backend's app database (meta table ensured), or None."""
     if backend is None:
         return None
+    d = dialect or appdb.current()
     try:
-        conn = connect(backend.postgres_dsn, timeout=4)
-        with conn.transaction():
-            conn.execute("SELECT pg_advisory_xact_lock(48105002)")
-            for statement in META_DDL.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
+        conn = connect(backend.app_dsn, timeout=4, dialect=d)
+        with d.transaction(conn, lock=appdb.LOCK_META):
+            d.create_namespace(conn)
+            d.create_meta(conn)
         return conn
-    except psycopg.Error as error:
+    except (d.Error, OSError, ValueError) as error:
         LOG.warning("%s unreachable: %s", backend.name, str(error).strip().splitlines()[0] if str(error) else error)
         return None
 
 
-def read_meta(conn):
-    row = conn.execute(f"SELECT epoch, superseded FROM {SCHEMA}.backend_meta WHERE id = 1").fetchone()
+def read_meta(conn, dialect=None):
+    d = dialect or appdb.current()
+    row = d.execute(conn, f"SELECT epoch, superseded FROM {d.table('backend_meta')} WHERE id = 1").fetchone()
     return Meta(int(row[0]), bool(row[1])) if row else None
 
 
-def write_meta(conn, epoch, superseded):
-    with conn.transaction():
-        conn.execute(f"""
-            INSERT INTO {SCHEMA}.backend_meta (id, epoch, superseded, updated_at) VALUES (1, %s, %s, now())
-            ON CONFLICT (id) DO UPDATE SET epoch = excluded.epoch, superseded = excluded.superseded, updated_at = now()
-        """, (epoch, superseded))
+def write_meta(conn, epoch, superseded, dialect=None):
+    d = dialect or appdb.current()
+    with d.transaction(conn):
+        d.write_meta(conn, epoch, superseded)
 
 
-def has_mirror(conn):
+def has_mirror(conn, dialect=None):
     """Whether this side holds a copy of the app database (not just an empty schema)."""
-    if not conn.execute("SELECT to_regclass(%s)", (f"{SCHEMA}._sqlite_schema",)).fetchone()[0]:
+    d = dialect or appdb.current()
+    if not d.table_exists(conn, "_sqlite_schema"):
         return False
-    return bool(conn.execute(f"SELECT count(*) FROM {SCHEMA}._sqlite_schema").fetchone()[0])
+    return bool(d.execute(conn, f"SELECT count(*) FROM {d.table('_sqlite_schema')}").fetchone()[0])
 
 
-def holds_data(backend, conn):
+def holds_data(backend, conn, dialect=None):
     """Whether a backend already stores QNB data (app tables or categorical schemas)."""
-    tables = conn.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema = %s AND table_name <> 'backend_meta'",
-        (SCHEMA,)).fetchone()[0]
-    if tables:
+    d = dialect or appdb.current()
+    if [t for t in d.tables(conn) if t != "backend_meta"]:
         return True
     try:
-        with connect(backend.catdb_dsn, timeout=4) as cat:
+        with appdb.POSTGRES.connect(backend.catdb_dsn, timeout=4) as cat:
             schemas = cat.execute(
                 "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'qnb\\_%' ESCAPE '\\'").fetchone()[0]
         return bool(schemas)
@@ -144,14 +143,57 @@ def _pipe(dump_args, restore_args):
 
 
 def copy_backend(source, target):
-    """Replace the target's app schema and categorical databases with the source's."""
+    """Replace the target's app mirror and categorical databases with the source's."""
     LOG.warning("Copying %s → %s (newer data lives on %s)", source.name, target.name, source.name)
-    with connect(target.catdb_dsn) as cat:  # categorical schemas the source no longer has would linger
+    with appdb.POSTGRES.connect(target.catdb_dsn) as cat:  # categorical schemas the source no longer has would linger
         with cat.transaction():
             for (name,) in cat.execute("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'qnb\\_%' ESCAPE '\\'").fetchall():
                 cat.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
-    _pipe(["-n", SCHEMA, "-d", source.postgres_dsn], ["-d", target.postgres_dsn])
+    if appdb.current().name == "mysql":
+        from . import memdb  # noqa: PLC0415 - memdb imports this module
+        memdb.copy_mirror(source.app_dsn, target.app_dsn)
+    else:
+        _pipe(["-n", SCHEMA, "-d", source.app_dsn], ["-d", target.app_dsn])
     _pipe(["-d", source.catdb_dsn], ["-d", target.catdb_dsn])
+
+
+def postgres_migration_source(backend, wait=True, retry_seconds=5):
+    """For a first start on MySQL: the PostgreSQL side holding the app data from before the switch.
+
+    The same rules as select() decide which PostgreSQL side is newest, without changing either:
+    the cloud when reachable, local only when it was not superseded by the cloud. None when neither
+    holds data (a new installation). Waits while the newest copy (the cloud) is unreachable."""
+    pg = appdb.POSTGRES
+    cloud = cloud_backend(pg) if os.environ.get("QNB_CLOUD_POSTGRES_DSN", "").strip() else None
+    local = local_backend(pg)
+    while True:
+        found = {}
+        for side in (cloud, local):
+            if side is None:
+                continue
+            try:
+                with connect(side.app_dsn, timeout=4, dialect=pg) as conn:
+                    meta = read_meta(conn, pg) if pg.table_exists(conn, "backend_meta") else None
+                    found[side.name] = (side, has_mirror(conn, pg), meta)
+            except pg.Error as error:
+                LOG.warning("PostgreSQL %s unreachable for the MySQL migration: %s", side.name,
+                            str(error).strip().splitlines()[0] if str(error) else error)
+        if "cloud" in found:
+            side, data, _ = found["cloud"]
+            if data:
+                return side
+        local_found = found.get("local")
+        local_ok = local_found and local_found[1] and not (local_found[2] and local_found[2].superseded)
+        if local_ok and (cloud is None or "cloud" in found):
+            return local_found[0]
+        if cloud is not None and "cloud" not in found and local_found and local_found[1]:
+            LOG.error("MySQL is empty and the newest PostgreSQL data is on the cloud, which is unreachable: "
+                      "waiting for it before copying the data over.")
+        elif cloud is None or "cloud" in found:
+            return None  # nothing to migrate: a new installation
+        if not wait:
+            raise RuntimeError("PostgreSQL 데이터를 MySQL로 옮길 수 없습니다(클라우드에 연결할 수 없음).")
+        time.sleep(retry_seconds)
 
 
 def select(wait=True, retry_seconds=5):
@@ -190,7 +232,7 @@ def select(wait=True, retry_seconds=5):
                     _active = cloud
                     return cloud
             elif local_conn and cloud is not None and lm is not None and lm.superseded and allow_stale and not local_has_data:
-                LOG.error("QNB_DB_ALLOW_STALE=1 ignored: local PostgreSQL holds no copy of the app data, so starting "
+                LOG.error("QNB_DB_ALLOW_STALE=1 ignored: the local app database holds no copy of the app data, so starting "
                           "there would serve an empty service and later overwrite the cloud. Waiting for the cloud.")
             elif local_conn and (cloud is None or lm is None or not lm.superseded or allow_stale):
                 if cloud is not None and lm is not None and lm.superseded:

@@ -40,12 +40,12 @@ if VM_BASE < 1 or VM_LIMIT < 1 or VM_BASE + VM_LIMIT > 2147483648:
 if memdb.enabled():
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("qnb").setLevel(logging.INFO)
-    memdb.bootstrap()  # pick RDS or local PostgreSQL and load the in-memory database
+    memdb.bootstrap()  # pick RDS or the local databases and load the in-memory database
 store.initialize()
 channels.initialize()
 planner.initialize()
 if memdb.enabled():
-    memdb.start()  # capture every change and write it behind to PostgreSQL
+    memdb.start()  # capture every change and write it behind to the app database (PostgreSQL or MySQL)
 collab.staging.recover_orphaned_staging()
 
 
