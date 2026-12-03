@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS chat_files (
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (owner_id, id)
 );
+CREATE INDEX IF NOT EXISTS chat_files_incomplete ON chat_files (owner_id, complete, created_at);
 """
 
 # Only these types are ever served inline; everything else downloads as octet-stream.

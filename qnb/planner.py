@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS planner_tasks (
     completed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS planner_tasks_owner ON planner_tasks (owner_id, status, position);
+CREATE INDEX IF NOT EXISTS planner_tasks_project ON planner_tasks (owner_id, project_id);
 CREATE TABLE IF NOT EXISTS planner_events (
     id TEXT PRIMARY KEY,
     owner_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS planner_events (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS planner_events_owner ON planner_events (owner_id, start);
+CREATE INDEX IF NOT EXISTS planner_events_project ON planner_events (owner_id, project_id);
 """
 
 TASK_STATUSES = ("todo", "doing", "review", "done")

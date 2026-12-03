@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from qnb import appdb, dbbackend, memdb
+from qnb import appdb, dbbackend, memdb, store
 
 MY = os.environ.get("QNB_TEST_MYSQL_URL", "").strip()
 MY_CATDB = os.environ.get("QNB_TEST_CATDB_URL", "").strip()  # a MySQL user that may create qnb_* databases
@@ -65,6 +65,34 @@ class CaptureTests(unittest.TestCase):
             rows = [tuple(r) for r in db.execute(f"SELECT tbl, rid FROM {memdb.CHANGES} ORDER BY seq")]
             self.assertEqual(rows, [("t", 1)] * 4)  # insert, update (old + new), delete; nothing from the rollback
             self.assertNotIn(memdb.CHANGES, memdb._user_tables(db))
+
+    def test_sync_graph_projects_and_prunes_consumed_theorems(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sync.sqlite3"
+            with patch.dict(os.environ, {"QNB_DATABASE": str(db_path)}):
+                store.initialize()
+                with store.database() as db:
+                    db.execute("INSERT INTO accounts (id, email, password, vm_id) VALUES (1, 'a@example.com', 'x', 100)")
+                    db.execute(
+                        "INSERT INTO theorems (account_id, node_id, name, content_hash, source, path, dependencies) "
+                        "VALUES (1, 'n1', 'T1', 'h1', 'theorem T1 : True := trivial', 'a.lean', '[]')"
+                    )
+                    db.execute(
+                        "INSERT INTO theorems (account_id, node_id, name, content_hash, source, path, dependencies) "
+                        "VALUES (1, 'n2', 'T2', 'h2', 'theorem T2 : True := trivial', 'a.lean', '[]')"
+                    )
+                projected = []
+                with closing(memory(db_path)) as db, patch.object(
+                    store, "project", side_effect=lambda owner, items: projected.append((owner, [i["id"] for i in items]))
+                ):
+                    self.assertTrue(memdb.sync_graph(db, limit=1))
+                    self.assertTrue(memdb.sync_graph(db, limit=1))
+                    self.assertFalse(memdb.sync_graph(db, limit=1))
+                    offset = db.execute("SELECT sequence FROM proof_sync_offsets WHERE consumer = 'neo4j'").fetchone()[0]
+                    remaining = db.execute("SELECT count(*) FROM proof_sync_queue WHERE table_name = 'theorems'").fetchone()[0]
+                self.assertEqual(projected, [(1, ["n1"]), (1, ["n2"])])
+                self.assertGreaterEqual(offset, 2)
+                self.assertEqual(remaining, 0)
 
 
 class BackendChoiceTests(unittest.TestCase):

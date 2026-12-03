@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires INTEGER NOT NULL,
     workspace_owner_id INTEGER REFERENCES accounts(id)
 );
+CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires);
 CREATE TABLE IF NOT EXISTS workspace_invites (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -64,6 +66,7 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
     challenge TEXT NOT NULL,
     expires INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS auth_challenges_expires ON auth_challenges (expires);
 CREATE TABLE IF NOT EXISTS qr_login_sessions (
     code TEXT PRIMARY KEY,
     poll_secret TEXT NOT NULL,
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS qr_login_sessions (
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'consumed')),
     expires INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS qr_login_sessions_expires ON qr_login_sessions (expires);
 CREATE TABLE IF NOT EXISTS workspace_axioms (
     account_id INTEGER NOT NULL REFERENCES accounts(id),
     node_id TEXT NOT NULL,

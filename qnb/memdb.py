@@ -220,10 +220,12 @@ def sync_graph(mem, limit=100):
                                         "path": r["path"], "dependencies": json.loads(r["dependencies"])})
     for owner, items in owners.items():
         store.project(owner, items)
+    last_seq = rows[-1]["sequence"]
     with mem:
         mem.execute("""INSERT INTO proof_sync_offsets VALUES ('neo4j', ?)
                        ON CONFLICT (consumer) DO UPDATE SET sequence = max(sequence, excluded.sequence)""",
-                    (rows[-1]["sequence"],))
+                    (last_seq,))
+        mem.execute("DELETE FROM proof_sync_queue WHERE table_name = 'theorems' AND sequence <= ?", (last_seq,))
     return len(rows) == limit
 
 
