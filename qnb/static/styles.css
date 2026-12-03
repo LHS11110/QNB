@@ -2184,20 +2184,25 @@ body[data-view="ide"] label:has(> input[type="checkbox"]:not(.native-check)) { d
 body[data-view="ide"] label:has(> input[type="checkbox"]:checked:not(.native-check)) { color: var(--text); }
 
 /* Weather settings switches render as pill toggles across Home, Auth, and IDE. */
-.weather-switch input[type="checkbox"]:not(.native-check) {
+.weather-switch > input[type="checkbox"] {
   -webkit-appearance: none; appearance: none;
   flex-shrink: 0; display: inline-grid; place-content: center;
-  width: 2.1rem !important; height: 1.2rem !important; border-radius: 999px; border: 0;
+  box-sizing: border-box; width: 2.1rem; height: 1.2rem; margin: 0; padding: 0; border-radius: 999px; border: 0;
   background: color-mix(in srgb, var(--text) 22%, transparent); position: relative; cursor: pointer;
 }
-.weather-switch input[type="checkbox"]:not(.native-check)::before {
+.weather-switch > input[type="checkbox"]::before {
   content: ""; position: absolute; top: .15rem; left: .15rem; width: .9rem; height: .9rem; border-radius: 50%;
   background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: translate .18s ease;
 }
-.weather-switch input[type="checkbox"]:not(.native-check):checked {
+.weather-switch > input[type="checkbox"]:checked {
   background-image: linear-gradient(135deg, var(--accent), var(--wx-stripe, var(--accent))); background-size: 100%;
 }
-.weather-switch input[type="checkbox"]:not(.native-check):checked::before { translate: .9rem 0; }
+.weather-switch > input[type="checkbox"]:checked::before { translate: .9rem 0; }
+
+.weather-switch > input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .weather-switch > input::before { transition: none; }
+}
 
 /* ===================== Terminal grid (rows × columns) with drag & drop ===================== */
 .terminal-layout { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: .45rem; background: #1f1e1b; }
