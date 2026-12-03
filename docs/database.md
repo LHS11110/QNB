@@ -4,7 +4,7 @@ QNB의 앱 데이터는 PostgreSQL 또는 MySQL에 저장합니다. 지금 운�
 
 - 앱 데이터: 계정, 세션, 채팅, 일정, 정리, 공동 편집 등.
 - 범주형 DB(`.cat` 파일이 만드는 계정별 테이블)도 같은 쪽에 둡니다. `QNB_PERSISTENCE=mysql`이면 둘 다 MySQL, 아니면 둘 다 PostgreSQL입니다. MySQL 구현은 `qnb/catdb_mysql.py`, PostgreSQL 구현은 `qnb/catdb_store.py`입니다.
-- **RDS MySQL 준비 상태:** Aurora MySQL `qed-notebook`(MySQL 8.0.42)에 데이터베이스 `qnb`와 사용자 `qnb`, `qnb_catalog`를 만들었습니다. 앱 테이블도 빈 상태로 만들어 두었습니다. 연결 URL은 서버의 `.env`에 있고, `QNB_PERSISTENCE=mysql` 한 줄만 켜면 전환됩니다.
+- **RDS MySQL 준비 상태:** Aurora MySQL `qed-notebook`(MySQL 8.0.42)에 데이터베이스 `qnb`와 사용자 `qnb`, `qnb_catalog`를 만들었습니다. 2026-12-03 13:49(UTC)에 운영 서비스를 이 클러스터로 전환했습니다(`.env`의 `QNB_PERSISTENCE=mysql`). 이때 RDS PostgreSQL의 앱 데이터(시작 시 정리 후 266행)와 범주형 인스턴스 5개(계정 2개)가 자동으로 옮겨졌습니다. RDS PostgreSQL은 되돌릴 때를 위해 그대로 두었습니다.
 
 ## 저장 구조
 
