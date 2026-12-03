@@ -194,6 +194,74 @@ class CollabStagingAndMcpTests(unittest.TestCase):
             # Check Bob's queue still clean / events consistent
             self.assertIsNotNone(q_b)
 
+    def test_each_session_keeps_its_own_cursor_with_column(self):
+        fs = FakeVMFilesystem({"/a.py": "x = 1\ny = 2\n"})
+        drain = lambda q: [q.get_nowait() for _ in range(q.qsize())]
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)
+            q_b, _ = collab.staging.register_client(1, "ws-b", self.bob)
+            collab.staging.open_file(self.workspace, "/a.py", "ws-a", self.alice)
+            collab.staging.open_file(self.workspace, "/a.py", "ws-b", self.bob)
+            drain(q_a), drain(q_b)
+            collab.staging.update_cursor(1, "/a.py", "ws-a", self.alice, 2, 3)
+            collab.staging.update_cursor(1, "/a.py", "ws-b", self.bob, 1, 0)
+            # each session hears only the other one's move, never its own
+            self.assertEqual(len([ev for ev in drain(q_a) if ev["type"] == "stage_presence"]), 1)
+            last_b = [ev for ev in drain(q_b) if ev["type"] == "stage_presence"]
+            self.assertEqual(len(last_b), 1)
+            self.assertEqual({c["sessionId"]: c["cursorCol"] for c in last_b[0]["collaborators"]}, {"ws-a": 3, "ws-b": None})
+            cursors = {c["sessionId"]: (c["accountId"], c["cursorLine"], c["cursorCol"])
+                       for c in collab.staging._room(1).files["/a.py"].collaborators()}
+            self.assertEqual(cursors, {"ws-a": (1, 2, 3), "ws-b": (2, 1, 0)})
+            # unchanged position: no broadcast; invalid input: ignored
+            collab.staging.update_cursor(1, "/a.py", "ws-a", self.alice, 2, 3)
+            collab.staging.update_cursor(1, "/a.py", "ws-a", self.alice, 0, 1)
+            collab.staging.update_cursor(1, "/a.py", "ws-a", self.alice, 2, -1)
+            collab.staging.update_cursor(1, "/a.py", "ws-a", self.alice, True, 1)
+            self.assertEqual(drain(q_b), [])
+            # a session that has not opened the file gets no cursor there
+            collab.staging.register_client(1, "ws-c", self.bob)
+            collab.staging.update_cursor(1, "/a.py", "ws-c", self.bob, 1, 1)
+            self.assertNotIn("ws-c", {c["sessionId"] for c in collab.staging._room(1).files["/a.py"].collaborators()})
+
+    def test_pointer_relay_validates_and_respects_subscriptions(self):
+        drain = lambda q: [q.get_nowait() for _ in range(q.qsize())]
+        q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)
+        q_b, _ = collab.staging.register_client(1, "ws-b", self.bob)
+        q_c, _ = collab.staging.register_client(1, "ws-c", self.bob)
+        drain(q_a), drain(q_b), drain(q_c)
+
+        self.assertTrue(collab.staging.relay_pointer(1, "ws-a", self.alice, {
+            "vx": 0.25, "vy": 1.7, "path": "/a.py", "line": 3, "col": 4, "ox": 2.25, "oy": -9999, "extra": "x"}))
+        event = drain(q_b)[0]
+        self.assertEqual(event, {"type": "pointer", "sessionId": "ws-a", "accountId": 1, "nickname": "alice",
+                                 "handle": "", "vx": 0.25, "vy": 1.0, "path": "/a.py", "line": 3, "col": 4,
+                                 "ox": 2.2, "oy": -4000.0})
+        self.assertEqual(drain(q_a), [])  # never echoed to the sender
+
+        # bad coordinates are dropped; a bad anchor keeps only the window position
+        self.assertFalse(collab.staging.relay_pointer(1, "ws-a", self.alice, {"vx": "1", "vy": 0}))
+        self.assertFalse(collab.staging.relay_pointer(1, "ws-a", self.alice, {"vx": float("nan"), "vy": 0}))
+        collab.staging.relay_pointer(1, "ws-a", self.alice, {"vx": 0, "vy": 0, "path": "../etc", "line": 1, "col": 1})
+        collab.staging.relay_pointer(1, "ws-a", self.alice, {"vx": 0, "vy": 0, "path": "/a.py", "line": 1})
+        self.assertEqual([set(ev) - {"type", "sessionId", "accountId", "nickname", "handle"} for ev in drain(q_b)],
+                         [{"vx", "vy"}, {"vx", "vy"}])
+
+        # a client that turned pointers off gets none; hiding is relayed as its own event
+        collab.staging.set_pointer_subscription(1, "ws-c", False)
+        drain(q_c)
+        collab.staging.relay_pointer(1, "ws-a", self.alice, {"hidden": True})
+        self.assertEqual(drain(q_c), [])
+        self.assertTrue(drain(q_b)[0]["hidden"])
+
+        # pointers never push document events out of a slow client's queue
+        for i in range(400):
+            collab.staging.relay_pointer(1, "ws-a", self.alice, {"vx": 0.5, "vy": 0.5})
+        self.assertEqual(q_b.qsize(), collab.POINTER_QUEUE_LIMIT)
+        collab.staging.register_client(1, "ws-d", self.alice)
+        self.assertEqual(q_b.qsize(), collab.POINTER_QUEUE_LIMIT + 1)
+        self.assertEqual(drain(q_b)[-1]["type"], "workspace_clients")
+
     def test_connected_clients_hear_joins_and_leaves(self):
         def drain(q):
             events = []

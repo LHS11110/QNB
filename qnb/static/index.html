@@ -28,6 +28,7 @@
   <script src="/static/vmmetrics.js" defer></script>
   <script src="/static/fileicons.js" defer></script>
   <script src="/static/agentlink.js" defer></script>
+  <script src="/static/presence.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/terminal.js" defer></script>
   <script src="/static/ide-extras.js" defer></script>
@@ -1981,6 +1982,12 @@
         <button id="profile-save" class="primary" type="submit">저장</button>
       </form>
       <p id="profile-status" class="ws-meta" role="status"></p>
+    </section>
+
+    <section class="ws-section">
+      <h3>협업 표시</h3>
+      <label class="presence-setting"><input id="pref-remote-pointers" type="checkbox" checked> 다른 사용자의 마우스 커서 보기</label>
+      <p class="ws-meta">마우스 위치는 서버를 거쳐 같은 워크스페이스에 접속한 사용자에게 실시간으로 전달되고 저장되지 않습니다. 끄면 이 브라우저는 다른 사용자의 마우스 커서를 받지 않습니다. 파일 편집 커서는 항상 사용자별 색상과 닉네임으로 표시됩니다.</p>
     </section>
 
     <section class="ws-section">

@@ -297,6 +297,85 @@ function renderActiveCollabBanner(tab) {
   meta.replaceChildren(...spans);
 }
 
+/* ---- live presence: collaborators' carets in the editor and shared mouse pointers ---- */
+function collabSendRaw(payload) {
+  if (collabSocket?.readyState !== WebSocket.OPEN) return false;
+  try {
+    collabSocket.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collaboratorName(c) {
+  return (c.kind === "mcp" ? "[MCP] " : "") + (c.nickname || c.handle || c.email?.split("@")[0] || "사용자");
+}
+
+/* Everyone else's caret in this file, always shown: one per session, in that person's colour. */
+function remoteCursorList(path) {
+  const list = [];
+  for (const c of tabs.get(path)?.collaborators || []) {
+    if (!c || c.sessionId === collabSelfSessionId || !Number.isInteger(c.cursorLine)) continue;
+    list.push({
+      line: c.cursorLine,
+      col: Number.isInteger(c.cursorCol) ? c.cursorCol : 0,
+      name: collaboratorName(c),
+      title: c.handle || collaboratorName(c),
+      color: window.QNBPresence?.colorFor(c.accountId ?? c.sessionId) || "#1C6ED6",
+    });
+  }
+  return list;
+}
+
+function fileEditors(path) {
+  return [...editors.values()].filter((ed) => ed.historyKey === path && ed.view.dom.isConnected);
+}
+
+function syncRemoteCursors(path) {
+  if (typeof path !== "string") return;
+  const list = remoteCursorList(path);
+  const key = JSON.stringify(list);
+  for (const ed of editors.values()) {
+    if (ed.historyKey !== path || !ed.setRemoteCursors || ed.remoteCursorKey === key) continue;
+    ed.remoteCursorKey = key;
+    ed.setRemoteCursors(list);
+  }
+}
+
+/* Text position under the local mouse, so others see it over the same code. */
+function pointerAnchorAt(x, y, target) {
+  const dom = target?.closest?.(".cm-editor");
+  if (!dom) return null;
+  const ed = [...editors.values()].find((item) => item.view.dom === dom);
+  if (!ed || typeof ed.historyKey !== "string") return null;
+  const at = ed.lineColAtCoords(x, y);
+  const box = at && ed.coordsAtLineCol(at.line, at.col);
+  if (!box) return null;
+  return { path: ed.historyKey, line: at.line, col: at.col, ox: x - box.left, oy: y - box.top };
+}
+
+/* Where a received pointer anchored to code lies on this screen, if that code is in view here. */
+function resolvePointerAnchor(msg) {
+  for (const ed of fileEditors(msg.path)) {
+    const box = ed.coordsAtLineCol(msg.line, msg.col);
+    if (!box) continue;
+    const x = box.left + (msg.ox || 0);
+    const y = box.top + (msg.oy || 0);
+    const view = ed.view.scrollDOM.getBoundingClientRect();
+    if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) return { x, y };
+  }
+  return null;
+}
+
+window.QNBPresence?.attach({
+  send: collabSendRaw,
+  hasPeers: () => workspaceClients.some((c) => c.sessionId && c.sessionId !== collabSelfSessionId),
+  selfSession: () => collabSelfSessionId,
+  anchorAt: pointerAnchorAt,
+  resolveAnchor: resolvePointerAnchor,
+});
+
 function applyRemoteStagePatch(msg) {
   const path = msg.path;
   stagedFilesState.set(path, {
@@ -350,10 +429,15 @@ function applyRemoteStagePatch(msg) {
     $("editor-mode").textContent = tab.dirty ? "미저장 (스테이징)" : "저장됨";
     renderActiveCollabBanner(tab);
   }
+  syncRemoteCursors(path);
 }
 
 function handleCollabEvent(msg) {
   if (!msg || typeof msg !== "object") return;
+  if (msg.type === "pointer") {
+    window.QNBPresence?.receive(msg);
+    return;
+  }
   if (msg.replyTo) {
     const entry = collabPending.get(msg.replyTo);
     if (entry) {
@@ -385,12 +469,15 @@ function handleCollabEvent(msg) {
     renderEntries();
     renderTabs();
     renderActiveCollabBanner(activeTab());
+    window.QNBPresence?.prune(workspaceClients.map((c) => c.sessionId));
+    for (const path of tabs.keys()) syncRemoteCursors(path);
     return;
   }
 
   if (msg.type === "workspace_clients") {
     workspaceClients = msg.collaborators || [];
     updatePresenceHeader();
+    window.QNBPresence?.prune(workspaceClients.map((c) => c.sessionId));
     return;
   }
 
@@ -409,6 +496,7 @@ function handleCollabEvent(msg) {
     if (tab) {
       tab.collaborators = msg.collaborators || [];
       if (activeTab() === tab && !graphVisible) renderActiveCollabBanner(tab);
+      syncRemoteCursors(msg.path);
     }
     return;
   }
@@ -515,6 +603,7 @@ function connectCollab() {
       collabSocket = socket;
       collabConnectPromise = null;
       updatePresenceHeader();
+      window.QNBPresence?.connected();
       // the encrypted agent link (events, editor context, screen capture) lives beside the collab socket
       window.QNBAgentLink?.start({ onReady: () => publishEditorContext(true) });
       resolve(socket);
@@ -533,6 +622,7 @@ function connectCollab() {
       if (collabSocket === socket) collabSocket = null;
       collabConnectPromise = null;
       setCollabStatusUI(false, "동기화 재연결 중…");
+      window.QNBPresence?.disconnected();
       for (const [, p] of collabPending) p.reject(new Error("실시간 협업 연결이 끊겼습니다."));
       collabPending.clear();
       if (ideInitialized && !standaloneProofPage && currentSession.email && !collabReconnectTimer) {
@@ -577,6 +667,7 @@ function disconnectCollab() {
   }
   stagedFilesState.clear();
   workspaceClients = [];
+  window.QNBPresence?.disconnected();
   window.QNBAgentLink?.stop();
   window.QNBChannels?.disconnect();
   window.QNBPlanner?.reset();
@@ -2056,6 +2147,7 @@ function mountEditor(key, host, options) {
     if (filePath) applyVerificationMarks(filePath, editor);
   }
   if (editor.view.dom.parentNode !== host) host.replaceChildren(editor.view.dom);
+  if (filePath) syncRemoteCursors(filePath);
   if (!historyEditor || !historyEditor.view.dom.isConnected) {
     historyEditor = editor;
     updateUndoButtons();
@@ -2334,7 +2426,7 @@ function renderPlainFile(tab, minimalDiff = false) {
       else if (["python", "cpp", "java", "rust"].includes(language)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, col, isUserClick);
       else if (language === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
       document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col, isUserClick } }));
-      collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
+      collabRequest("cursor", { path: tab.path, cursorLine: line, cursorCol: col }).catch(() => {});
     },
   });
 }
@@ -3046,7 +3138,7 @@ function renderMultiColumns(minimalDiff = false) {
           else if (["python", "cpp", "java", "rust"].includes(lang)) window.QNBVisualizer?.syncCodeCursor(tab.path, null, line, chCol, isUserClick);
           else if (lang === "plot") window.QNBVisualizer?.syncPlotCursor(tab.path, line);
           document.dispatchEvent(new CustomEvent("qnb:cursor-line", { detail: { path: tab.path, line, col: chCol, isUserClick } }));
-          collabRequest("cursor", { path: tab.path, cursorLine: line }).catch(() => {});
+          collabRequest("cursor", { path: tab.path, cursorLine: line, cursorCol: chCol }).catch(() => {});
         },
       });
       renderMultiColOutput(ui, tab);

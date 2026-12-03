@@ -1064,6 +1064,10 @@ def collab_socket(ws):
         vm_connections.release()
 
 
+POINTER_RATE = 30.0  # mouse updates per second relayed from one connection
+POINTER_BURST = 10.0
+
+
 def serve_collab_connection(ws):
     import queue as _queue
 
@@ -1077,6 +1081,8 @@ def serve_collab_connection(ws):
     actor = collab.actor_from_account(account, kind="browser")
     out_queue, snapshot = collab.staging.register_client(owner_id, session_id, actor)
     check_at = time.monotonic() + 10.0
+    # mouse positions: a token bucket of POINTER_BURST, refilled at POINTER_RATE per second
+    pointer_tokens, pointer_at = POINTER_BURST, time.monotonic()
 
     try:
         ws.send(json.dumps(snapshot | {"selfSessionId": session_id}, ensure_ascii=False))
@@ -1130,7 +1136,19 @@ def serve_collab_connection(ws):
                 elif msg_type == "stage_close":
                     res = collab.staging.close_file(workspace, data.get("path"), session_id, actor)
                 elif msg_type == "cursor":
-                    collab.staging.update_cursor(owner_id, data.get("path"), session_id, actor, data.get("cursorLine"))
+                    collab.staging.update_cursor(owner_id, data.get("path"), session_id, actor,
+                                                 data.get("cursorLine"), data.get("cursorCol"))
+                    res = None
+                elif msg_type == "pointer":
+                    now = time.monotonic()
+                    pointer_tokens = min(POINTER_BURST, pointer_tokens + (now - pointer_at) * POINTER_RATE)
+                    pointer_at = now
+                    if pointer_tokens >= 1:
+                        pointer_tokens -= 1
+                        collab.staging.relay_pointer(owner_id, session_id, actor, data)
+                    res = None
+                elif msg_type == "pointer_subscribe":
+                    collab.staging.set_pointer_subscription(owner_id, session_id, data.get("enabled") is not False)
                     res = None
                 elif msg_type == "fs_mutate":
                     res = collab.staging.mutate_fs(

@@ -392,6 +392,63 @@ const verifiedField = StateField.define({
   provide: (field) => EditorView.decorations.from(field),
 });
 
+/* Other people's carets in the same file: a coloured bar with the nickname below and to its right.
+ * Positions come as line/column (what every client agrees on); local edits map them until the next
+ * update, and setRemoteCursors re-resolves them after a remote change. */
+class RemoteCursorWidget extends WidgetType {
+  constructor(name, color, title) {
+    super();
+    this.name = name;
+    this.color = color;
+    this.title = title;
+  }
+
+  eq(other) {
+    return other.name === this.name && other.color === this.color && other.title === this.title;
+  }
+
+  toDOM() {
+    const caret = document.createElement("span");
+    caret.className = "cm-remote-cursor";
+    caret.style.setProperty("--rc-color", this.color);
+    caret.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "cm-remote-cursor-label";
+    label.textContent = this.name;
+    label.title = this.title;
+    caret.append(label);
+    return caret;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+const setRemoteCursors = StateEffect.define();
+const remoteCursorField = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    let next = value.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (!effect.is(setRemoteCursors)) continue;
+      const doc = tr.state.doc;
+      const ranges = [];
+      for (const cursor of effect.value || []) {
+        if (!Number.isInteger(cursor.line) || cursor.line < 1) continue;
+        const line = doc.line(Math.min(cursor.line, doc.lines));
+        const col = Number.isInteger(cursor.col) && cursor.col > 0 ? cursor.col : 0;
+        const at = cursor.line > doc.lines ? line.to : Math.min(line.from + col, line.to);
+        const widget = new RemoteCursorWidget(cursor.name, cursor.color, cursor.title || cursor.name);
+        ranges.push(Decoration.widget({ widget, side: 1 }).range(at));
+      }
+      next = Decoration.set(ranges, true);
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 function computeMinimalPatch(prev, next) {
   let start = 0;
   const minLen = Math.min(prev.length, next.length);
@@ -422,6 +479,7 @@ export class CodeEditor {
       this.themeConfig.of(options.theme === "dark" ? darkTheme : lightTheme),
       execLineField,
       verifiedField,
+      remoteCursorField,
       Prec.high(keymap.of([{ key: "Shift-Enter", run: () => Boolean(this.options.onRun?.()) }, indentWithTab])),
       this.config.of(this.extensions(options)),
       EditorView.updateListener.of((update) => {
@@ -478,6 +536,28 @@ export class CodeEditor {
   /* Lines that a Lean proof verifies: [{ line, label, title }]. */
   setVerifiedMarks(marks) {
     this.view.dispatch({ effects: setVerifiedMarks.of(marks || []) });
+  }
+
+  /* [{ line (1-based), col (0-based), name, color, title }] — replaces the previous set. */
+  setRemoteCursors(cursors) {
+    this.remoteCursors = cursors || [];
+    this.view.dispatch({ effects: setRemoteCursors.of(this.remoteCursors) });
+  }
+
+  /* Viewport point for a line/column, or null when that line is not laid out. */
+  coordsAtLineCol(line, col) {
+    const doc = this.view.state.doc;
+    if (!Number.isInteger(line) || line < 1 || line > doc.lines) return null;
+    const info = doc.line(line);
+    return this.view.coordsAtPos(Math.min(info.from + Math.max(0, col | 0), info.to));
+  }
+
+  /* Line/column under a viewport point, or null outside the text. */
+  lineColAtCoords(x, y) {
+    const at = this.view.posAtCoords({ x, y });
+    if (at == null) return null;
+    const line = this.view.state.doc.lineAt(at);
+    return { line: line.number, col: at - line.from };
   }
 
   /* What the user sees: cursor, current line, selections and the code scrolled into view. */
@@ -599,6 +679,8 @@ export class CodeEditor {
       } finally {
         this.replacing = false;
       }
+      // the line/column a collaborator reported refers to the new text, not the mapped old one
+      if (this.remoteCursors?.length) this.view.dispatch({ effects: setRemoteCursors.of(this.remoteCursors) });
     }
   }
 }

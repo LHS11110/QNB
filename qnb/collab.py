@@ -114,18 +114,21 @@ class StagedFile:
     dirty: bool = False
     chunked: bool = False
     active_sessions: dict = field(default_factory=dict)  # session_id -> actor dict
-    cursors: dict = field(default_factory=dict)  # session_id -> int line
+    cursors: dict = field(default_factory=dict)  # session_id -> {"line": int, "col": int | None}
 
     def collaborators(self):
         seen = {}
         for sid, actor in self.active_sessions.items():
+            cursor = self.cursors.get(sid) or {}
             seen[sid] = {
                 "sessionId": sid,
+                "accountId": actor.get("accountId"),
                 "email": actor.get("email", ""),
                 "nickname": actor.get("nickname", ""),
                 "handle": actor.get("handle", actor.get("nickname", "")),
                 "kind": actor.get("kind", "browser"),
-                "cursorLine": self.cursors.get(sid),
+                "cursorLine": cursor.get("line"),
+                "cursorCol": cursor.get("col"),
             }
         return list(seen.values())
 
@@ -155,6 +158,57 @@ def _actor_payload(account, *, kind="browser"):
         "handle": f"{nick}#{tag}" if tag else nick,
         "kind": kind,
     }
+
+
+MAX_CURSOR_LINE = 10_000_000
+MAX_CURSOR_COL = 1_000_000
+POINTER_QUEUE_LIMIT = 128  # of a client's 256 queue slots; the rest stay free for document events
+POINTER_OFFSET_LIMIT = 4000.0
+
+
+def valid_cursor(line, col):
+    if type(line) is not int or not 1 <= line <= MAX_CURSOR_LINE:
+        return False
+    return col is None or (type(col) is int and 0 <= col <= MAX_CURSOR_COL)
+
+
+def _fraction(value):
+    if type(value) not in (int, float) or value != value:
+        return None
+    return round(min(1.0, max(0.0, float(value))), 4)
+
+
+def _offset(value):
+    if type(value) not in (int, float) or value != value:
+        return 0.0
+    return round(min(POINTER_OFFSET_LIMIT, max(-POINTER_OFFSET_LIMIT, float(value))), 1)
+
+
+def pointer_event(session_id, actor, data):
+    """Validated pointer broadcast: a window fraction, plus a text anchor when over a file editor."""
+    base = {
+        "type": "pointer",
+        "sessionId": session_id,
+        "accountId": actor.get("accountId"),
+        "nickname": actor.get("nickname", ""),
+        "handle": actor.get("handle", ""),
+    }
+    if data.get("hidden") is True:
+        return base | {"hidden": True}
+    vx, vy = _fraction(data.get("vx")), _fraction(data.get("vy"))
+    if vx is None or vy is None:
+        return None
+    event = base | {"vx": vx, "vy": vy}
+    path = data.get("path")
+    if path is not None:
+        try:
+            path = runtime.path(path)
+        except RequestError:
+            return event
+        if valid_cursor(data.get("line"), data.get("col")) and data.get("col") is not None:
+            event |= {"path": path, "line": data["line"], "col": data["col"],
+                      "ox": _offset(data.get("ox")), "oy": _offset(data.get("oy"))}
+    return event
 
 
 def actor_from_account(account, *, kind="browser"):
@@ -327,6 +381,31 @@ class StagingManager:
             ],
         }
 
+    def set_pointer_subscription(self, owner_id, session_id, enabled):
+        room = self._room(owner_id)
+        with room.lock:
+            info = room.clients.get(session_id)
+            if info is not None:
+                info["pointers"] = bool(enabled)
+
+    def relay_pointer(self, owner_id, session_id, actor, data):
+        """Forward a mouse position to the workspace's other subscribed clients. Never stored, and
+        dropped instead of queued when a client is behind, so it cannot push out document events."""
+        event = pointer_event(session_id, actor, data)
+        if event is None:
+            return False
+        room = self._room(owner_id)
+        with room.lock:
+            targets = [info["queue"] for sid, info in room.clients.items()
+                       if sid != session_id and info.get("pointers", True)]
+        for q in targets:
+            if q.qsize() < POINTER_QUEUE_LIMIT:
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    pass
+        return True
+
     def _broadcast(self, owner_id, event, *, exclude_session=None):
         room = self._room(owner_id)
         with room.lock:
@@ -483,8 +562,8 @@ class StagingManager:
             entry.automerge_b64 = merged["docBase64"]
             entry.heads = merged.get("heads", [])
             entry.dirty = entry.staged_text != entry.disk_text
-            if session_id and session_id in entry.active_sessions and isinstance(cursor_line, int):
-                entry.cursors[session_id] = cursor_line
+            if session_id and session_id in entry.active_sessions and valid_cursor(cursor_line, None):
+                entry.cursors[session_id] = {"line": cursor_line, "col": None}
             self._persist_stage(entry)
 
             patch_event = {
@@ -527,15 +606,19 @@ class StagingManager:
             self._broadcast(owner_id, unstage_event)
         return result
 
-    def update_cursor(self, owner_id, path, session_id, actor, cursor_line):
+    def update_cursor(self, owner_id, path, session_id, actor, cursor_line, cursor_col=None):
         file_path = runtime.path(path)
         room = self._room(owner_id)
+        if not valid_cursor(cursor_line, cursor_col):
+            return
         with room.lock:
             entry = room.files.get(file_path)
             if not entry or session_id not in entry.active_sessions:
                 return
-            if isinstance(cursor_line, int) and cursor_line >= 1:
-                entry.cursors[session_id] = cursor_line
+            cursor = {"line": cursor_line, "col": cursor_col}
+            if entry.cursors.get(session_id) == cursor:
+                return
+            entry.cursors[session_id] = cursor
             ev = {
                 "type": "stage_presence",
                 "path": file_path,
