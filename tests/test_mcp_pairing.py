@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -87,6 +88,61 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(none.returncode, 1)
             self.assertIn("찾지 못했습니다", none.stdout)
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["bin"])
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("python3"), "needs sh and python3")
+    def test_codex_gets_static_authorization_header(self):
+        """Codex must not depend on an environment variable that agents started elsewhere lack."""
+        script = mcp_pairing.install_script("https://qnb.example")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bin_dir = home / "bin"
+            bin_dir.mkdir()
+            for tool in ("sed", "grep", "tr", "cut", "hostname", "chmod", "python3"):
+                if shutil.which(tool):
+                    os.symlink(shutil.which(tool), bin_dir / tool)
+            (bin_dir / "curl").write_text(
+                '#!/bin/sh\nprintf \'{"token": "qnb_mcp_TESTtoken_123", "label": "x"}\'\n')
+            # Minimal stand-in for `codex mcp add/get/remove` working on $CODEX_HOME/config.toml.
+            (bin_dir / "codex").write_text("#!" + sys.executable + """
+import os, sys
+path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "config.toml")
+args = sys.argv[1:]
+text = open(path).read() if os.path.exists(path) else ""
+if args[:2] == ["mcp", "add"]:
+    assert "--bearer-token-env-var" not in args
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(text + "\\n[mcp_servers.%s]\\nurl = \\"%s\\"\\n" % (args[2], args[args.index("--url") + 1]))
+elif args[:2] == ["mcp", "remove"]:
+    keep, out = True, []
+    for line in text.splitlines(True):
+        if line.startswith("["):
+            keep = line.split("]")[0] not in ("[mcp_servers." + args[2], "[mcp_servers." + args[2] + ".http_headers")
+        if keep:
+            out.append(line)
+    open(path, "w").write("".join(out))
+elif args[:2] == ["mcp", "get"]:
+    if "[mcp_servers.%s.http_headers]" % args[2] in text and 'Authorization = "Bearer ' in text:
+        print("  http_headers: Authorization=*****")
+""")
+            for shim in ("curl", "codex"):
+                (bin_dir / shim).chmod(0o755)
+            config = home / ".codex" / "config.toml"
+            config.parent.mkdir()
+            config.write_text('model = "x"\n')
+            env = {"PATH": str(bin_dir), "HOME": tmp, "SHELL": "/bin/bash"}
+            for _ in range(2):  # re-registering replaces the entry instead of duplicating it
+                result = subprocess.run([shutil.which("sh"), "-s", "--", "ABCD-EFGH", "--yes"], input=script,
+                                        text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("등록 완료: Codex", result.stdout)
+            text = config.read_text()
+            self.assertEqual(text.count("[mcp_servers.qnb]"), 1)
+            self.assertEqual(text.count("[mcp_servers.qnb.http_headers]"), 1)
+            self.assertIn('Authorization = "Bearer qnb_mcp_TESTtoken_123"', text)
+            self.assertNotIn("bearer_token_env_var", text)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((home / ".bashrc").exists())
+            self.assertFalse((home / ".config").exists())
 
 
 if __name__ == "__main__":

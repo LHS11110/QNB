@@ -182,26 +182,69 @@ CLI는 브라우저 로그인을 쓸 수 없어서, 계정마다 발급한 **MCP
   curl -fsSL https://qnb.p-e.kr/mcp-install.sh | sh -s -- ABCD-EFGH
   ```
 
-  스크립트는 설치된 Claude Code · Codex CLI · Gemini CLI · VS Code를 찾아 무엇을 할지 보여 주고, 확인을 받은 뒤 코드를 새 토큰으로 바꿔 각 도구의 `mcp add` 명령(VS Code는 `code --add-mcp`)으로 등록합니다. 명령줄에는 코드만 들어가므로 셸 기록에 토큰이 남지 않습니다. Codex는 토큰을 환경변수로 읽기 때문에 토큰을 `~/.config/qnb/mcp-token`(권한 600)에 저장하고, 셸 설정에 `QNB_MCP_TOKEN`을 추가할지 묻습니다. 잘못된 코드는 접속 주소마다 10분에 10번까지만 시도할 수 있습니다.
+  스크립트는 설치된 Claude Code · Codex CLI · Gemini CLI · VS Code를 찾아 무엇을 할지 보여 주고, 확인을 받은 뒤 코드를 새 토큰으로 바꿔 각 도구의 `mcp add` 명령(VS Code는 `code --add-mcp`)으로 등록합니다. 명령줄에는 코드만 들어가므로 셸 기록에 토큰이 남지 않습니다. Codex는 `codex mcp add`로 서버를 추가한 뒤 `~/.codex/config.toml`(`CODEX_HOME`을 쓰면 그 아래)의 해당 서버 항목에 `Authorization` 헤더를 넣고 파일 권한을 600으로 바꿉니다. 그래서 환경변수 없이도 터미널, IDE 확장, 데스크톱 앱 어디서 Codex를 시작하든 토큰이 전달됩니다. 잘못된 코드는 접속 주소마다 10분에 10번까지만 시도할 수 있습니다.
 
 ### Codex
 
+아래 예시는 Codex CLI 0.173.0에서 확인했습니다. 가장 쉬운 방법은 위 [자동 등록](#자동-등록)의 터미널 한 줄 명령입니다. 직접 등록할 때는 둘 중 하나를 고르세요.
+
+**방법 A. 설정 파일에 헤더로 저장 (권장, 자동 등록과 같은 방식)**
+
+`codex mcp add`에는 헤더 옵션이 없으므로 서버를 추가한 뒤 `~/.codex/config.toml`에 `http_headers` 표를 덧붙입니다.
+
 ```bash
-export QNB_MCP_TOKEN="qnb_mcp_…"        # 셸 설정 파일에 넣어 두세요
-codex mcp add qnb --url https://qnb.p-e.kr/mcp --bearer-token-env-var QNB_MCP_TOKEN
-codex mcp list
+codex mcp add qnb --url https://qnb.p-e.kr/mcp
+cat >> ~/.codex/config.toml <<'EOF'
+
+[mcp_servers.qnb.http_headers]
+Authorization = "Bearer qnb_mcp_…"
+EOF
+chmod 600 ~/.codex/config.toml
 ```
 
-`~/.codex/config.toml`에 직접 적어도 됩니다.
+**방법 B. 환경변수로 전달**
+
+토큰 원문이 설정 파일에 남지 않는 대신, Codex를 시작하는 **모든** 환경에 변수가 있어야 합니다. 변수가 없으면 Codex는 오류 없이 토큰 없이 접속하므로 QNB 도구가 보이지 않습니다. IDE 확장이나 데스크톱 앱처럼 `~/.bashrc`를 읽지 않는 곳에서 시작하면 이렇게 되기 쉽습니다.
+
+```bash
+echo 'export QNB_MCP_TOKEN="qnb_mcp_…"' >> ~/.bashrc   # zsh는 ~/.zshrc
+source ~/.bashrc
+codex mcp add qnb --url https://qnb.p-e.kr/mcp --bearer-token-env-var QNB_MCP_TOKEN
+```
+
+**확인**
+
+```bash
+codex mcp list
+# Name  Url                     Bearer Token Env Var  Status   Auth
+# qnb   https://qnb.p-e.kr/mcp  -                     enabled  Bearer token
+codex mcp get qnb      # 방법 A: http_headers: Authorization=*****
+```
+
+**다른 사람이 공유한 워크스페이스에 접속할 때**
+
+같은 헤더 표에 소유자 ID를 추가합니다.
 
 ```toml
-[mcp_servers.qnb]
-url = "https://qnb.p-e.kr/mcp"
-bearer_token_env_var = "QNB_MCP_TOKEN"
-# http_headers = { "X-QNB-Workspace-Owner" = "<소유자 ID>" }
+[mcp_servers.qnb.http_headers]
+Authorization = "Bearer qnb_mcp_…"
+X-QNB-Workspace-Owner = "<소유자 ID>"
 ```
 
-이전 버전의 Codex는 원격 HTTP 서버를 지원하지 않거나, 맨 위에 `experimental_use_rmcp_client = true`가 필요할 수 있습니다.
+**사용 예**
+
+```bash
+codex "qnb_editor_context로 내가 IDE에서 보고 있는 파일과 선택한 코드를 읽고 설명해 줘"
+codex "qnb_list_files로 워크스페이스 루트를 보여 주고, /main.py를 qnb_read_staged_file로 읽어 줘"
+```
+
+**제거**
+
+```bash
+codex mcp remove qnb   # 헤더 표도 함께 지워집니다
+```
+
+이전 버전의 Codex는 원격 HTTP 서버를 지원하지 않거나, 설정 맨 위에 `experimental_use_rmcp_client = true`가 필요할 수 있습니다. 예전 자동 등록 스크립트가 셸 설정에 넣은 `QNB_MCP_TOKEN` 줄과 `~/.config/qnb/mcp-token`은 더 이상 필요 없으니 지워도 됩니다.
 
 ### Claude Code
 
@@ -211,7 +254,7 @@ claude mcp add --transport http qnb https://qnb.p-e.kr/mcp --header "Authorizati
 
 ### 연결 확인과 문제 해결
 
-- `curl https://qnb.p-e.kr/mcp/health`로 서버 상태를 봅니다. 401이 나오면 토큰이 없거나 틀린 것입니다. 에이전트를 실행한 셸에 `QNB_MCP_TOKEN`이 있는지 확인하세요.
+- `curl https://qnb.p-e.kr/mcp/health`로 서버 상태를 봅니다. 401이 나오면 토큰이 없거나 틀린 것입니다. Codex에서 QNB 도구가 보이지 않으면 `codex mcp get qnb`에 `http_headers: Authorization=*****`가 있는지 보고, 방법 B를 쓴다면 Codex를 시작한 환경에 `QNB_MCP_TOKEN`이 있는지 확인하세요.
 - 서버는 `initialize` 응답의 `instructions`로 사용 규칙을 알려 주고, 도구 설명에도 같은 규칙을 넣습니다.
 
 ### 사용자 IDE 따라가기: 이벤트 · 편집기 상태 · 화면 캡처

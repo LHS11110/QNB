@@ -9,7 +9,11 @@ will do, asks for confirmation, trades the code for a new MCP token (single use,
 :data:`CODE_TTL` seconds) and registers the server with each CLI through that CLI's own official
 ``mcp add`` command. The token never appears in the command line the user pastes, so it does not
 end up in shell history, and nothing is written behind any tool's back: each CLI manages its own
-configuration.
+configuration. The one exception is Codex: ``codex mcp add`` can only point at an environment
+variable for the token, and an agent started from an IDE, a desktop app or a fresh shell often does
+not have that variable, in which case Codex silently connects without credentials. So after
+``codex mcp add`` the script adds the documented ``http_headers`` table for that server to Codex's
+``config.toml`` (and ``codex mcp remove`` deletes it again).
 """
 
 import re
@@ -111,7 +115,7 @@ INSTALL_SCRIPT = r"""#!/bin/sh
 # Registers the QNB MCP server (__QNB_ORIGIN__/mcp) with the agent CLIs installed on this machine,
 # using only each CLI's own documented command:
 #   Claude Code : claude mcp add --transport http --scope user ...
-#   Codex CLI   : codex mcp add ... --bearer-token-env-var QNB_MCP_TOKEN
+#   Codex CLI   : codex mcp add <name> --url ..., then [mcp_servers.<name>.http_headers] in config.toml
 #   Gemini CLI  : gemini mcp add --scope user --transport http ...
 #   VS Code     : code --add-mcp '{...}'
 # It lists what it will do and asks before changing anything. The pairing code from the browser is
@@ -141,6 +145,18 @@ case "$NAME" in *[!A-Za-z0-9_-]*|"") fail "서버 이름은 영문, 숫자, -, _
 [ -n "$CODE" ] || fail "등록 코드가 필요합니다. QNB 계정 → MCP → '터미널 한 줄로 등록'에서 명령을 복사하세요."
 has curl || fail "curl이 필요합니다."
 
+CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+
+# `codex mcp add` only knows --bearer-token-env-var, which fails silently whenever Codex is started
+# without that variable. Add the documented static header table for the server instead.
+codex_header() {
+  [ -f "$CODEX_CONFIG" ] && grep -q "^\[mcp_servers\.$1\]" "$CODEX_CONFIG" || return 1
+  grep -q "^\[mcp_servers\.$1\.http_headers\]" "$CODEX_CONFIG" && return 1
+  chmod 600 "$CODEX_CONFIG"
+  printf '\n[mcp_servers.%s.http_headers]\nAuthorization = "Bearer %s"\n' "$1" "$2" >> "$CODEX_CONFIG"
+  codex mcp get "$1" 2>/dev/null | grep -q "http_headers: Authorization=" || return 1
+}
+
 TARGETS=""
 has claude && TARGETS="$TARGETS claude"
 has codex && TARGETS="$TARGETS codex"
@@ -157,7 +173,7 @@ say "QNB MCP 서버 '$NAME' ($ORIGIN/mcp)를 다음 도구에 등록합니다:"
 for t in $TARGETS; do
   case "$t" in
     claude) say "  - Claude Code (사용자 범위, 같은 이름의 기존 등록은 교체)" ;;
-    codex) say "  - Codex CLI (토큰은 환경변수 QNB_MCP_TOKEN으로 전달)" ;;
+    codex) say "  - Codex CLI (토큰은 ${CODEX_CONFIG}의 http_headers에 저장, 파일 권한 600)" ;;
     gemini) say "  - Gemini CLI (사용자 범위)" ;;
     vscode) say "  - VS Code (사용자 MCP 설정)" ;;
   esac
@@ -191,8 +207,12 @@ for t in $TARGETS; do
         OK="$OK Claude-Code"; else FAILED="$FAILED Claude-Code"; fi ;;
     codex)
       codex mcp remove "$NAME" >/dev/null 2>&1 || true
-      if codex mcp add "$NAME" --url "$URL" --bearer-token-env-var QNB_MCP_TOKEN >/dev/null; then
-        OK="$OK Codex"; CODEX=1; else FAILED="$FAILED Codex"; fi ;;
+      if codex mcp add "$NAME" --url "$URL" >/dev/null 2>&1 && codex_header "$NAME" "$TOKEN"; then
+        OK="$OK Codex"
+      else
+        codex mcp remove "$NAME" >/dev/null 2>&1 || true
+        FAILED="$FAILED Codex"
+      fi ;;
     gemini)
       gemini mcp remove "$NAME" >/dev/null 2>&1 || true
       if gemini mcp add --scope user --transport http --header "Authorization: Bearer $TOKEN" "$NAME" "$URL" >/dev/null; then
@@ -202,24 +222,6 @@ for t in $TARGETS; do
         OK="$OK VS-Code"; else FAILED="$FAILED VS-Code"; fi ;;
   esac
 done
-
-if [ "${CODEX:-0}" = 1 ]; then
-  DIR="${XDG_CONFIG_HOME:-$HOME/.config}/qnb"
-  mkdir -p "$DIR" && chmod 700 "$DIR"
-  (umask 077; printf '%s\n' "$TOKEN" > "$DIR/mcp-token")
-  LINE="export QNB_MCP_TOKEN=\"\$(cat \"$DIR/mcp-token\")\""
-  say ""
-  say "Codex는 토큰을 환경변수 QNB_MCP_TOKEN에서 읽습니다. 토큰은 $DIR/mcp-token (권한 600)에 저장했습니다."
-  RC=""
-  case "${SHELL:-}" in */zsh) RC="$HOME/.zshrc" ;; */bash) RC="$HOME/.bashrc" ;; esac
-  if [ -n "$RC" ] && ! grep -qs "qnb/mcp-token" "$RC"; then
-    if [ "$YES" -eq 1 ]; then add=y; elif [ -r /dev/tty ]; then printf '%s에 다음 줄을 추가할까요?\n  %s\n[y/N] ' "$RC" "$LINE"; read -r add </dev/tty || add=""; else add=""; fi
-    case "$add" in y|Y|yes|YES) printf '\n# QNB MCP token for Codex\n%s\n' "$LINE" >> "$RC"; say "추가했습니다. 새 터미널부터 적용됩니다." ;;
-      *) say "셸 설정에 직접 추가하세요: $LINE" ;; esac
-  elif [ -z "$RC" ]; then
-    say "셸 설정에 다음 줄을 추가하세요: $LINE"
-  fi
-fi
 
 say ""
 [ -n "$OK" ] && say "등록 완료:$OK"
