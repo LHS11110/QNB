@@ -1,4 +1,4 @@
-import * as A from "@automerge/automerge";
+import { Y, applyText, docIdOf, fromB64, hasMissingDeps, mergeText, toB64, TEXT_KEY } from "./collabcore.js";
 import { basicSetup, EditorView } from "codemirror";
 import { Decoration, WidgetType, keymap } from "@codemirror/view";
 import { Compartment, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
@@ -16,144 +16,111 @@ import MarkdownIt from "markdown-it";
 import markdownItKatexModule from "@vscode/markdown-it-katex";
 import katex from "katex";
 
-function bytesToB64(bytes) {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
+export { mergeText };
 
-function b64ToBytes(b64) {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
+const LOCAL = "local";
+const REMOTE = "remote";
 
-/* Character-level 3-way merge of two edits of `base`, done by Automerge on a throwaway document. */
-export function mergeText(base, theirs, mine) {
-  const root = A.from({ t: String(base) });
-  const a = A.change(A.load(A.save(root)), (d) => A.updateText(d, ["t"], String(theirs)));
-  const b = A.change(A.load(A.save(root)), (d) => A.updateText(d, ["t"], String(mine)));
-  return A.merge(a, b).t;
-}
-
+/* This tab's copy of a staged file's Yjs document (see collabcore.js).
+ * Local edits are queued as Yjs updates until the server acknowledges them; each send carries only
+ * the queued updates, merged, never the whole document. Remote updates are applied as they come. */
 export class CollabSession {
   constructor(doc) {
+    this.pending = []; // [{ seq, update }] local updates the server has not acknowledged
+    this.seq = 0;
+    this._bind(doc);
+  }
+
+  _bind(doc) {
+    if (this.doc && this._onUpdate) this.doc.off("update", this._onUpdate);
     this.doc = doc;
+    this.ytext = doc.getText(TEXT_KEY);
+    this._text = null;
+    this._onUpdate = (update, origin) => {
+      this._text = null;
+      if (origin === LOCAL) this.pending.push({ seq: ++this.seq, update });
+    };
+    doc.on("update", this._onUpdate);
   }
 
   static fromBase64(docBase64) {
-    return new CollabSession(A.load(b64ToBytes(docBase64)));
-  }
-
-  static create(fileId, text = "") {
-    return new CollabSession(A.from({ fileId: String(fileId || ""), text: String(text ?? "") }));
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, fromB64(docBase64), REMOTE);
+    return new CollabSession(doc);
   }
 
   get text() {
-    return typeof this.doc?.text === "string" ? this.doc.text : "";
+    if (this._text === null) this._text = this.ytext.toString();
+    return this._text;
+  }
+
+  get docId() {
+    return docIdOf(this.doc);
   }
 
   toBase64() {
-    return bytesToB64(A.save(this.doc));
+    return toB64(Y.encodeStateAsUpdate(this.doc));
   }
 
-  /* Hash of the first change: copies of the same staged document share it. A document the server
-   * created again from disk (after everyone left the file) has another one, and merging unrelated
-   * histories would keep one side's text at random. */
-  rootHash(doc = this.doc) {
-    const first = A.getAllChanges(doc)[0];
-    return first ? A.decodeChange(first).hash : null;
+  hasPending() {
+    return this.pending.length > 0;
   }
 
-  /* After (re)attaching to the server's copy. Same document: merge, as for any remote change.
-   * Unrelated (the server created it again, e.g. after a restart): take the server's document and
-   * re-apply this tab's own unacknowledged edits with a 3-way merge against `base`, the last text this
-   * tab knew to be in sync, so that edits other people made meanwhile are kept as well.
-   * `push` says whether the server lacks something this copy now has. */
-  reconcile(docBase64, { base = null } = {}) {
-    const server = A.load(b64ToBytes(docBase64));
-    if (this.rootHash(server) === this.rootHash()) {
-      this.doc = A.merge(this.doc, server);
-      const known = new Set(A.getHeads(server));
-      return { related: true, text: this.doc.text, push: A.getHeads(this.doc).some((h) => !known.has(h)) };
-    }
-    const mine = this.text;
-    this.doc = server;
-    if (typeof base === "string" && mine !== base) {
-      const merged = mergeText(base, server.text, mine);
-      if (merged !== server.text) {
-        this.doc = A.change(server, (draft) => A.updateText(draft, ["text"], merged));
-        return { related: false, text: merged, push: true };
-      }
-    }
-    return { related: false, text: server.text, push: false };
-  }
-
-  applyLocalText(nextText) {
-    const str = String(nextText ?? "");
-    if (this.text === str) {
-      return { changed: false, changesBase64: [], docBase64: this.toBase64(), text: str };
-    }
-    const prev = this.doc;
-    const next = A.change(prev, (draft) => {
-      A.updateText(draft, ["text"], str);
-    });
-    const changes = A.getChanges(prev, next);
-    this.doc = next;
+  /* The queued local updates as one update, and the sequence number to acknowledge once sent. */
+  takePending() {
+    if (!this.pending.length) return null;
+    const updates = this.pending.map((item) => item.update);
     return {
-      changed: true,
-      changesBase64: changes.map((c) => bytesToB64(c)),
-      docBase64: bytesToB64(A.save(next)),
-      text: next.text,
+      update: toB64(updates.length === 1 ? updates[0] : Y.mergeUpdates(updates)),
+      upTo: this.pending[this.pending.length - 1].seq,
     };
   }
 
-  applyRemotePatch({ changesBase64, docBase64, text } = {}) {
-    let next = this.doc;
-    let appliedOk = false;
-    if (Array.isArray(changesBase64) && changesBase64.length > 0) {
-      try {
-        const decoded = changesBase64.map((c) => b64ToBytes(c));
-        const [applied] = A.applyChanges(next, decoded);
-        next = applied;
-        appliedOk = true;
-      } catch {
-        appliedOk = false;
-      }
+  ack(upTo) {
+    this.pending = this.pending.filter((item) => item.seq > upTo);
+  }
+
+  applyLocalText(nextText) {
+    const current = this.text;
+    const changed = applyText(this.ytext, String(nextText ?? ""), current, LOCAL);
+    return { changed, text: this.text };
+  }
+
+  /* Another session's update, relayed by the server. `missing` means it depends on changes this
+   * copy never received (or belongs to another document): the caller must re-attach. */
+  applyRemoteUpdate(updateBase64, docId = null) {
+    if (docId && docId !== this.docId) return { text: this.text, missing: true };
+    Y.applyUpdate(this.doc, fromB64(updateBase64), REMOTE);
+    return { text: this.text, missing: hasMissingDeps(this.doc) };
+  }
+
+  /* After (re)attaching to the server's copy. Same document: merge, and queue what the server lacks.
+   * Another document (the server created it again from disk, e.g. after a restart): take the
+   * server's and re-apply this tab's own unacknowledged edits with a 3-way merge against `base`, the
+   * last text this tab knew to be in sync, so edits other people made meanwhile are kept as well.
+   * `push` says whether something is now queued for the server. */
+  reconcile(docBase64, { base = null } = {}) {
+    const state = fromB64(docBase64);
+    const server = new Y.Doc();
+    Y.applyUpdate(server, state);
+    if (docIdOf(server) && docIdOf(server) === this.docId) {
+      Y.applyUpdate(this.doc, state, REMOTE);
+      // Whatever this copy has beyond the server's state replaces the queue (it covers it).
+      const lacking = Y.encodeStateAsUpdate(this.doc, Y.encodeStateVector(server));
+      const before = server.getText(TEXT_KEY).toString();
+      Y.applyUpdate(server, lacking);
+      const serverMoved = server.getText(TEXT_KEY).toString() !== before;
+      this.pending = serverMoved ? [{ seq: ++this.seq, update: lacking }] : [];
+      return { related: true, text: this.text, push: serverMoved };
     }
-    if (docBase64) {
-      try {
-        const remote = A.load(b64ToBytes(docBase64));
-        const heads = new Set(A.getHeads(next));
-        if (A.getHeads(remote).some((h) => !heads.has(h)) && this.rootHash(remote) !== this.rootHash(next)) {
-          // the server re-created this file's document: this copy has to re-attach instead of merging
-          return null;
-        }
-        if (!appliedOk) {
-          next = A.merge(next, remote);
-          appliedOk = true;
-        } else {
-          const heads = new Set(A.getHeads(next));
-          const missing = A.getHeads(remote).some((h) => !heads.has(h));
-          if (missing) next = A.merge(next, remote);
-        }
-      } catch {
-        // Ignore malformed fallback doc
-      }
+    const mine = this.text;
+    this.pending = [];
+    this._bind(server);
+    if (typeof base === "string" && mine !== base) {
+      const merged = mergeText(base, server.getText(TEXT_KEY).toString(), mine);
+      if (applyText(this.ytext, merged, this.text, LOCAL)) return { related: false, text: this.text, push: true };
     }
-    if (!appliedOk && typeof text === "string" && next.text !== text) {
-      next = A.change(next, (draft) => {
-        A.updateText(draft, ["text"], text);
-      });
-    }
-    this.doc = next;
-    return next.text;
+    return { related: false, text: this.text, push: false };
   }
 }
 

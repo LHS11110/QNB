@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Cloud Hypervisor 격리 VM · Lean 4 & 범주론 증명 시각화 · Python·C++·Java·Rust 한 줄 디버거 · 실시간 Automerge 협업을 통합한 연구·학습 스튜디오 QNB">
+  <meta name="description" content="Cloud Hypervisor 격리 VM · Lean 4 & 범주론 증명 시각화 · Python·C++·Java·Rust 한 줄 디버거 · 실시간 Yjs 협업을 통합한 연구·학습 스튜디오 QNB">
   <title>QNB · Proof &amp; Visual Learning Workspace</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -70,7 +70,7 @@
       </div>
       <button id="examples-open" type="button" class="quiet icon-btn examples-btn" title="대화형 학습 예제 열기" aria-label="학습 예제">✦<span class="btn-text">학습 예제</span></button>
       <button id="tutorial-open" type="button" class="quiet icon-btn examples-btn" title="언어별 단계 튜토리얼 열기" aria-label="튜토리얼">🎓<span class="btn-text">튜토리얼</span></button>
-      <div id="collab-presence" class="collab-presence" title="백엔드 Automerge 실시간 스테이징 연결 상태">
+      <div id="collab-presence" class="collab-presence" title="백엔드 Yjs 실시간 스테이징 연결 상태">
         <span id="collab-dot" class="collab-dot"></span>
         <span id="collab-label">동기화 대기</span>
       </div>
@@ -324,7 +324,7 @@
         </div>
         <h2 class="ch-heading">실시간 협업과 채널·플래너,<br><em>날씨 테마로 완성된 학습 공간.</em></h2>
         <p class="ch-body">
-          <strong>Automerge CRDT 실시간 스테이징(0명 시 자동 저장)</strong>, 채팅·음성 채널, 칸반·캘린더 일정 플래너,
+          <strong>Yjs CRDT 실시간 스테이징(0명 시 자동 저장)</strong>, 채팅·음성 채널, 칸반·캘린더 일정 플래너,
           <strong>CLI MCP 에이전트 공동 편집</strong>을 하나로 묶었습니다. 대화형 학습 예제 갤러리와
           실시간 <strong>날씨 하늘 애니메이션 · 다크 모드 · 큐비 캐릭터</strong>로 즐겁게 탐구하세요.
         </p>
@@ -350,7 +350,7 @@
             <span class="marquee-pill"><span class="marquee-dot"></span>C++17 GDB Stepper</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Java 17 JDI Debugger</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Python 3.12 sys.settrace</span>
-            <span class="marquee-pill"><span class="marquee-dot"></span>Automerge 3.5 CRDT</span>
+            <span class="marquee-pill"><span class="marquee-dot"></span>Yjs CRDT</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Neo4j + PostgreSQL Proof DAG</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Multi-Tab PTY Terminal</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Voice &amp; Chat Channels</span>
@@ -364,7 +364,7 @@
             <span class="marquee-pill"><span class="marquee-dot"></span>C++17 GDB Stepper</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Java 17 JDI Debugger</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Python 3.12 sys.settrace</span>
-            <span class="marquee-pill"><span class="marquee-dot"></span>Automerge 3.5 CRDT</span>
+            <span class="marquee-pill"><span class="marquee-dot"></span>Yjs CRDT</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Neo4j + PostgreSQL Proof DAG</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Multi-Tab PTY Terminal</span>
             <span class="marquee-pill"><span class="marquee-dot"></span>Voice &amp; Chat Channels</span>
@@ -445,8 +445,8 @@
                 <span class="badge badge-pass">COLLABORATION &amp; VM</span>
               </div>
               <h3>Cloud Hypervisor VM &amp; 실시간 협업</h3>
-              <p>계정별 KVM 격리 VM과 무상태 병렬 실행(cgroup), Automerge CRDT 스테이징, 다중 탭 PTY 터미널, 채팅·음성 채널, 칸반 프로젝트 플래너, CLI MCP 에이전트 브리지를 제공합니다.</p>
-              <div class="cap-tags"><span>Cloud Hypervisor</span><span>Automerge CRDT</span><span>채널 · 플래너 · MCP</span></div>
+              <p>계정별 KVM 격리 VM과 무상태 병렬 실행(cgroup), Yjs CRDT 스테이징, 다중 탭 PTY 터미널, 채팅·음성 채널, 칸반 프로젝트 플래너, CLI MCP 에이전트 브리지를 제공합니다.</p>
+              <div class="cap-tags"><span>Cloud Hypervisor</span><span>Yjs CRDT</span><span>채널 · 플래너 · MCP</span></div>
             </article>
           </div>
         </div>
@@ -540,7 +540,7 @@
             </div>
             <div class="cleaning-pills" role="group" aria-label="QNB 엔진 토글">
               <button type="button" class="clean-toggle active" data-clean="file">✓ Lean · 범주론 · Py/C++/Java 병렬 시각화</button>
-              <button type="button" class="clean-toggle active" data-clean="log">✓ Automerge CRDT · 채널 · 플래너</button>
+              <button type="button" class="clean-toggle active" data-clean="log">✓ Yjs CRDT · 채널 · 플래너</button>
               <button type="button" class="clean-toggle active" data-clean="symbol">✓ SHA-256 정리 DB · DAG 복원</button>
               <button type="button" class="clean-toggle active" data-clean="clear">✓ KVM VM 격리 · MCP 에이전트 협업</button>
             </div>
@@ -557,7 +557,7 @@
             </div>
             <h2 class="editorial-h2">가입 전 브라우저에서,<br><em>QNB 엔진을 미리 체험해 보세요.</em></h2>
             <p class="editorial-sub">
-              Automerge 스테이징 수명주기, Lean 4 전술·명제 계산, 범주론 Quiver 도식 증명,
+              Yjs 스테이징 수명주기, Lean 4 전술·명제 계산, 범주론 Quiver 도식 증명,
               Python·C++·Java 디버거 및 힙 자료구조 시각화까지 직접 조작해 볼 수 있습니다.
             </p>
           </div>
@@ -577,7 +577,7 @@
             <div id="tab-1" class="lab-panel active">
               <div class="toolbar-box">
                 <div>
-                  <div class="mono" style="font-size: 10.5px; color: var(--ash); letter-spacing: 0.08em;">CLIENTS ↔ BACKEND STAGING AREA (AUTOMERGE) ↔ VM FILESYSTEM</div>
+                  <div class="mono" style="font-size: 10.5px; color: var(--ash); letter-spacing: 0.08em;">CLIENTS ↔ BACKEND STAGING AREA (YJS) ↔ VM FILESYSTEM</div>
                   <h3 style="font-size: 16px; font-weight: 700; margin-top: 3px;">협업 세션 상태 전환 &amp; 0명 자동 저장 게이트</h3>
                 </div>
                 <div class="toolbar-btns">
@@ -776,7 +776,7 @@
               <div class="sim-nodes-grid">
                 <div class="sim-node" data-snode="0">CLIENT_OPEN</div>
                 <div class="sim-node" data-snode="1">LOAD_STAGING</div>
-                <div class="sim-node" data-snode="2">AUTOMERGE_SYNC</div>
+                <div class="sim-node" data-snode="2">CRDT_SYNC</div>
                 <div class="sim-node" data-snode="3">MCP_COEDIT</div>
                 <div class="sim-node" data-snode="4">EXPLICIT_SAVE</div>
                 <div class="sim-node" data-snode="5">0_USER_UNSTAGE</div>
@@ -806,7 +806,7 @@
                     <span class="mono" style="font-size: 11px; color: var(--graphite);">마지막 작업자 퇴장 감지</span>
                   </div>
                   <div style="font-size: 13px; color: var(--ink); line-height: 1.65;">
-                    <div><strong>1) 상태:</strong> 미저장(dirty) 변경분이 백엔드 Automerge 스테이징 버퍼에 남아 있습니다.</div>
+                    <div><strong>1) 상태:</strong> 미저장(dirty) 변경분이 백엔드 Yjs 스테이징 버퍼에 남아 있습니다.</div>
                     <div><strong>2) 동작:</strong> 작업 중인 사용자가 0명이 되었으므로 자동으로 VM 파일시스템에 저장한 뒤 스테이징에서 내립니다.</div>
                   </div>
                 </div>
@@ -890,7 +890,7 @@
 
                   <div id="res-step-2" class="res-step">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-family: var(--font-mono); font-size: 11px;">
-                      <strong style="color: var(--ink);">2. Automerge CRDT 병합 &amp; 실시간 브로드캐스트</strong>
+                      <strong style="color: var(--ink);">2. Yjs CRDT 병합 &amp; 실시간 브로드캐스트</strong>
                       <span id="res-b2" class="badge badge-neutral">○ 대기</span>
                     </div>
                     <div id="res-t2" style="font-size: 12px; color: var(--graphite);">
@@ -1008,7 +1008,7 @@
           </div>
 
           <footer class="site-footer">
-            <span>QNB — Visual Proof Studio &amp; Real-Time Automerge Workspace</span>
+            <span>QNB — Visual Proof Studio &amp; Real-Time Yjs Workspace</span>
             <span>Warm Monochrome Paper &amp; Ink Edition · qnb.p-e.kr</span>
           </footer>
         </div>
@@ -1059,7 +1059,7 @@
         <ul class="auth-highlights">
           <li><strong>증명 과정 · 명제 계산 &amp; 범주론</strong> — Lean 4 전술·치환식(<code>redex → contractum</code>)과 <code>.cat</code> Quiver/String 도식 검증</li>
           <li><strong>다중 언어 한 줄 디버거 · 힙 구조</strong> — Python · C++17(GDB) · Java 17(JDI) · Rust(GDB) 스택·변수·BST/그래프 시각화</li>
-          <li><strong>협업 · 채널 · 플래너 · MCP</strong> — Automerge CRDT 스테이징, 다중 PTY 터미널, 채팅/음성 채널, 칸반 보드, CLI MCP 지원</li>
+          <li><strong>협업 · 채널 · 플래너 · MCP</strong> — Yjs CRDT 스테이징, 다중 PTY 터미널, 채팅/음성 채널, 칸반 보드, CLI MCP 지원</li>
         </ul>
         <div class="auth-mini-tree" aria-hidden="true">
           <span class="mini-node root">QNB KVM Workspace</span>
@@ -1337,7 +1337,7 @@
             <div class="welcome-card">
               <span class="welcome-symbol" aria-hidden="true">∴</span>
               <h1>코드가 살아 움직이는 증명 · 실행 스튜디오</h1>
-              <p>왼쪽에서 Lean 4·Python·C++·Java 코드를 편집하면 실시간 Automerge 스테이징으로 협업하고, 오른쪽 시각화 패널에서 증명 목표 변화·호출 스택·포인터/힙 자료구조·프로젝트 흐름을 한 줄씩 볼 수 있습니다.</p>
+              <p>왼쪽에서 Lean 4·Python·C++·Java 코드를 편집하면 실시간 Yjs 스테이징으로 협업하고, 오른쪽 시각화 패널에서 증명 목표 변화·호출 스택·포인터/힙 자료구조·프로젝트 흐름을 한 줄씩 볼 수 있습니다.</p>
               <div class="welcome-actions">
                 <button id="new-notebook" type="button" class="primary">새 연구 노트북 만들기</button>
                 <button id="welcome-new-file" type="button">새 Lean / Python / C++ / Java 파일</button>
@@ -2048,7 +2048,7 @@
     </div>
     <p class="ws-note">
       초대받은 사용자는 <strong>각자의 개별 QNB 계정</strong>으로 로그인하며, 소유자 VM의 동일한 <code>/workspace</code>와
-      <strong>백엔드 Automerge 스테이징 룸</strong>을 실시간으로 공유합니다. 터미널에서는 사용자마다 자기 계정 이름 · 홈 폴더 · Git 작성자로 동작합니다.
+      <strong>백엔드 Yjs 스테이징 룸</strong>을 실시간으로 공유합니다. 터미널에서는 사용자마다 자기 계정 이름 · 홈 폴더 · Git 작성자로 동작합니다.
       닉네임이 같은 사용자는 <code>닉네임#태그</code>로 구분합니다.
     </p>
     <section id="incoming-invites-section" class="ws-section" hidden>

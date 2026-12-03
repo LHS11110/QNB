@@ -944,7 +944,7 @@ window.QNBParticles = (() => {
         pre.textContent = JSON.stringify({
           qnb_studio_mode: "visual_staging_crdt",
           visualization: cleanState.file ? "Left Code ↔ Right Goal/Trace Studio" : "stdout only",
-          collaboration: cleanState.log ? "Automerge CRDT Backend Staging (0-user auto-flush)" : "4s overwrite polling",
+          collaboration: cleanState.log ? "Yjs CRDT Backend Staging (0-user auto-flush)" : "4s overwrite polling",
           theorem_db: cleanState.symbol ? "SHA-256 verified archive + Proof DAG" : "Full monolith rebuild",
           mcp_cli_bridge: cleanState.clear ? "Live co-editing in Staging Area via /api/mcp" : "Disconnected disk edits",
         }, null, 2);
@@ -1026,7 +1026,7 @@ window.QNBParticles = (() => {
       if (b1 && bd1) {
         b1.className = "badge badge-pass";
         b1.textContent = `✓ 스테이징 활성 ${fileRows.filter((r) => r.status === "STAGED_ACTIVE").length}건`;
-        bd1.textContent = "편집 중인 파일은 Automerge binary 문서로 백엔드에 머물며, 명시적 Ctrl+S 전까지 디스크를 덮어쓰지 않습니다.";
+        bd1.textContent = "편집 중인 파일은 Yjs 문서로 백엔드에 머물며, 명시적 Ctrl+S 전까지 디스크를 덮어쓰지 않습니다.";
       }
       if (b2 && bd2) {
         b2.className = zeroDirty.length ? "badge badge-warn" : "badge badge-pass";
@@ -1082,15 +1082,15 @@ window.QNBParticles = (() => {
     const SIM_NODES = Array.from(document.querySelectorAll(".sim-node"));
     const FULL_FLOW = [
       { idx: 0, delay: 100, pct: 20, users: 1, msg: "[CLIENT_OPEN] Alice가 main.lean 열기 → 백엔드 스테이징 적재" },
-      { idx: 1, delay: 550, pct: 35, users: 2, msg: "[LOAD_STAGING] Bob 합류 → 동일한 Automerge 문서 공유 (디스크 미수정)" },
-      { idx: 2, delay: 1050, pct: 55, users: 2, msg: "[AUTOMERGE_SYNC] Alice + Bob 동시 편집 병합 → 실시간 브로드캐스트" },
+      { idx: 1, delay: 550, pct: 35, users: 2, msg: "[LOAD_STAGING] Bob 합류 → 동일한 Yjs 문서 공유 (디스크 미수정)" },
+      { idx: 2, delay: 1050, pct: 55, users: 2, msg: "[CRDT_SYNC] Alice + Bob 동시 편집 병합 → 실시간 브로드캐스트" },
       { idx: 3, delay: 1550, pct: 75, users: 3, msg: "[MCP_COEDIT] CLI 에이전트가 qnb_edit_staged_file로 보조정리 삽입 → 화면 즉시 반영" },
       { idx: 4, delay: 2050, pct: 88, users: 2, msg: "[EXPLICIT_SAVE] Alice가 Ctrl+S 실행 → VM 파일시스템 반영 및 dirty=false" },
       { idx: 5, delay: 2550, pct: 100, users: 0, pause: true, msg: "[0_USER_UNSTAGE] 모든 사용자 탭 종료 → 미저장 변경 자동 플러시 후 스테이징 해제!" },
     ];
     const FAST_FLOW = [
       { idx: 0, delay: 100, pct: 25, users: 1, msg: "[CLIENT_OPEN] 단일 사용자 파일 열기 → 스테이징 적재" },
-      { idx: 2, delay: 700, pct: 60, users: 1, msg: "[AUTOMERGE_SYNC] 편집 내용은 스테이징 영역에만 실시간 기록" },
+      { idx: 2, delay: 700, pct: 60, users: 1, msg: "[CRDT_SYNC] 편집 내용은 스테이징 영역에만 실시간 기록" },
       { idx: 5, delay: 1300, pct: 100, users: 0, msg: "[0_USER_UNSTAGE] 파일 닫기 → 작업자 0명 감지로 자동 저장 후 언스테이징 완료!" },
     ];
     function resetSim() {
@@ -1135,7 +1135,7 @@ window.QNBParticles = (() => {
     document.getElementById("btn-run-research")?.addEventListener("click", () => {
       const b1 = document.getElementById("res-b1"); const b2 = document.getElementById("res-b2"); const b3 = document.getElementById("res-b3");
       if (b1) { b1.className = "badge badge-pass"; b1.textContent = "✓ 토큰 인증됨"; }
-      setTimeout(() => { if (b2) { b2.className = "badge badge-pass"; b2.textContent = "✓ Automerge 병합"; } }, 350);
+      setTimeout(() => { if (b2) { b2.className = "badge badge-pass"; b2.textContent = "✓ Yjs 병합"; } }, 350);
       setTimeout(() => { if (b3) { b3.className = "badge badge-pass"; b3.textContent = "✓ 0명 시 자동저장"; } }, 700);
     });
     const ux = { padding: 20, radius: 16, scale: 1.0, contrast: 22, locked: true };

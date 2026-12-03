@@ -24,7 +24,8 @@ from .runtime import RequestError
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 app.config["SOCK_SERVER_OPTIONS"] = {
-    "max_message_size": app.config["MAX_CONTENT_LENGTH"], "ping_interval": 25,
+    # a pasted block in a co-edited file arrives as one Yjs update (base64) of up to ~4/3 of its size
+    "max_message_size": 8 * 1024 * 1024, "ping_interval": 25,
 }
 sock = Sock(app)
 vm_connections = BoundedSemaphore(128)
@@ -182,7 +183,7 @@ def session_account(token):
 def headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
-    # Automerge WASM uses wasm-unsafe-eval; home scroll stage and xterm use inline styles.
+    # wasm-unsafe-eval keeps WebAssembly available to the bundled libraries; home scroll stage and xterm use inline styles.
     response.headers["Content-Security-Policy"] = g.get("response_csp") or (
         "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
         "script-src 'self' 'wasm-unsafe-eval'; "
@@ -752,6 +753,9 @@ def read_workspace(operation, path, cursor=0):
         return runtime.workspace(vm_id, "list", file_path, cursor=cursor)
     if operation == "read":
         return runtime.read_text(vm_id, file_path)
+    if operation == "read_large":
+        # Files too large to co-edit are opened read-only in the IDE.
+        return runtime.read_text_any(vm_id, file_path, max_bytes=collab.READ_ONLY_LIMIT)
     if operation == "stat":
         return runtime.workspace(vm_id, "stat", file_path)
     raise RequestError("지원하지 않는 파일 조회입니다.")
@@ -1132,6 +1136,9 @@ def serve_collab_connection(ws):
                 except _queue.Empty:
                     break
                 ws.send(json.dumps(ev, ensure_ascii=False))
+            if collab.staging.take_overflow(owner_id, session_id):
+                # events to this tab were dropped: its documents may lack updates
+                ws.send(json.dumps({"type": "stage_resync"}, ensure_ascii=False))
 
             now = time.monotonic()
             if now >= check_at:
@@ -1157,15 +1164,18 @@ def serve_collab_connection(ws):
                 if msg_type == "ping":
                     res = {"pong": True}
                 elif msg_type == "stage_open":
-                    res = collab.staging.open_file(workspace, data.get("path"), session_id, actor, attach=True)
+                    res = collab.staging.open_file(workspace, data.get("path"), session_id, actor,
+                                                   attach=True, include_doc=True)
                 elif msg_type == "stage_edit":
+                    if "changesBase64" in data:
+                        raise RequestError("IDE가 업데이트되었습니다. 페이지를 새로 고침하세요.", 426)
                     res = collab.staging.edit_file(
                         workspace,
                         data.get("path"),
                         session_id,
                         actor,
-                        changes_b64=data.get("changesBase64"),
-                        doc_b64=data.get("docBase64"),
+                        update=data.get("update"),
+                        doc_id=data.get("docId"),
                         new_text=data.get("text"),
                         cursor_line=data.get("cursorLine"),
                         auto_unstage_if_zero=True,

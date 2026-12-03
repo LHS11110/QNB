@@ -9,9 +9,6 @@ const repoRoot = process.env.QNB_OUT_ROOT ? resolve(process.env.QNB_OUT_ROOT) : 
 const vendorDir = resolve(repoRoot, "qnb/static/vendor");
 mkdirSync(vendorDir, { recursive: true });
 
-const amBase = dirname(require.resolve("@automerge/automerge"));
-const amFullfat = resolve(amBase, "fullfat_base64.cjs");
-
 await Promise.all([
   build({
     entryPoints: [resolve(root, "editor.js")],
@@ -21,7 +18,6 @@ await Promise.all([
     format: "iife",
     globalName: "QNBEditing",
     legalComments: "eof",
-    alias: { "@automerge/automerge": amFullfat },
   }),
   build({
     entryPoints: [resolve(root, "graph.js")],
@@ -49,7 +45,6 @@ await Promise.all([
     platform: "node",
     format: "cjs",
     target: "node22",
-    alias: { "@automerge/automerge": amFullfat },
   }),
 ]);
 

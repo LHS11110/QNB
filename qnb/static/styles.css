@@ -1128,6 +1128,7 @@ body.resizing-nwse { user-select: none; cursor: nesw-resize; }
   font: .72rem var(--mono); color: var(--text);
 }
 .file-collab-meta .mcp-tag { font-weight: 700; color: var(--accent); }
+.file-collab-meta .sync-warning { font-weight: 700; color: #b45309; }
 kbd { font: .7rem var(--mono); opacity: .75; }
 
 .plain-editor { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }

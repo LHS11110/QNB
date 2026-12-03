@@ -2,7 +2,7 @@ FROM node:22-slim AS frontend-assets
 WORKDIR /assets
 COPY frontend/package*.json ./
 RUN npm ci --ignore-scripts
-COPY frontend/editor.js frontend/graph.js frontend/capture.js frontend/crdt_daemon.cjs frontend/build.mjs ./
+COPY frontend/editor.js frontend/collabcore.js frontend/graph.js frontend/capture.js frontend/crdt_daemon.cjs frontend/build.mjs ./
 RUN mkdir -p /qnb/static/vendor && QNB_OUT_ROOT=/ node build.mjs
 
 FROM python:3.13-slim

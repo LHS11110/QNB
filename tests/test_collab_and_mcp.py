@@ -137,34 +137,40 @@ class CollabStagingAndMcpTests(unittest.TestCase):
         self.env_patch.stop()
         self.tmpdir.cleanup()
 
-    def test_concurrent_automerge_staging_explicit_save_and_zero_user_unstage(self):
+    def test_concurrent_yjs_staging_explicit_save_and_zero_user_unstage(self):
         fs = FakeVMFilesystem({"/Proof.lean": "line1\nline2\nline3\n"})
+        bridge = collab.staging.bridge
         with patch("qnb.runtime.workspace", side_effect=fs.workspace):
             q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)
             q_b, _ = collab.staging.register_client(1, "ws-b", self.bob)
 
-            open_a = collab.staging.open_file(self.workspace, "/Proof.lean", "ws-a", self.alice)
-            open_b = collab.staging.open_file(self.workspace, "/Proof.lean", "ws-b", self.bob)
+            open_a = collab.staging.open_file(self.workspace, "/Proof.lean", "ws-a", self.alice, include_doc=True)
+            open_b = collab.staging.open_file(self.workspace, "/Proof.lean", "ws-b", self.bob, include_doc=True)
             self.assertEqual(open_a["activeCount"], 1)
             self.assertEqual(open_b["activeCount"], 2)
+            self.assertEqual(open_a["docId"], open_b["docId"])
 
-            # Both Alice and Bob fork changes independently from the initial Automerge state
-            chg_a = collab.staging.bridge.update_text(open_a["docBase64"], open_a["fileId"], "line1-alice\nline2\nline3\n")["changesBase64"]
-            chg_b = collab.staging.bridge.update_text(open_b["docBase64"], open_b["fileId"], "line1\nline2\nline3-bob\n")["changesBase64"]
+            # Both Alice and Bob edit their own copies of the same initial document
+            upd_a = bridge.client_update(open_a["docBase64"], "line1-alice\nline2\nline3\n")["update"]
+            upd_b = bridge.client_update(open_b["docBase64"], "line1\nline2\nline3-bob\n")["update"]
 
-            collab.staging.edit_file(self.workspace, "/Proof.lean", "ws-a", self.alice, changes_b64=chg_a)
-            res_b = collab.staging.edit_file(self.workspace, "/Proof.lean", "ws-b", self.bob, changes_b64=chg_b)
+            collab.staging.edit_file(self.workspace, "/Proof.lean", "ws-a", self.alice, update=upd_a, doc_id=open_a["docId"])
+            res_b = collab.staging.edit_file(self.workspace, "/Proof.lean", "ws-b", self.bob, update=upd_b, doc_id=open_b["docId"])
 
-            # Merged cleanly in Automerge staging buffer WITHOUT modifying VM filesystem
-            self.assertEqual(res_b["text"], "line1-alice\nline2\nline3-bob\n")
+            # Merged in the staged document WITHOUT modifying the VM filesystem
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/Proof.lean"), "line1-alice\nline2\nline3-bob\n")
             self.assertTrue(res_b["dirty"])
+            self.assertNotIn("text", res_b)  # browsers get no full text back per edit
             self.assertEqual(fs.files["/Proof.lean"]["text"], "line1\nline2\nline3\n")
 
-            # Verify broadcast events hit connected queues
+            # Each edit is relayed as the client's own update, never as the whole document
             events_a = []
             while not q_a.empty():
                 events_a.append(q_a.get_nowait())
-            self.assertTrue(any(ev.get("type") == "stage_patch" and ev.get("text") == "line1-alice\nline2\nline3-bob\n" for ev in events_a))
+            patches = [ev for ev in events_a if ev.get("type") == "stage_patch"]
+            self.assertEqual([ev["update"] for ev in patches], [upd_a, upd_b])
+            self.assertTrue(all("text" not in ev and "docBase64" not in ev for ev in patches))
+            self.assertEqual(patches[1]["originSessionId"], "ws-b")
 
             # Explicit save flushes to VM filesystem
             saved = collab.staging.save_file(self.workspace, "/Proof.lean", self.alice)
@@ -190,8 +196,9 @@ class CollabStagingAndMcpTests(unittest.TestCase):
             self.assertTrue(close_b["unstaged"])
             self.assertEqual(fs.files["/Proof.lean"]["text"], "line1-alice\nline2-edited\nline3-bob\n")
             self.assertEqual(collab.staging.list_staged(1)["stagedFiles"], [])
-
-            # Check Bob's queue still clean / events consistent
+            with store.database() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM staged_docs").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM staged_doc_updates").fetchone()[0], 0)
             self.assertIsNotNone(q_b)
 
     def test_each_session_keeps_its_own_cursor_with_column(self):
@@ -226,29 +233,32 @@ class CollabStagingAndMcpTests(unittest.TestCase):
 
     def test_edit_from_copy_of_unstaged_document_is_refused_not_merged(self):
         """When the server lost the document (restart), it is created again from disk; an old copy must
-        re-attach (410) instead of being merged, which would keep one side's text at random."""
+        re-attach (410) instead of being merged, which would duplicate the text."""
         fs = FakeVMFilesystem({"/s.py": "hello\n"})
+        bridge = collab.staging.bridge
         with patch("qnb.runtime.workspace", side_effect=fs.workspace):
             collab.staging.register_client(1, "ws-a", self.alice)
-            opened = collab.staging.open_file(self.workspace, "/s.py", "ws-a", self.alice)
-            typed = collab.staging.bridge.update_text(opened["docBase64"], opened["fileId"], "hello world\n")
+            opened = collab.staging.open_file(self.workspace, "/s.py", "ws-a", self.alice, include_doc=True)
+            typed = bridge.client_update(opened["docBase64"], "hello world\n")
             collab.staging.edit_file(self.workspace, "/s.py", "ws-a", self.alice,
-                                     changes_b64=typed["changesBase64"], doc_b64=typed["docBase64"])
+                                     update=typed["update"], doc_id=opened["docId"])
             collab.staging.unregister_client(1, "ws-a")  # connection dropped: flushed and unstaged
             self.assertEqual(fs.files["/s.py"]["text"], "hello world\n")
             collab.staging.reset_for_tests()  # server restart: retired documents are gone
             collab.staging.register_client(1, "ws-b", self.alice)
-            more = collab.staging.bridge.update_text(typed["docBase64"], opened["fileId"], "hello world!\n")
+            more = bridge.client_update(typed["state"], "hello world!\n")
             with self.assertRaises(runtime.RequestError) as caught:
                 collab.staging.edit_file(self.workspace, "/s.py", "ws-b", self.alice,
-                                         changes_b64=more["changesBase64"], doc_b64=more["docBase64"])
+                                         update=more["update"], doc_id=opened["docId"])
             self.assertEqual(caught.exception.status, collab.STALE_DOC_STATUS)
-            # the same copy is still accepted while the server keeps the document it came from
-            reopened = collab.staging.open_file(self.workspace, "/s.py", "ws-b", self.alice)
-            again = collab.staging.bridge.update_text(reopened["docBase64"], reopened["fileId"], "hello world!\n")
+            # a copy of the document the server holds now is accepted
+            reopened = collab.staging.open_file(self.workspace, "/s.py", "ws-b", self.alice, include_doc=True)
+            self.assertNotEqual(reopened["docId"], opened["docId"])
+            again = bridge.client_update(reopened["docBase64"], "hello world!\n")
             res = collab.staging.edit_file(self.workspace, "/s.py", "ws-b", self.alice,
-                                           changes_b64=again["changesBase64"], doc_b64=again["docBase64"])
-            self.assertEqual(res["text"], "hello world!\n")
+                                           update=again["update"], doc_id=reopened["docId"])
+            self.assertTrue(res["dirty"])
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/s.py"), "hello world!\n")
 
     def test_restaging_continues_the_retired_document_so_old_copies_still_merge(self):
         """A tab that lost its connection while typing keeps merging after the file was unstaged and
@@ -257,24 +267,153 @@ class CollabStagingAndMcpTests(unittest.TestCase):
         with patch("qnb.runtime.workspace", side_effect=fs.workspace):
             bridge = collab.staging.bridge
             collab.staging.register_client(1, "ws-a", self.alice)
-            opened = collab.staging.open_file(self.workspace, "/m.py", "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/m.py", "ws-a", self.alice, include_doc=True)
             collab.staging.unregister_client(1, "ws-a")  # alice's connection drops
-            offline = bridge.update_text(opened["docBase64"], opened["fileId"], "one alice\ntwo\n")
+            offline = bridge.client_update(opened["docBase64"], "one alice\ntwo\n")
             fs.files["/m.py"]["text"] = "zero\none\ntwo\n"  # e.g. a git checkout in the terminal
             collab.staging.register_client(1, "ws-b", self.bob)
-            collab.staging.open_file(self.workspace, "/m.py", "ws-b", self.bob)
+            reopened = collab.staging.open_file(self.workspace, "/m.py", "ws-b", self.bob)
+            self.assertEqual(reopened["docId"], opened["docId"])
             collab.staging.edit_file(self.workspace, "/m.py", "ws-b", self.bob,
                                      new_text="zero\none\ntwo bob\n")
             collab.staging.register_client(1, "ws-a2", self.alice)
-            res = collab.staging.edit_file(self.workspace, "/m.py", "ws-a2", self.alice,
-                                           changes_b64=offline["changesBase64"], doc_b64=offline["docBase64"],
-                                           auto_unstage_if_zero=False)
-            self.assertEqual(res["text"], "zero\none alice\ntwo bob\n")
+            collab.staging.edit_file(self.workspace, "/m.py", "ws-a2", self.alice,
+                                     update=offline["update"], doc_id=opened["docId"],
+                                     auto_unstage_if_zero=False)
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/m.py"), "zero\none alice\ntwo bob\n")
             # deleting the file forgets its history: a new file at that path starts a new document
             collab.staging.close_file(self.workspace, "/m.py", "ws-b")
             self.assertIn("/m.py", collab.staging._room(1).retired)
             collab.staging.mutate_fs(self.workspace, self.bob, "delete", "/m.py")
             self.assertNotIn("/m.py", collab.staging._room(1).retired)
+
+    def _stored(self):
+        with store.database() as db:
+            row = db.execute("SELECT snapshot, disk_text FROM staged_docs").fetchone()
+            updates = db.execute("SELECT seq, data FROM staged_doc_updates ORDER BY seq").fetchall()
+        return row, updates
+
+    def test_an_edit_stores_only_its_update_and_updates_are_compacted(self):
+        fs = FakeVMFilesystem({"/big.txt": "x" * 200_000 + "\n"})
+        bridge = collab.staging.bridge
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/big.txt", "ws-a", self.alice, include_doc=True)
+            snapshot_before, _ = self._stored()
+            state = opened["docBase64"]
+            for i in range(3):
+                step = bridge.client_update(state, "y" * (i + 1) + "x" * 200_000 + "\n")
+                state = step["state"]
+                collab.staging.edit_file(self.workspace, "/big.txt", "ws-a", self.alice,
+                                         update=step["update"], doc_id=opened["docId"])
+            row, updates = self._stored()
+            # the snapshot row was not rewritten; each edit added one small row
+            self.assertEqual(row["snapshot"], snapshot_before["snapshot"])
+            self.assertEqual([u["seq"] for u in updates], [1, 2, 3])
+            self.assertTrue(all(len(u["data"]) < 200 for u in updates))
+            # past COMPACT_UPDATES the updates are folded into a new snapshot
+            with patch.object(collab, "COMPACT_UPDATES", 5):
+                for i in range(3, 6):
+                    step = bridge.client_update(state, "y" * (i + 1) + "x" * 200_000 + "\n")
+                    state = step["state"]
+                    collab.staging.edit_file(self.workspace, "/big.txt", "ws-a", self.alice,
+                                             update=step["update"], doc_id=opened["docId"])
+            row, updates = self._stored()
+            self.assertNotEqual(row["snapshot"], snapshot_before["snapshot"])
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/big.txt"), "y" * 6 + "x" * 200_000 + "\n")
+
+    def test_worker_restart_reloads_documents_from_snapshot_and_updates(self):
+        fs = FakeVMFilesystem({"/r.py": "a\n"})
+        bridge = collab.staging.bridge
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/r.py", "ws-a", self.alice, include_doc=True)
+            first = bridge.client_update(opened["docBase64"], "a\nb\n")
+            collab.staging.edit_file(self.workspace, "/r.py", "ws-a", self.alice, update=first["update"], doc_id=opened["docId"])
+            bridge.restart()  # the node worker died: it holds no documents any more
+            second = bridge.client_update(first["state"], "a\nb\nc\n")
+            res = collab.staging.edit_file(self.workspace, "/r.py", "ws-a", self.alice,
+                                           update=second["update"], doc_id=opened["docId"])
+            self.assertTrue(res["dirty"])
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/r.py"), "a\nb\nc\n")
+            collab.staging.close_file(self.workspace, "/r.py", "ws-a")
+            self.assertEqual(fs.files["/r.py"]["text"], "a\nb\nc\n")
+
+    def test_edit_past_the_size_limit_is_refused_and_leaves_the_document_alone(self):
+        fs = FakeVMFilesystem({"/l.txt": "abc\n", "/huge.txt": "z" * 3000})
+        bridge = collab.staging.bridge
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace), patch.object(collab, "COLLAB_TEXT_LIMIT", 1000):
+            q_b, _ = collab.staging.register_client(1, "ws-b", self.bob)
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/l.txt", "ws-a", self.alice, include_doc=True)
+            collab.staging.open_file(self.workspace, "/l.txt", "ws-b", self.bob)
+            while not q_b.empty():
+                q_b.get_nowait()
+            big = bridge.client_update(opened["docBase64"], "abc\n" + "é" * 600)  # 1204 bytes
+            with self.assertRaises(runtime.RequestError) as caught:
+                collab.staging.edit_file(self.workspace, "/l.txt", "ws-a", self.alice, update=big["update"], doc_id=opened["docId"])
+            self.assertEqual(caught.exception.status, 413)
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/l.txt"), "abc\n")
+            self.assertTrue(q_b.empty())  # nothing relayed
+            _, updates = self._stored()
+            self.assertEqual(updates, [])
+            # the tab keeps the refused edit queued; once the user shortens the text, the queued
+            # updates (sent merged, i.e. the net change) fit and are accepted
+            net = bridge.client_update(opened["docBase64"], "abc\n" + "é" * 100)
+            res = collab.staging.edit_file(self.workspace, "/l.txt", "ws-a", self.alice,
+                                           update=net["update"], doc_id=opened["docId"])
+            self.assertTrue(res["dirty"])
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/l.txt"), "abc\n" + "é" * 100)
+            # a file over the limit is not staged at all (the IDE opens it read-only instead)
+            with self.assertRaises(runtime.RequestError) as caught:
+                collab.staging.open_file(self.workspace, "/huge.txt", "ws-a", self.alice)
+            self.assertEqual(caught.exception.status, 413)
+
+    def test_update_with_missing_history_asks_the_client_to_reattach(self):
+        fs = FakeVMFilesystem({"/h.py": "1\n"})
+        bridge = collab.staging.bridge
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            q_b, _ = collab.staging.register_client(1, "ws-b", self.bob)
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/h.py", "ws-a", self.alice, include_doc=True)
+            first = bridge.client_update(opened["docBase64"], "1\n2\n")  # never reaches the server
+            second = bridge.client_update(first["state"], "1\n2\n3\n")
+            while not q_b.empty():
+                q_b.get_nowait()
+            with self.assertRaises(runtime.RequestError) as caught:
+                collab.staging.edit_file(self.workspace, "/h.py", "ws-a", self.alice, update=second["update"], doc_id=opened["docId"])
+            self.assertEqual(caught.exception.status, collab.STALE_DOC_STATUS)
+            self.assertTrue(q_b.empty())
+            # after re-attaching, the client sends what the server lacks and both edits land
+            collab.staging.edit_file(self.workspace, "/h.py", "ws-a", self.alice, update=first["update"], doc_id=opened["docId"])
+            self.assertEqual(collab.staging.get_staged_text_if_any(1, "/h.py"), "1\n2\n3\n")
+
+    def test_restart_recovery_writes_unsaved_staged_text_to_disk(self):
+        fs = FakeVMFilesystem({"/u.py": "old\n", "/same.py": "same\n"})
+        bridge = collab.staging.bridge
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/u.py", "ws-a", self.alice, include_doc=True)
+            collab.staging.open_file(self.workspace, "/same.py", "ws-a", self.alice)
+            step = bridge.client_update(opened["docBase64"], "new\n")
+            collab.staging.edit_file(self.workspace, "/u.py", "ws-a", self.alice, update=step["update"], doc_id=opened["docId"])
+            collab.staging.reset_for_tests()  # crash: rooms and the worker are gone, the database is not
+            self.assertEqual(collab.staging.recover_orphaned_staging(), 1)
+            self.assertEqual(fs.files["/u.py"]["text"], "new\n")
+            self.assertEqual(fs.files["/same.py"]["text"], "same\n")
+            with store.database() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM staged_docs").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM staged_doc_updates").fetchone()[0], 0)
+
+    def test_a_client_whose_queue_overflowed_is_told_to_resync(self):
+        q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)
+        self.assertFalse(collab.staging.take_overflow(1, "ws-a"))
+        for i in range(300):
+            collab.staging._broadcast(1, {"type": "stage_patch", "n": i})
+        self.assertTrue(collab.staging.take_overflow(1, "ws-a"))
+        self.assertFalse(collab.staging.take_overflow(1, "ws-a"))
+        self.assertIsNotNone(q_a)
 
     def test_pointer_relay_validates_and_respects_subscriptions(self):
         drain = lambda q: [q.get_nowait() for _ in range(q.qsize())]
@@ -374,7 +513,7 @@ class CollabStagingAndMcpTests(unittest.TestCase):
             tok = store.create_mcp_token(acc["id"], "CLI Test")["token"]
             headers = {"Authorization": f"Bearer {tok}", "X-QNB-MCP-Session": "mcp-cli-1"}
 
-            # 1) Browser user Alice has /demo.lean open -> MCP edits via Automerge and stays staged
+            # 1) Browser user Alice has /demo.lean open -> MCP edits the shared document and stays staged
             q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)
             collab.staging.open_file(self.workspace, "/demo.lean", "ws-a", self.alice)
 

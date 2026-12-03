@@ -96,6 +96,29 @@ CREATE TABLE IF NOT EXISTS staged_files (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (owner_id, path)
 );
+-- staged_files above is the earlier Automerge staging (full text and document rewritten on every
+-- edit); it is only read once at startup to flush what it still holds. Files staged now keep a Yjs
+-- snapshot here plus the updates received since it was taken (see qnb/collab.py).
+CREATE TABLE IF NOT EXISTS staged_docs (
+    owner_id INTEGER NOT NULL REFERENCES accounts(id),
+    path TEXT NOT NULL,
+    vm_id INTEGER NOT NULL,
+    doc_id TEXT NOT NULL UNIQUE,
+    file_id TEXT NOT NULL,
+    disk_etag TEXT NOT NULL,
+    disk_resource_id TEXT NOT NULL DEFAULT '',
+    disk_text TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    chunked INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (owner_id, path)
+);
+CREATE TABLE IF NOT EXISTS staged_doc_updates (
+    doc_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (doc_id, seq)
+);
 CREATE TABLE IF NOT EXISTS mcp_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES accounts(id),

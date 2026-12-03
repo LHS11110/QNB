@@ -20,7 +20,7 @@ MCP_SESSION_IDLE_SECONDS = int(os.environ.get("QNB_MCP_IDLE_SECONDS", "180"))
 
 SERVER_INSTRUCTIONS = (
     "QNB 상시 대기 MCP 서버입니다. 모든 파일 편집은 백엔드 스테이징 영역에서 "
-    "Automerge CRDT로 병합되어 연결된 브라우저 협업자에게 즉시 브로드캐스팅되며, "
+    "Yjs CRDT로 병합되어 연결된 브라우저 협업자에게 즉시 브로드캐스팅되며, "
     "스테이징 파일을 점유한 활성 사용자(브라우저/MCP)가 0명이 되면 자동으로 VM 디스크에 저장 후 스테이징에서 내립니다. "
     "qnb_editor_context로 이 토큰 사용자가 IDE에서 지금 보고 있는 파일 · 커서 줄 · 드래그한 선택 영역 · 화면에 보이는 코드 · "
     "열린 파일 목록을 실시간으로 읽을 수 있고, qnb://editor/context 리소스를 구독하면 바뀔 때마다 알림을 받습니다. "
@@ -165,7 +165,7 @@ TOOLS = [
     },
     {
         "name": "qnb_open_staged_file",
-        "description": "파일을 백엔드 스테이징 영역으로 열어 현재 MCP 세션을 작업자로 등록하고 최신 Automerge 내용을 반환합니다.",
+        "description": "파일을 백엔드 스테이징 영역으로 열어 현재 MCP 세션을 작업자로 등록하고 최신 내용을 반환합니다.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -188,7 +188,7 @@ TOOLS = [
     },
     {
         "name": "qnb_edit_staged_file",
-        "description": "백엔드 스테이징 영역의 파일을 Automerge CRDT로 편집합니다. 연결된 다른 사용자에게 실시간 브로드캐스팅되며, 작업 중인 사용자가 0명이면 자동으로 파일시스템에 저장 후 스테이징에서 내립니다.",
+        "description": "백엔드 스테이징 영역의 파일을 Yjs CRDT로 편집합니다. 연결된 다른 사용자에게 실시간 브로드캐스팅되며, 작업 중인 사용자가 0명이면 자동으로 파일시스템에 저장 후 스테이징에서 내립니다.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -373,6 +373,7 @@ def _call_tool(name, args, workspace, actor, mcp_session_id):
             workspace, file_path, mcp_session_id, actor,
             new_text=target_text,
             auto_unstage_if_zero=not keep,
+            include_text=True,
         )
 
     if name == "qnb_save_staged_file":
