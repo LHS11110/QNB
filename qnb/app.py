@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import agentlink, auth, gitops, wsearch, mcp_pairing, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import agentlink, auth, gitops, ratelimit, wsearch, mcp_pairing, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -29,6 +29,7 @@ app.config["SOCK_SERVER_OPTIONS"] = {
 sock = Sock(app)
 vm_connections = BoundedSemaphore(128)
 SESSION_AGE = 7 * 86400
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(16))
 COOKIE = "qnb_session"
 EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 VM_BASE = int(os.environ.get("QNB_VM_ID_BASE", "1900000000"))
@@ -94,7 +95,14 @@ def _mcp_token_from_headers():
     auth_hdr = request.headers.get("Authorization", "")
     if auth_hdr.lower().startswith("bearer "):
         return auth_hdr[7:].strip()
-    return request.args.get("token", "").strip()
+    # A token in the URL ends up in proxy access logs and browser history, so only the legacy
+    # HTTP+SSE transport (whose clients cannot set headers) may pass it that way.
+    if request.path in LEGACY_QUERY_TOKEN_PATHS:
+        return request.args.get("token", "").strip()
+    return ""
+
+
+LEGACY_QUERY_TOKEN_PATHS = {"/mcp/sse", "/api/mcp/sse", "/mcp/messages", "/api/mcp/messages"}
 
 
 @app.before_request
@@ -226,7 +234,16 @@ def valid_nickname(value, fallback_email=""):
     return cleaned
 
 
+def client_ip():
+    # The app listens on 127.0.0.1 behind nginx, which overwrites X-Real-IP with the peer address.
+    return request.headers.get("X-Real-IP") or request.remote_addr or "?"
+
+
 def external_origin():
+    # Links in emails, QR codes and install commands must not follow a forged Host header.
+    configured = os.environ.get("QNB_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    if configured:
+        return configured
     proto = "https" if (
         os.environ.get("QNB_SECURE_COOKIE") == "1"
         or request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
@@ -382,6 +399,7 @@ def workspaces_remove():
 @app.post("/api/signup")
 def signup():
     email, password = credentials()
+    ratelimit.signups.check("ip:" + client_ip())
     nickname = valid_nickname(payload().get("nickname"), email)
     encoded = generate_password_hash(password)
     try:
@@ -399,6 +417,7 @@ def signup():
             identity.create_profile(db, account_id, nickname)
     except sqlite3.IntegrityError as error:
         raise RequestError("계정을 만들 수 없습니다.", 409) from error
+    ratelimit.signups.hit("ip:" + client_ip())
     send_verification(account_id, email, nickname, force=True)
     with store.database() as db:
         account = db.execute("SELECT a.*, ? AS nickname FROM accounts a WHERE a.id = ?", (nickname, account_id)).fetchone()
@@ -434,10 +453,16 @@ def email_verify_link():
 @app.post("/api/login")
 def login():
     email, password = credentials()
+    keys = ("ip:" + client_ip(), "email:" + email)
+    ratelimit.login_failures.check(*keys)
     with store.database() as db:
         account = db.execute("SELECT * FROM accounts WHERE email = ?", (email,)).fetchone()
-    if not account or not check_password_hash(account["password"], password):
+    # Hash even for unknown emails so response time does not reveal which addresses have accounts.
+    password_ok = check_password_hash(account["password"] if account else DUMMY_PASSWORD_HASH, password)
+    if not account or not password_ok:
+        ratelimit.login_failures.hit(*keys)
         raise RequestError("이메일 또는 비밀번호를 확인하세요.", 401)
+    ratelimit.login_failures.clear(keys[1])
     mfa = store.get_mfa_record(account["id"])
     if mfa and mfa["enabled"]:
         mfa_token = store.create_challenge("mfa_login", secrets.token_urlsafe(16), account_id=account["id"], ttl=300)
@@ -459,9 +484,7 @@ def login_mfa():
     mfa = store.get_mfa_record(account_id)
     if not mfa or not mfa["enabled"]:
         raise RequestError("MFA 설정을 확인할 수 없습니다.", 400)
-    verified = auth.verify_totp(mfa["secret"], code) or store.consume_recovery_code(
-        account_id, auth.hash_recovery_code(code)
-    )
+    verified = check_second_factor(account_id, mfa, code, recovery=True)
     if not verified:
         # Re-issue token? Better: keep retry simple by asking user or allowing up to a few tries?
         # Consuming on mismatch prevents brute force; clear error instructs re-login if expired.
@@ -484,8 +507,25 @@ def security_status():
     return jsonify(store.security_overview(g.account["id"]))
 
 
+def check_second_factor(account_id, mfa, code, *, recovery):
+    """TOTP (each time step once) or, when allowed, a recovery code; wrong guesses are rate limited."""
+    keys = (f"account:{account_id}", "ip:" + client_ip())
+    ratelimit.code_failures.check(*keys)
+    verified = isinstance(code, str) and (
+        auth.totp_guard.verify(account_id, mfa["secret"], code)
+        or (recovery and store.consume_recovery_code(account_id, auth.hash_recovery_code(code)))
+    )
+    if not verified:
+        ratelimit.code_failures.hit(*keys)
+    return bool(verified)
+
+
 @app.post("/api/mfa/setup")
 def mfa_setup():
+    current = store.get_mfa_record(g.account["id"])
+    if current and current["enabled"]:
+        # Replacing the secret of an enabled MFA would let a stolen session lock the owner out.
+        raise RequestError("MFA가 이미 켜져 있습니다. 먼저 현재 코드로 MFA를 끈 뒤 다시 설정하세요.", 409)
     secret = auth.generate_totp_secret()
     store.save_mfa_secret(g.account["id"], secret)
     uri = auth.totp_uri(g.account["email"], secret)
@@ -498,7 +538,9 @@ def mfa_enable():
     mfa = store.get_mfa_record(g.account["id"])
     if not mfa:
         raise RequestError("먼저 MFA 설정을 시작하세요.")
-    if not auth.verify_totp(mfa["secret"], code):
+    if mfa["enabled"]:
+        raise RequestError("MFA가 이미 켜져 있습니다.", 409)
+    if not check_second_factor(g.account["id"], mfa, code, recovery=False):
         raise RequestError("6자리 인증 코드가 올바르지 않습니다.", 400)
     plain_codes, hashed_codes = auth.generate_recovery_codes()
     store.enable_mfa(g.account["id"], hashed_codes)
@@ -511,11 +553,7 @@ def mfa_disable():
     mfa = store.get_mfa_record(g.account["id"])
     if not mfa or not mfa["enabled"]:
         return jsonify(mfaEnabled=False)
-    verified = isinstance(code, str) and (
-        auth.verify_totp(mfa["secret"], code)
-        or store.consume_recovery_code(g.account["id"], auth.hash_recovery_code(code))
-    )
-    if not verified:
+    if not check_second_factor(g.account["id"], mfa, code, recovery=True):
         raise RequestError("현재 인증 코드 또는 복구 코드를 입력하세요.", 401)
     store.disable_mfa(g.account["id"])
     return jsonify(mfaEnabled=False)
@@ -689,7 +727,8 @@ def qr_login_poll():
 @app.post("/api/logout")
 def logout():
     with store.database() as db:
-        db.execute("DELETE FROM sessions WHERE token_hash = ?", (runtime.digest(request.cookies[COOKIE]),))
+        if token := request.cookies.get(COOKIE):
+            db.execute("DELETE FROM sessions WHERE token_hash = ?", (runtime.digest(token),))
     response = jsonify(email=None)
     response.delete_cookie(COOKIE)
     return response
@@ -810,7 +849,7 @@ def mcp_pairing_create():
 @app.post("/api/mcp-pairing/redeem")
 def mcp_pairing_redeem():
     data = payload()
-    client_key = request.headers.get("X-Real-IP") or request.remote_addr or "?"
+    client_key = client_ip()
     try:
         entry = mcp_pairing.pairings.redeem(data.get("code"), client_key)
     except mcp_pairing.PairingError as err:

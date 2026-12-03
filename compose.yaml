@@ -10,6 +10,8 @@ services:
       QNB_VM_DISK_GIB: "${QNB_VM_DISK_GIB:-6}"
       QNB_VM_ID_COUNT: "${QNB_VM_ID_COUNT:-32}"
       QNB_SECURE_COOKIE: "${QNB_SECURE_COOKIE:-0}"
+      # e.g. https://qnb.p-e.kr: links in emails / QR codes / install commands use it instead of the Host header.
+      QNB_PUBLIC_ORIGIN: "${QNB_PUBLIC_ORIGIN:-}"
       # Email verification (SMTP). Without QNB_SMTP_HOST codes are written to the web container log.
       QNB_SMTP_HOST: "${QNB_SMTP_HOST:-}"
       QNB_SMTP_PORT: "${QNB_SMTP_PORT:-587}"

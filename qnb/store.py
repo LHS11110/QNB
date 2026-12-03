@@ -1210,19 +1210,22 @@ def delete_verification(owner_id, path, function_key):
 DEFAULT_AGENT_MODEL = "gemini-flash-latest"
 
 
-def _agent_master_key_bytes():
+def app_secret(name):
+    """QNB_SECRET_KEY when set, otherwise a random value generated once and kept in app_secrets."""
     env_secret = os.environ.get("QNB_SECRET_KEY", "").strip()
     if env_secret:
-        return hashlib.sha256(env_secret.encode("utf-8")).digest()
+        return env_secret
     with database() as db:
-        row = db.execute("SELECT value FROM app_secrets WHERE name = 'agent_key_master'").fetchone()
+        row = db.execute("SELECT value FROM app_secrets WHERE name = ?", (name,)).fetchone()
         if row and row["value"]:
-            return hashlib.sha256(row["value"].encode("utf-8")).digest()
-        generated = secrets.token_urlsafe(48)
+            return row["value"]
         db.execute("BEGIN IMMEDIATE")
-        db.execute("INSERT OR IGNORE INTO app_secrets (name, value) VALUES ('agent_key_master', ?)", (generated,))
-        row = db.execute("SELECT value FROM app_secrets WHERE name = 'agent_key_master'").fetchone()
-        return hashlib.sha256(row["value"].encode("utf-8")).digest()
+        db.execute("INSERT OR IGNORE INTO app_secrets (name, value) VALUES (?, ?)", (name, secrets.token_urlsafe(48)))
+        return db.execute("SELECT value FROM app_secrets WHERE name = ?", (name,)).fetchone()["value"]
+
+
+def _agent_master_key_bytes():
+    return hashlib.sha256(app_secret("agent_key_master").encode("utf-8")).digest()
 
 
 def _encrypt_agent_secret(plaintext: str) -> str:

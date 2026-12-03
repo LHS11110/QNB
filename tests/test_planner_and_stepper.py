@@ -13,6 +13,13 @@ from unittest.mock import patch
 from qnb import identity, planner, runtime, stepper, store
 from qnb.runtime import RequestError
 
+
+def setUpModule():
+    # The HTTP tests here sign up from one address; start under a fresh per-address signup limit.
+    from qnb import ratelimit
+    ratelimit.reset_for_tests()
+
+
 HAS_GPP = shutil.which("g++") is not None
 HAS_JDK = shutil.which("javac") is not None and shutil.which("java") is not None
 HAS_FLASK = importlib.util.find_spec("flask") is not None

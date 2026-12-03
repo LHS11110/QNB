@@ -6,7 +6,6 @@ Email verification proves ownership of the address that invites are sent to.
 
 import hashlib
 import hmac
-import os
 import re
 import secrets
 import time
@@ -130,11 +129,14 @@ def workspace_account_name(owner_id, account_id):
 # ---------------- email verification ----------------
 
 def _pepper():
-    return os.environ.get("QNB_SECRET_KEY") or "qnb-email-verification"
+    # Never a constant: with a known pepper a leaked table gives away every pending 6-digit code.
+    return store.app_secret("email_verification_pepper")
 
 
-def _hash(value):
-    return hmac.new(_pepper().encode(), value.encode(), hashlib.sha256).hexdigest()
+def _hasher():
+    """Read the pepper before a write transaction opens: app_secret may need its own write."""
+    pepper = _pepper().encode()
+    return lambda value: hmac.new(pepper, value.encode(), hashlib.sha256).hexdigest()
 
 
 def is_verified(account):
@@ -143,6 +145,7 @@ def is_verified(account):
 
 def issue_code(account_id, *, force=False):
     """Create (or rotate) a verification code + link token. Returns (code, token) or raises on rate limit."""
+    _hash = _hasher()
     now = int(time.time())
     with store.database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -174,6 +177,7 @@ def _mark_verified(db, account_id):
 def verify_code(account_id, code):
     if not isinstance(code, str) or not re.fullmatch(r"\s*\d{6}\s*", code):
         raise RequestError("6자리 인증 코드를 입력하세요.")
+    _hash = _hasher()
     with store.database() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM email_verifications WHERE account_id = ?", (account_id,)).fetchone()
@@ -192,6 +196,7 @@ def verify_code(account_id, code):
 def verify_token(token):
     if not isinstance(token, str) or not 20 <= len(token) <= 100:
         raise RequestError("인증 링크가 올바르지 않습니다.")
+    _hash = _hasher()
     with store.database() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""

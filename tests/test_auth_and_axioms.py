@@ -15,6 +15,13 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from qnb import auth, store
 from qnb.runtime import check_lean, proof_records
 
+
+def setUpModule():
+    # The HTTP tests here sign up from one address; start under a fresh per-address signup limit.
+    from qnb import ratelimit
+    ratelimit.reset_for_tests()
+
+
 HAS_FLASK = importlib.util.find_spec("flask") is not None
 LEAN = os.environ.get("QNB_TEST_LEAN")
 INSPECTOR = Path(__file__).resolve().parents[1] / "qnb" / "Inspect.lean"

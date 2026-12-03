@@ -9,6 +9,13 @@ from unittest.mock import patch
 from qnb import store
 from qnb.runtime import RequestError
 
+
+def setUpModule():
+    # The HTTP tests here sign up from one address; start under a fresh per-address signup limit.
+    from qnb import ratelimit
+    ratelimit.reset_for_tests()
+
+
 HAS_FLASK = importlib.util.find_spec("flask") is not None
 
 

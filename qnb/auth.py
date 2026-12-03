@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import struct
+import threading
 import time
 from urllib.parse import quote
 
@@ -45,23 +46,54 @@ def _totp_at(key: bytes, counter: int) -> str:
     return f"{code % 1000000:06d}"
 
 
-def verify_totp(secret: str, code: str, now: float | None = None, window: int = 1) -> bool:
+def totp_step(secret: str, code: str, now: float | None = None, window: int = 1) -> int | None:
+    """The 30-second time step the code belongs to, or None when it matches none in the window."""
     if not isinstance(secret, str) or not isinstance(code, str):
-        return False
+        return None
     cleaned = re.sub(r"[\s-]+", "", code)
     if not re.fullmatch(r"\d{6}", cleaned):
-        return False
+        return None
     try:
         padded = secret + "=" * ((8 - len(secret) % 8) % 8)
         key = base64.b32decode(padded.encode("ascii"), casefold=True)
     except (ValueError, UnicodeEncodeError):
-        return False
+        return None
     step = int((time.time() if now is None else now) // 30)
-    matched = False
+    matched = None
     for delta in range(-window, window + 1):
         if hmac.compare_digest(_totp_at(key, step + delta), cleaned):
-            matched = True
+            matched = step + delta
     return matched
+
+
+def verify_totp(secret: str, code: str, now: float | None = None, window: int = 1) -> bool:
+    return totp_step(secret, code, now, window) is not None
+
+
+class TotpReplayGuard:
+    """Accepts each account's TOTP time step at most once, so an observed code cannot be replayed."""
+
+    def __init__(self):
+        self._last = {}
+        self._lock = threading.Lock()
+
+    def verify(self, account_id, secret, code, now=None) -> bool:
+        step = totp_step(secret, code, now)
+        if step is None:
+            return False
+        key = (account_id, hashlib.sha256(secret.encode()).hexdigest())  # a new secret starts afresh
+        with self._lock:
+            if step <= self._last.get(key, -1):
+                return False
+            self._last[key] = step
+        return True
+
+    def reset_for_tests(self):
+        with self._lock:
+            self._last.clear()
+
+
+totp_guard = TotpReplayGuard()
 
 
 def normalize_recovery_code(code: str) -> str:

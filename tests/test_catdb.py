@@ -3,6 +3,13 @@ import unittest
 
 from qnb import catdb, category
 
+
+def setUpModule():
+    # The HTTP tests here sign up from one address; start under a fresh per-address signup limit.
+    from qnb import ratelimit
+    ratelimit.reset_for_tests()
+
+
 SCHEMA = "\n".join([
     "database hr",
     "schema Emp",
