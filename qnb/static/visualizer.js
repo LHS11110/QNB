@@ -1383,7 +1383,7 @@ window.QNBVisualizer = (() => {
   function switchPane(pane) {
     activePane = pane;
     if (!studioOpen) setStudioVisible(true);
-    for (const key of ["lean", "python", "category", "project", "branch", "plot"]) {
+    for (const key of ["lean", "python", "category", "project", "review", "verification", "plot"]) {
       $("viz-tab-" + key)?.classList.toggle("active", key === pane);
       $("viz-tab-" + key)?.setAttribute("aria-selected", String(key === pane));
       const box = $("viz-pane-" + key);
@@ -1393,8 +1393,8 @@ window.QNBVisualizer = (() => {
       setTimeout(() => drawCategoryCanvas(), 20);
     }
     if (pane === "plot") setTimeout(() => window.QNBPlot?.redraw(), 20);
-    if (pane === "branch") window.QNBBranch?.shown();
-    else window.QNBBranch?.hidden();
+    if (pane === "review") window.QNBReview.show();
+    if (pane === "verification") window.QNBVerification?.show();
     if (pane === "python") setTimeout(() => structView?.draw(), 20);
     if (pane === "project") {
       if (!projectData) analyzeProject();
@@ -2364,8 +2364,8 @@ window.QNBVisualizer = (() => {
     setStudioVisible(true);
     let ready = false;
     await host.runTask(async () => {
-      await host.ensureDir("/examples");
-      if (example.projectPath) await host.ensureDir(example.projectPath);
+      const directories = new Set(Object.keys(example.files).map(path => path.slice(0, path.lastIndexOf("/")) || "/"));
+      for (const directory of directories) await host.ensureDir(directory);
       for (const [path, content] of Object.entries(example.files)) {
         await host.writeOrUpdateFile(path, content);
       }
@@ -2528,7 +2528,8 @@ window.QNBVisualizer = (() => {
     $("viz-tab-python").onclick = () => switchPane("python");
     $("viz-tab-category").onclick = () => switchPane("category");
     $("viz-tab-project").onclick = () => switchPane("project");
-    $("viz-tab-branch").onclick = () => switchPane("branch");
+    $("viz-tab-review").onclick = () => switchPane("review");
+    $("viz-tab-verification").onclick = () => switchPane("verification");
     $("viz-tab-plot").onclick = () => switchPane("plot");
     window.QNBPlot?.mount(host);
     if (window.QNBStructViz && $("viz-struct-canvas")) {

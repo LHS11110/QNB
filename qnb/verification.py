@@ -18,7 +18,7 @@ import re
 import secrets
 import threading
 
-from . import branchcheck, runtime, store
+from . import function_source, runtime, store
 from .runtime import RequestError
 
 LOG = logging.getLogger(__name__)
@@ -40,15 +40,15 @@ def normalized(lines):
 
 def functions_in(code, language, path=""):
     """Functions of a source file: stable key, display name, lines and content hash."""
-    lang = branchcheck.language_for(language, path)
+    lang = function_source.language_for(language, path)
     if lang is None or not isinstance(code, str) or len(code) > MAX_CODE:
         return []
     try:
         if lang == "python":
-            fns = branchcheck.PythonFrontend(code).functions()
+            fns = function_source.python_functions(code)
         else:
-            fns = branchcheck.BraceFrontend(code, lang).functions()
-    except (branchcheck.AnalysisError, RecursionError, branchcheck.ParseFail):
+            fns = function_source.BraceFrontend(code, lang).functions()
+    except (SyntaxError, RecursionError, ValueError):
         return []
     lines = code.split("\n")
     out = []
@@ -151,7 +151,7 @@ def verify(owner_id, vm_id, account_id, path, function, lean_path, lean_decl, re
         raise RequestError("Lean 정리 이름이 올바르지 않습니다.")
     lean_decl = lean_decl.strip()
     code = read_file(path)
-    language = branchcheck.language_for(None, path)
+    language = function_source.language_for(None, path)
     if language is None:
         raise RequestError("함수 검증은 Python · C/C++ · Java · JavaScript · Rust 파일에서 사용할 수 있습니다.")
     functions = functions_in(code, language, path)

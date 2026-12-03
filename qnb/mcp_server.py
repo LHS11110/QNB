@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import branchcheck, channels, collab, editorctx, runtime, verification
+from . import channels, collab, editorctx, reviews, runtime, verification
 from .runtime import RequestError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -27,6 +27,13 @@ SERVER_INSTRUCTIONS = (
 )
 
 EDITOR_TOOLS = [
+    {"name": "qnb_review_claim", "description": "IDE 검토 대기열에서 현재 사용자의 요구사항 하나를 배정받거나 기존 배정을 갱신합니다. paused이면 사람이 검토할 때까지 기다리세요.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "qnb_review_step", "description": "배정된 작업에서 현재 세부 단계의 실제 수행 결과를 기록하고 다음 단계를 받습니다.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "position": {"type": "integer"},
+                     "result": {"type": "string"}}, "required": ["id", "position", "result"]}},
+    {"name": "qnb_review_submit", "description": "배정된 파일의 작업을 제출합니다. 서버가 지정된 Lean 정리를 검사하고 변경 전후를 비교해 사람의 검토를 요청합니다.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
     {
         "name": "qnb_editor_context",
         "description": "이 MCP 토큰의 사용자가 IDE에서 지금 보고 있는 것을 반환합니다: 열린 파일 경로와 이름, 언어, 커서 위치와 그 줄의 "
@@ -53,19 +60,6 @@ EDITOR_TOOLS = [
                 "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 30, "default": 25},
             },
             "required": ["since_version"],
-        },
-    },
-    {
-        "name": "qnb_analyze_code",
-        "description": "파일(또는 그 안의 함수 하나)을 Z3로 분석합니다: 조건문마다 참/거짓이 될 수 있는지와 그 입력, 반복문의 반복 "
-                       "횟수 · 종료 여부 · 무한 루프 입력, 0으로 나누기 · 인덱스 범위 경고, 그리고 함수마다 부수 효과(매개변수 · "
-                       "전역 · 객체 상태 변경, 입출력, 난수, 외부 호출)를 반환합니다.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "분석할 파일 (생략하면 사용자가 보고 있는 파일)"},
-                "function": {"type": "string", "description": "이 함수만 분석"},
-            },
         },
     },
     {
@@ -246,6 +240,14 @@ def _call_tool(name, args, workspace, actor, mcp_session_id):
     owner_id = workspace["owner_id"]
     vm_id = workspace["vm_id"]
 
+    if name in ("qnb_review_claim", "qnb_review_step", "qnb_review_submit"):
+        scope = (owner_id, actor["accountId"])
+        if name == "qnb_review_claim":
+            return reviews.claim(scope, mcp_session_id)
+        if name == "qnb_review_step":
+            return reviews.finish_step(scope, mcp_session_id, args)
+        return reviews.submit(scope, mcp_session_id, args.get("id"), workspace, _reader(workspace))
+
     if name == "qnb_workspace_status":
         status = collab.staging.list_staged(owner_id)
         return {
@@ -413,13 +415,6 @@ def _call_editor_tool(name, args, workspace, actor):
         snap = _editor_snapshot(workspace, actor)
         snap["changed"] = version > since
         return snap
-    if name == "qnb_analyze_code":
-        path = _target_path(args, workspace, actor)
-        code = _reader(workspace)(path)
-        try:
-            return branchcheck.analyze(code, None, path, args.get("function") or None)
-        except branchcheck.AnalysisError as err:
-            raise RequestError(str(err)) from err
     if name == "qnb_function_verifications":
         path = _target_path(args, workspace, actor)
         reader = _reader(workspace)

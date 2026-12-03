@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import auth, branchcheck, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import auth, catdb, catdb_store, category, channels, codegraph, collab, editorctx, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1787,6 +1787,16 @@ def verify_function(workspace, account_id, data):
     return result
 
 
+@app.route("/api/reviews", methods=["GET", "POST"])
+def agent_review_board():
+    if g.auth_kind != "browser":
+        raise RequestError("사람의 검토는 IDE에서 진행하세요.", 403)
+    scope = (g.workspace["owner_id"], g.account["id"])
+    if request.method == "GET":
+        return jsonify(reviews.board(scope))
+    return jsonify(reviews.human(scope, payload(), _workspace_reader(g.workspace)))
+
+
 @app.post("/api/verifications/status")
 def verification_status_route():
     data = payload()
@@ -1809,29 +1819,6 @@ def verification_unbind_route():
 @app.get("/api/verifications")
 def verification_list_route():
     return jsonify(verifications=store.list_verifications(g.workspace["owner_id"]))
-
-
-# Z3 queries are CPU-bound; a few at a time keeps the web workers responsive.
-branch_analyses = BoundedSemaphore(4)
-
-
-@app.post("/api/branch-analysis")
-def branch_analysis_route():
-    """Decide with Z3 which branches and loop conditions of a file can be taken (the code is only parsed)."""
-    data = payload()
-    code = data.get("code")
-    if not isinstance(code, str):
-        raise RequestError("분석할 코드 문자열이 필요합니다.")
-    path = data.get("path") if isinstance(data.get("path"), str) else ""
-    function = data.get("function") if isinstance(data.get("function"), str) else None
-    if not branch_analyses.acquire(timeout=5):
-        raise RequestError("다른 분기 분석이 진행 중입니다. 잠시 후 다시 시도하세요.", 429)
-    try:
-        return jsonify(branchcheck.analyze(code, data.get("language"), path, function))
-    except branchcheck.AnalysisError as err:
-        raise RequestError(str(err)) from err
-    finally:
-        branch_analyses.release()
 
 
 def _category_database():

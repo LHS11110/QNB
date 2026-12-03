@@ -207,23 +207,32 @@ claude mcp add --transport http qnb https://qnb.p-e.kr/mcp --header "Authorizati
 
 언어·노드·관계 필터와 **선택 노드 주변만** 보기로 큰 그래프를 좁힐 수 있고, 노드를 선택하면 들어오고 나가는 의존 관계를 확인하고 정의 위치의 파일을 바로 열 수 있습니다. 한 번에 최대 400개 파일, 4 MiB까지 분석하며 `.git`, `node_modules`, `__pycache__`, `build`, `target` 같은 폴더와 숨김 폴더는 건너뜁니다.
 
-## Z3 분기 분석과 Lean 함수 검증
+## 에이전트 작업 검토
 
-시각화 패널의 **⑂ 분기 분석** 탭은 열린 Python · C/C++ · Java · JavaScript · Rust 파일을 [Z3](https://github.com/Z3Prover/z3)로 분석합니다. 조건문마다 참과 거짓이 각각 가능한지 증명하고 그 입력을 제시하며, 항상 참 · 항상 거짓 · 도달 불가인 조건(죽은 코드)을 표시합니다. 반복문은 반복 횟수, 순위 함수에 의한 종료 증명, 무한 루프가 되는 입력을 보여 주고, 0으로 나누기 · 인덱스 범위 · assert 실패 가능성과 함수의 부수 효과(매개변수 · 필드 · 전역 변경, 입출력, 난수, 외부 호출)도 함께 표시합니다.
+시각화 패널의 **명령 센터**에서 기존 파일 경로와 요구사항을 등록합니다. 등록 시점의 파일이 비교 기준입니다. 증명이 필요한 경우 Lean 파일과 정리 이름을 함께 지정합니다.
 
-함수 카드에서 함수 하나를 Lean 정리 하나와 연결하면 서버가 Lean으로 검사하고, 정리가 `sorry`나 허용되지 않은 공리 없이 통과하면 편집기의 함수 정의 바로 위에 초록색 ✓가 표시됩니다. 함수와 정리는 1대1로만 연결되며, 함수나 Lean 파일이 바뀌면 다시 검사해야 체크가 돌아옵니다. MCP 에이전트도 `qnb_verify_function` · `qnb_function_verifications`로 같은 작업을 할 수 있고, `qnb_editor_context`나 `qnb://editor/context` 리소스로 사용자가 보고 있는 파일 · 커서 · 선택 영역을 실시간으로 읽습니다.
+1. 같은 계정·워크스페이스에 연결된 CLI 에이전트가 `qnb_review_claim`을 호출해 작업을 가져옵니다. 처리 한도는 기본 2이며 작업 중·검토 대기 항목마다 1, 학습 중인 검토에는 2를 계산합니다. 15분 동안 갱신하지 않은 배정은 다음 요청에서 다시 배정할 수 있습니다.
+2. 에이전트가 작업 파일과 필요한 증명을 수정하고 `qnb_review_submit {id}`를 호출합니다. 서버는 지정된 정리의 Lean 검사 결과를 기록하고 기준본과 제출 파일의 차이를 계산합니다. 이 검사는 지정된 수학 정리를 대상으로 하며, 코드와 정리의 대응은 검토자가 확인합니다.
+3. **새로 고침**을 누르면 위험 신호가 많은 검토가 먼저 표시됩니다. Python은 구문 트리와 반환식·호출·조건식·예외 변경을 비교합니다. 지원 언어는 함수 시그니처와 본문 변경도 표시하며 모든 파일에서 줄 단위 Diff를 볼 수 있습니다. **현재 파일 실행·시각화**는 IDE의 코드 실행기나 좌표계로 연결됩니다.
+4. 검토자는 **더 학습하기** 또는 **이해함**을 직접 기록합니다. 필요하면 사유와 함께 재작업을 요청합니다. 승인은 제출본과 지정 증명이 그대로이고, 지정한 정리가 통과했으며, 이해를 확인한 경우에 가능합니다. 승인 대상은 파일 스냅샷입니다. 수정 사항은 이미 워크스페이스에 있고 배포는 별도입니다.
+
+명령 센터의 **요구사항으로 단계 초안 만들기**는 현재 동작 확인, 요구사항의 각 줄, 결과 검증을 편집 가능한 단계로 만듭니다. CLI는 배정 응답의 단계 순서대로 `qnb_review_step {id, position, result}`를 호출합니다. 단계별 결과는 작업 카드에 표시되고 재작업 시 다시 진행합니다.
+
+**검증 결과와 변경 보기**는 등록 시점과 제출 시점의 파일을 나란히 보여 줍니다. **현재 폴더의 Git 변경 트리**는 탐색기 폴더 아래의 수정·삭제·추가 등 Git 변경을 경로별로 표시합니다. 실행 기록의 이전·다음 버튼으로 코드 상태나 Lean 목표를 되짚을 수 있고, **튜토리얼**에서는 실습과 퀴즈로 개념을 확인할 수 있습니다.
+
+## Lean 함수 검증
+
+시각화 패널의 **함수 검증** 탭에서 함수 하나를 Lean 정리 하나와 연결하면 서버가 Lean으로 검사하고, 정리가 `sorry`나 허용되지 않은 공리 없이 통과하면 편집기의 함수 정의 바로 위에 초록색 ✓가 표시됩니다. 함수와 정리는 1대1로만 연결되며, 함수나 Lean 파일이 바뀌면 다시 검사해야 체크가 돌아옵니다. MCP 에이전트도 `qnb_verify_function` · `qnb_function_verifications`로 같은 작업을 할 수 있고, `qnb_editor_context`나 `qnb://editor/context` 리소스로 사용자가 보고 있는 파일 · 커서 · 선택 영역을 실시간으로 읽습니다.
 
 예제를 VM 워크스페이스에 복사해 열어 보세요.
 
 | 예제 | 내용 |
 | --- | --- |
-| [examples/z3/branches.py](examples/z3/branches.py) | 판정 종류별 예: 둘 다 가능, 항상 참/거짓, 도달 불가, 유한 · 종료 · 무한 반복문, 0으로 나누기, 인덱스 범위 |
-| [branches.cpp](examples/z3/branches.cpp) · [Branches.java](examples/z3/Branches.java) · [branches.rs](examples/z3/branches.rs) · [branches.js](examples/z3/branches.js) | 이진 탐색 종료 증명, `unsigned` 음수 불가, 짝수 단계 무한 루프, Collatz `n = 0`, `else if` 소거 등 |
 | [examples/verification/arith.py](examples/verification/arith.py) + [Arith.lean](examples/verification/Arith.lean) | `clamp` · `abs_diff` · `max3` · `sum_to`(반복문 불변식) · `gcd`(유클리드 반복문 = `Nat.gcd`)와 짝을 이루는 정리 |
 | [examples/verification/bounds.rs](examples/verification/bounds.rs) + [RustSpecs.lean](examples/verification/RustSpecs.lean) | overflow 없는 Rust 함수를 Int/Nat으로 모델링한 정리 (Python 쪽과 다른 정리 → 1대1) |
 | [examples/verification/Failing.lean](examples/verification/Failing.lean) | `sorry` 때문에 검증이 실패하는 예와 고친 증명 |
 
-Z3 예제의 `[z3: …]` 주석은 분석기가 내놓아야 하는 판정이며 `tests/test_examples.py`가 확인합니다. Lean 예제는 코어 Lean 4(Mathlib 없음)로 증명했고, `QNB_TEST_LEAN`을 지정하면 같은 테스트가 Lean으로 컴파일합니다.
+Lean 예제는 코어 Lean 4(Mathlib 없음)로 증명했고, `QNB_TEST_LEAN`을 지정하면 같은 테스트가 Lean으로 컴파일합니다.
 
 ## 검사
 

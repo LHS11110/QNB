@@ -2087,7 +2087,7 @@ function scheduleVerificationRefresh(path, delay = 700) {
 async function refreshVerification(path) {
   const text = studioHost.fileText(path);
   if (text === null || text === undefined) return;
-  const result = await api("/api/verifications/status", { path, code: text });
+  const result = await api("verifications/status", { path, code: text });
   if (studioHost.fileText(path) !== text) {  // edited while asking: the lines no longer match
     scheduleVerificationRefresh(path);
     return;
@@ -2994,6 +2994,7 @@ $("col-mode-add")?.addEventListener("click", () => {
 });
 
 function renderWorkbench() {
+  window.QNBVerification?.activeFileChanged();
   const tab = activeTab();
   renderTabs();
   const proofVisible = graphVisible && graphMode === "proof";
@@ -4003,26 +4004,6 @@ const studioHost = {
     editorInstanceForPath(norm)?.setHighlightLine(line, kind, scroll);
   },
   runPlainFile,
-  /* Branch analysis → function debugging: pick a Rust function as the entry, fill its parameters with a
-   * witness input found by Z3 and run it step by step. */
-  async debugRustFunction(filePath, name, values) {
-    const norm = filePath.startsWith("/") ? filePath : "/" + filePath;
-    if (graphVisible) { graphVisible = false; renderWorkbench(); renderEntries(); }
-    if (active !== norm) await openFile(norm);
-    const tab = tabs.get(norm);
-    if (!tab || !rustEntryIsVisible(tab)) return false;
-    refreshRustEntry(tab);
-    const fn = (tab.rustFns || []).find((f) => !f.isMain && f.name === name);
-    if (!fn) return false;
-    adoptRustEntry(tab, fn);
-    for (const [param, value] of Object.entries(values || {})) {
-      if (Object.hasOwn(tab.rustEntry.values, param)) tab.rustEntry.values[param] = value;
-    }
-    tab.rustEntry.reroll = false;
-    refreshRustEntry(tab);
-    await runPlainFile(norm);
-    return true;
-  },
   verificationFor: (filePath) => verificationState.get(filePath) || null,
   refreshVerification: (filePath) => refreshVerification(filePath),
   /* Tutorial helpers: the editor text, a line's on-screen box and in-place text replacement. */

@@ -102,6 +102,27 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
     last_used_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS mcp_tokens_account ON mcp_tokens (account_id);
+CREATE TABLE IF NOT EXISTS agent_reviews (
+    id INTEGER PRIMARY KEY, owner INTEGER NOT NULL REFERENCES accounts(id),
+    reviewer INTEGER NOT NULL REFERENCES accounts(id), path TEXT NOT NULL, requirement TEXT NOT NULL,
+    baseline TEXT NOT NULL, lean_path TEXT NOT NULL, theorem TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued', understanding TEXT NOT NULL DEFAULT 'unrated',
+    worker TEXT, lease INTEGER, revision INTEGER NOT NULL DEFAULT 0, report TEXT, feedback TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS agent_reviews_queue ON agent_reviews(owner, reviewer, state, id);
+CREATE TABLE IF NOT EXISTS review_steps (
+    task INTEGER NOT NULL REFERENCES agent_reviews(id), position INTEGER NOT NULL,
+    instruction TEXT NOT NULL, result TEXT, PRIMARY KEY(task, position)
+);
+CREATE TABLE IF NOT EXISTS review_feedback (
+    id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES agent_reviews(id),
+    revision INTEGER NOT NULL, action TEXT NOT NULL, value TEXT NOT NULL, recorded INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_feedback_task ON review_feedback(task,id);
+CREATE TABLE IF NOT EXISTS review_capacity (
+    owner INTEGER NOT NULL REFERENCES accounts(id), reviewer INTEGER NOT NULL REFERENCES accounts(id),
+    capacity INTEGER NOT NULL, PRIMARY KEY(owner, reviewer)
+);
 CREATE TABLE IF NOT EXISTS function_verifications (
     owner_id INTEGER NOT NULL REFERENCES accounts(id),
     path TEXT NOT NULL,

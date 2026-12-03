@@ -21,7 +21,8 @@
   <script src="/static/catedit.js" defer></script>
   <script src="/static/visualizer.js" defer></script>
   <script src="/static/rustfn.js" defer></script>
-  <script src="/static/branchview.js" defer></script>
+  <script src="/static/reviewview.js" defer></script>
+  <script src="/static/verificationview.js" defer></script>
   <script src="/static/tutorial-data.js" defer></script>
   <script src="/static/tutorial.js" defer></script>
   <script src="/static/vmmetrics.js" defer></script>
@@ -1336,7 +1337,8 @@
               <button id="viz-tab-python" type="button" role="tab" aria-selected="false" class="viz-tab">⚡ 코드 실행</button>
               <button id="viz-tab-category" type="button" role="tab" aria-selected="false" class="viz-tab">𝒞 범주론</button>
               <button id="viz-tab-project" type="button" role="tab" aria-selected="false" class="viz-tab">⇄ 프로젝트 흐름</button>
-              <button id="viz-tab-branch" type="button" role="tab" aria-selected="false" class="viz-tab" title="Z3 SMT 솔버로 조건문 분기 가능성 · 반복문 종료를 증명">⑂ 분기 분석</button>
+              <button id="viz-tab-review" type="button" role="tab" aria-selected="false" class="viz-tab">명령 센터</button>
+              <button id="viz-tab-verification" type="button" role="tab" aria-selected="false" class="viz-tab" title="함수와 Lean 정리를 연결하고 검증">✓ 함수 검증</button>
               <button id="viz-tab-plot" type="button" role="tab" aria-selected="false" class="viz-tab">📐 좌표계</button>
             </div>
             <span id="viz-parallel-badge" class="viz-parallel-badge" hidden></span>
@@ -1536,15 +1538,28 @@
           </section>
 
 
-          <section id="viz-pane-branch" class="viz-pane viz-branch-pane" hidden>
-            <div class="viz-proj-toolbar">
-              <button id="viz-branch-run" type="button" class="primary">⑂ Z3로 분석</button>
-              <label class="viz-branch-auto"><input id="viz-branch-auto" type="checkbox" checked> 편집하면 다시 분석</label>
-              <span id="viz-branch-status" class="viz-proj-status"></span>
-            </div>
-            <div id="viz-branch-summary" class="branch-summary"></div>
-            <div id="viz-branch-body" class="branch-body"></div>
-            <p id="viz-branch-model" class="branch-model"></p>
+          <section id="viz-pane-review" class="viz-pane review-pane" hidden>
+            <form id="review-create">
+              <label>대상 파일 <input name="path" required placeholder="/src/main.py"></label>
+              <label>요구사항 <textarea name="requirement" required maxlength="2000"></textarea></label>
+              <label>세부 단계 <textarea name="steps" rows="3" placeholder="한 줄에 한 단계씩 입력"></textarea></label>
+              <button id="review-plan" type="button">요구사항으로 단계 초안 만들기</button>
+              <details><summary>Lean 정리 지정</summary>
+                <label>증명 파일 <input name="leanPath" placeholder="/Proofs.lean"></label>
+                <label>정리 이름 <input name="theorem"></label>
+              </details>
+              <button type="submit">작업 등록</button>
+            </form>
+            <label>동시 처리 한도 <select id="review-capacity"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+            <button id="review-refresh" type="button">새로 고침</button>
+            <button id="review-tree" type="button">현재 폴더의 Git 변경 트리</button>
+            <div id="review-tree-body"></div>
+            <p id="review-message" role="status"></p>
+            <div id="review-list"></div>
+          </section>
+
+          <section id="viz-pane-verification" class="viz-pane viz-verification-pane" hidden>
+            <div id="verification-body" class="verification-body"></div>
           </section>
 
           <section id="viz-pane-project" class="viz-pane" hidden>

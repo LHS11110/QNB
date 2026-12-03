@@ -7,44 +7,13 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from qnb import branchcheck, verification
-
-try:
-    import z3  # noqa: F401
-except ImportError:  # pragma: no cover
-    z3 = None
+from qnb import verification
 
 ROOT = Path(__file__).resolve().parent.parent / "examples"
-TAG = re.compile(r"\[z3: ([a-z0-9 ]+)\]")
 # arith.py / bounds.rs headers: "#   clamp       clamp_spec   …" or "//   clamp_i64     clamp_rs_spec   …"
 PAIR = re.compile(r"^(?:#|//)\s{3}(\w+)\s+(\w+_spec)\s")
 COMMENTS = re.compile(r"/-.*?-/|--[^\n]*", re.S)
 LEAN = os.environ.get("QNB_TEST_LEAN") or shutil.which("lean")
-
-
-@unittest.skipIf(z3 is None, "z3-solver is required for branch analysis")
-class Z3ExampleTests(unittest.TestCase):
-    def test_every_tagged_line_gets_its_verdict_and_nothing_else_is_reported(self):
-        files = sorted((ROOT / "z3").iterdir())
-        self.assertGreaterEqual(len(files), 5)
-        for path in files:
-            source = path.read_text()
-            result = branchcheck.analyze(source, None, str(path))
-            found = {}
-            for fn in result["functions"]:
-                for b in fn["branches"]:
-                    found.setdefault(b["line"], []).append(b["verdict"])
-                for loop in fn["loops"]:
-                    found.setdefault(loop["line"], []).append("loop " + loop["terminates"])
-                for w in fn["warnings"]:
-                    found.setdefault(w["line"], []).append("warn " + w["kind"])
-            for number, line in enumerate(source.split("\n"), 1):
-                tag = TAG.search(line)
-                with self.subTest(file=path.name, line=number):
-                    if tag:
-                        self.assertIn(tag.group(1).strip(), found.get(number, []))
-                    else:
-                        self.assertEqual(found.get(number, []), [])
 
 
 class VerificationExampleTests(unittest.TestCase):
