@@ -561,6 +561,7 @@ void main() {
     }
 
     build() {
+      this.release();
       this.batches = [];
       if (!this.gl || !this.result) return;
       const [nx, ny, nz] = this.normaliser();
@@ -587,6 +588,22 @@ void main() {
       this.batches = this.batches.filter(Boolean);
       this.frameLines = this.frame();
       this.schedule();
+    }
+
+    /* Delete the GPU buffers of the current batches and frame lines. Without this every rebuild
+       (once per frame while a slider plays) leaks buffers until the WebGL context stalls. */
+    release() {
+      const gl = this.gl;
+      if (!gl) return;
+      const free = (batch) => {
+        if (!batch) return;
+        if (batch.type === "group") { batch.items.forEach(free); return; }
+        for (const key of ["pos", "nrm", "col"]) if (batch[key]) gl.deleteBuffer(batch[key]);
+      };
+      (this.batches || []).forEach(free);
+      (this.frameLines || []).forEach(free);
+      this.batches = [];
+      this.frameLines = [];
     }
 
     buffer(data) {
@@ -1041,6 +1058,7 @@ zrange = -5..5
       overrides = {};
       current.path = path;
       current.viewSet = false;
+      stopAllPlaying();
       g3?.setSpin(false);
     }
     current.text = text;
@@ -1087,8 +1105,101 @@ zrange = -5..5
     if (is3d()) g3.schedule(); else g2.schedule();
   }
 
+  /* ---- slider playback ----
+     Every playing slider is advanced by one shared requestAnimationFrame loop, which then evaluates
+     the file and draws once. (Per-slider loops each cancelled the render the other had scheduled,
+     so with two sliders playing nothing was ever drawn.) Values advance by elapsed time, so the
+     speed stays the same when a heavy graph lowers the frame rate, and they are kept unrounded:
+     snapping to the slider's step could leave a coarse-step slider stuck in place. */
+  const PLAY_PERIOD = 4;           // seconds for one sweep from min to max
+  const LIST_REFRESH_MS = 250;     // the line list is rebuilt at most this often while playing
+  const playing = new Map();       // slider name -> { dir, min, max }
+  let playFrame = null, playLast = 0, listShown = 0, computeFrame = null;
+
+  function recompute({ list = true } = {}) {
+    current.result = window.QNBPlotLang.run(current.text, overrides);
+    g2.result = current.result;
+    if (is3d()) g3.setData(current.result); else g2.draw();
+    if (list) renderList(current.result);
+  }
+
+  /* A slider dragged by hand: draw once on the next frame, unless the play loop will anyway. */
+  function scheduleCompute() {
+    if (playFrame !== null || computeFrame !== null) return;
+    computeFrame = requestAnimationFrame(() => { computeFrame = null; recompute(); });
+  }
+
+  function sliderRow(name) {
+    return [...els().sliders.children].find((row) => row.dataset.name === name);
+  }
+
+  function showSliderValue(name, v) {
+    const row = sliderRow(name);
+    if (!row) return;
+    const input = row.querySelector("input");
+    if (!input.matches(":active")) input.value = String(v);  // not while the user is dragging it
+    row.querySelector("output").textContent = String(+v.toPrecision(6));
+  }
+
+  function playStep(now) {
+    playFrame = null;
+    if (!playing.size || !current.path) return;
+    const dt = Math.min(0.1, Math.max(0, (now - (playLast || now)) / 1000));
+    playLast = now;
+    for (const [name, st] of playing) {
+      const span = st.max - st.min;
+      if (!(span > 0)) continue;
+      let v = (Object.hasOwn(overrides, name) ? overrides[name] : st.min) + st.dir * span * dt / PLAY_PERIOD;
+      if (v >= st.max) { v = st.max - Math.min(span, v - st.max); st.dir = -1; }
+      else if (v <= st.min) { v = st.min + Math.min(span, st.min - v); st.dir = 1; }
+      overrides[name] = v;
+      showSliderValue(name, v);
+    }
+    const listDue = now - listShown >= LIST_REFRESH_MS;
+    if (listDue) listShown = now;
+    recompute({ list: listDue });
+    playFrame = requestAnimationFrame(playStep);
+  }
+
+  function setPlaying(name, on) {
+    const slider = current.result?.sliders.find((x) => x.name === name);
+    if (!slider) return;
+    if (on) {
+      const v = Object.hasOwn(overrides, slider.name) ? overrides[slider.name] : Number(slider.value);
+      overrides[slider.name] = Math.max(slider.min, Math.min(slider.max, v));
+      const prev = playing.get(slider.name);
+      playing.set(slider.name, { dir: prev?.dir || (v >= slider.max ? -1 : 1), min: slider.min, max: slider.max });
+    } else {
+      playing.delete(slider.name);
+    }
+    const button = sliderRow(slider.name)?.querySelector(".viz-plot-play");
+    if (button) { button.textContent = on ? "⏸" : "▶"; button.setAttribute("aria-pressed", String(on)); }
+    if (playing.size && playFrame === null) {
+      cancelAnimationFrame(computeFrame);
+      computeFrame = null;
+      playLast = 0;
+      playFrame = requestAnimationFrame(playStep);
+    } else if (!playing.size && playFrame !== null) {
+      cancelAnimationFrame(playFrame);
+      playFrame = null;
+      recompute();  // leave the list showing the final values
+    }
+  }
+
+  function stopAllPlaying() {
+    playing.clear();
+    cancelAnimationFrame(playFrame);
+    playFrame = null;
+  }
+
   function renderSliders(result) {
     const box = els().sliders;
+    // Sliders removed from the file stop playing; the bounds of the rest follow the file.
+    for (const [name, st] of playing) {
+      const s = result.sliders.find((x) => x.name === name);
+      if (!s) playing.delete(name); else { st.min = s.min; st.max = s.max; }
+    }
+    if (!playing.size) stopAllPlaying();
     box.hidden = !result.sliders.length;
     const rows = result.sliders.map((s) => {
       const row = document.createElement("div");
@@ -1107,34 +1218,16 @@ zrange = -5..5
       input.oninput = () => {
         overrides[s.name] = Number(input.value);
         value.textContent = String(+Number(input.value).toPrecision(6));
-        cancelAnimationFrame(renderSliders.frame);
-        renderSliders.frame = requestAnimationFrame(() => {
-          current.result = window.QNBPlotLang.run(current.text, overrides);
-          g2.result = current.result;
-          if (is3d()) g3.setData(current.result); else g2.draw();
-          renderList(current.result);
-          syncSliderValues(current.result);
-        });
+        scheduleCompute();
       };
       const play = document.createElement("button");
       play.type = "button";
-      play.className = "viz-plot-mini";
-      play.textContent = "▶";
-      play.title = "값을 움직이며 애니메이션";
-      play.onclick = () => {
-        if (row.anim) { cancelAnimationFrame(row.anim); row.anim = null; play.textContent = "▶"; return; }
-        play.textContent = "⏸";
-        let dir = 1;
-        const tick = () => {
-          if (!row.isConnected) return;
-          let v = Number(input.value) + dir * (s.max - s.min) / 240;
-          if (v >= s.max || v <= s.min) { dir = -dir; v = Math.max(s.min, Math.min(s.max, v)); }
-          input.value = String(v);
-          input.oninput();
-          row.anim = requestAnimationFrame(tick);
-        };
-        row.anim = requestAnimationFrame(tick);
-      };
+      play.className = "viz-plot-mini viz-plot-play";
+      const on = playing.has(s.name);
+      play.textContent = on ? "⏸" : "▶";
+      play.setAttribute("aria-pressed", String(on));
+      play.title = "값을 움직이며 애니메이션 (여러 변수를 함께 재생할 수 있습니다)";
+      play.onclick = () => setPlaying(s.name, !playing.has(s.name));
       const save = document.createElement("button");
       save.type = "button";
       save.className = "viz-plot-mini";
@@ -1145,9 +1238,9 @@ zrange = -5..5
       row.dataset.name = s.name;
       return row;
     });
-    const same = box.children.length === rows.length && [...box.children].every((r, i) => r.dataset.name === rows[i].dataset.name && !r.anim);
+    const same = box.children.length === rows.length && [...box.children].every((r, i) => r.dataset.name === rows[i].dataset.name);
     if (same) {
-      // keep the live <input> under the pointer while dragging; just refresh bounds
+      // keep the live <input> under the pointer while dragging; refresh bounds and handlers
       [...box.children].forEach((r, i) => {
         const fresh = rows[i].querySelector("input"), live = r.querySelector("input");
         live.min = fresh.min; live.max = fresh.max; live.step = fresh.step;
@@ -1156,8 +1249,6 @@ zrange = -5..5
     }
     box.replaceChildren(...rows);
   }
-
-  function syncSliderValues() { /* values already shown live by each input */ }
 
   function writeBack(name, line, value) {
     const lines = current.text.split("\n");
