@@ -224,6 +224,58 @@ class CollabStagingAndMcpTests(unittest.TestCase):
             collab.staging.update_cursor(1, "/a.py", "ws-c", self.bob, 1, 1)
             self.assertNotIn("ws-c", {c["sessionId"] for c in collab.staging._room(1).files["/a.py"].collaborators()})
 
+    def test_edit_from_copy_of_unstaged_document_is_refused_not_merged(self):
+        """When the server lost the document (restart), it is created again from disk; an old copy must
+        re-attach (410) instead of being merged, which would keep one side's text at random."""
+        fs = FakeVMFilesystem({"/s.py": "hello\n"})
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/s.py", "ws-a", self.alice)
+            typed = collab.staging.bridge.update_text(opened["docBase64"], opened["fileId"], "hello world\n")
+            collab.staging.edit_file(self.workspace, "/s.py", "ws-a", self.alice,
+                                     changes_b64=typed["changesBase64"], doc_b64=typed["docBase64"])
+            collab.staging.unregister_client(1, "ws-a")  # connection dropped: flushed and unstaged
+            self.assertEqual(fs.files["/s.py"]["text"], "hello world\n")
+            collab.staging.reset_for_tests()  # server restart: retired documents are gone
+            collab.staging.register_client(1, "ws-b", self.alice)
+            more = collab.staging.bridge.update_text(typed["docBase64"], opened["fileId"], "hello world!\n")
+            with self.assertRaises(runtime.RequestError) as caught:
+                collab.staging.edit_file(self.workspace, "/s.py", "ws-b", self.alice,
+                                         changes_b64=more["changesBase64"], doc_b64=more["docBase64"])
+            self.assertEqual(caught.exception.status, collab.STALE_DOC_STATUS)
+            # the same copy is still accepted while the server keeps the document it came from
+            reopened = collab.staging.open_file(self.workspace, "/s.py", "ws-b", self.alice)
+            again = collab.staging.bridge.update_text(reopened["docBase64"], reopened["fileId"], "hello world!\n")
+            res = collab.staging.edit_file(self.workspace, "/s.py", "ws-b", self.alice,
+                                           changes_b64=again["changesBase64"], doc_b64=again["docBase64"])
+            self.assertEqual(res["text"], "hello world!\n")
+
+    def test_restaging_continues_the_retired_document_so_old_copies_still_merge(self):
+        """A tab that lost its connection while typing keeps merging after the file was unstaged and
+        staged again (even with the disk changed meanwhile): its edits and everyone else's survive."""
+        fs = FakeVMFilesystem({"/m.py": "one\ntwo\n"})
+        with patch("qnb.runtime.workspace", side_effect=fs.workspace):
+            bridge = collab.staging.bridge
+            collab.staging.register_client(1, "ws-a", self.alice)
+            opened = collab.staging.open_file(self.workspace, "/m.py", "ws-a", self.alice)
+            collab.staging.unregister_client(1, "ws-a")  # alice's connection drops
+            offline = bridge.update_text(opened["docBase64"], opened["fileId"], "one alice\ntwo\n")
+            fs.files["/m.py"]["text"] = "zero\none\ntwo\n"  # e.g. a git checkout in the terminal
+            collab.staging.register_client(1, "ws-b", self.bob)
+            collab.staging.open_file(self.workspace, "/m.py", "ws-b", self.bob)
+            collab.staging.edit_file(self.workspace, "/m.py", "ws-b", self.bob,
+                                     new_text="zero\none\ntwo bob\n")
+            collab.staging.register_client(1, "ws-a2", self.alice)
+            res = collab.staging.edit_file(self.workspace, "/m.py", "ws-a2", self.alice,
+                                           changes_b64=offline["changesBase64"], doc_b64=offline["docBase64"],
+                                           auto_unstage_if_zero=False)
+            self.assertEqual(res["text"], "zero\none alice\ntwo bob\n")
+            # deleting the file forgets its history: a new file at that path starts a new document
+            collab.staging.close_file(self.workspace, "/m.py", "ws-b")
+            self.assertIn("/m.py", collab.staging._room(1).retired)
+            collab.staging.mutate_fs(self.workspace, self.bob, "delete", "/m.py")
+            self.assertNotIn("/m.py", collab.staging._room(1).retired)
+
     def test_pointer_relay_validates_and_respects_subscriptions(self):
         drain = lambda q: [q.get_nowait() for _ in range(q.qsize())]
         q_a, _ = collab.staging.register_client(1, "ws-a", self.alice)

@@ -34,6 +34,14 @@ function b64ToBytes(b64) {
   return bytes;
 }
 
+/* Character-level 3-way merge of two edits of `base`, done by Automerge on a throwaway document. */
+export function mergeText(base, theirs, mine) {
+  const root = A.from({ t: String(base) });
+  const a = A.change(A.load(A.save(root)), (d) => A.updateText(d, ["t"], String(theirs)));
+  const b = A.change(A.load(A.save(root)), (d) => A.updateText(d, ["t"], String(mine)));
+  return A.merge(a, b).t;
+}
+
 export class CollabSession {
   constructor(doc) {
     this.doc = doc;
@@ -53,6 +61,38 @@ export class CollabSession {
 
   toBase64() {
     return bytesToB64(A.save(this.doc));
+  }
+
+  /* Hash of the first change: copies of the same staged document share it. A document the server
+   * created again from disk (after everyone left the file) has another one, and merging unrelated
+   * histories would keep one side's text at random. */
+  rootHash(doc = this.doc) {
+    const first = A.getAllChanges(doc)[0];
+    return first ? A.decodeChange(first).hash : null;
+  }
+
+  /* After (re)attaching to the server's copy. Same document: merge, as for any remote change.
+   * Unrelated (the server created it again, e.g. after a restart): take the server's document and
+   * re-apply this tab's own unacknowledged edits with a 3-way merge against `base`, the last text this
+   * tab knew to be in sync, so that edits other people made meanwhile are kept as well.
+   * `push` says whether the server lacks something this copy now has. */
+  reconcile(docBase64, { base = null } = {}) {
+    const server = A.load(b64ToBytes(docBase64));
+    if (this.rootHash(server) === this.rootHash()) {
+      this.doc = A.merge(this.doc, server);
+      const known = new Set(A.getHeads(server));
+      return { related: true, text: this.doc.text, push: A.getHeads(this.doc).some((h) => !known.has(h)) };
+    }
+    const mine = this.text;
+    this.doc = server;
+    if (typeof base === "string" && mine !== base) {
+      const merged = mergeText(base, server.text, mine);
+      if (merged !== server.text) {
+        this.doc = A.change(server, (draft) => A.updateText(draft, ["text"], merged));
+        return { related: false, text: merged, push: true };
+      }
+    }
+    return { related: false, text: server.text, push: false };
   }
 
   applyLocalText(nextText) {
@@ -90,6 +130,11 @@ export class CollabSession {
     if (docBase64) {
       try {
         const remote = A.load(b64ToBytes(docBase64));
+        const heads = new Set(A.getHeads(next));
+        if (A.getHeads(remote).some((h) => !heads.has(h)) && this.rootHash(remote) !== this.rootHash(next)) {
+          // the server re-created this file's document: this copy has to re-attach instead of merging
+          return null;
+        }
         if (!appliedOk) {
           next = A.merge(next, remote);
           appliedOk = true;

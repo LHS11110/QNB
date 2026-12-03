@@ -19,6 +19,14 @@ function decodeChanges(list) {
   return (Array.isArray(list) ? list : []).map((c) => fromB64(c));
 }
 
+/* Hash of a document's first change. Two copies of the same staged file share it; a document
+ * created again from disk (after every user left and the file was unstaged) has a different one, and
+ * merging such unrelated histories would keep one side's text at random. */
+function rootHash(doc) {
+  const first = A.getAllChanges(doc)[0];
+  return first ? A.decodeChange(first).hash : null;
+}
+
 function makeDoc(fileId, text) {
   return A.from({ fileId: String(fileId || ""), text: String(text ?? "") });
 }
@@ -74,6 +82,7 @@ function handleCommand(req) {
       const remoteHeads = A.getHeads(remote);
       const missingRemoteHeads = remoteHeads.some((h) => !incomingHeads.has(h));
       if (!merged || missingRemoteHeads) {
+        if (rootHash(remote) !== rootHash(next)) throw new Error("STALE_DOC");
         next = A.merge(next, remote);
         merged = true;
       }

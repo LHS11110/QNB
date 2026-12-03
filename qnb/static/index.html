@@ -32,6 +32,7 @@
   <script src="/static/app.js" defer></script>
   <script src="/static/terminal.js" defer></script>
   <script src="/static/ide-extras.js" defer></script>
+  <script src="/static/sidepanel.js" defer></script>
   <script src="/static/channels.js" defer></script>
   <script src="/static/planner.js" defer></script>
   <script src="/static/weather.js" defer></script>
@@ -1167,6 +1168,22 @@
   <!-- ==================== COLLABORATIVE IDE & VISUAL STUDIO ==================== -->
   <main id="ide" hidden>
     <aside id="sidebar" class="sidebar">
+      <div class="side-tabs" role="tablist" aria-label="왼쪽 패널">
+        <button id="side-tab-explorer" type="button" role="tab" class="side-tab active" aria-selected="true" aria-controls="side-pane-explorer" title="탐색기 (Ctrl+Shift+E)">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><path d="M9.5 1.8H4.2A1.2 1.2 0 0 0 3 3v10a1.2 1.2 0 0 0 1.2 1.2h7.6A1.2 1.2 0 0 0 13 13V5.3L9.5 1.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M9.3 2v3.5H13" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+          <span>탐색기</span>
+        </button>
+        <button id="side-tab-search" type="button" role="tab" class="side-tab" aria-selected="false" aria-controls="side-pane-search" title="검색 (Ctrl+Shift+F)">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.3" stroke="currentColor" stroke-width="1.4"/><path d="m10.2 10.2 3.6 3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span>검색</span>
+        </button>
+        <button id="side-tab-git" type="button" role="tab" class="side-tab" aria-selected="false" aria-controls="side-pane-git" title="소스 제어 · Git (Ctrl+Shift+G)">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.7" stroke="currentColor" stroke-width="1.3"/><circle cx="4.5" cy="12.5" r="1.7" stroke="currentColor" stroke-width="1.3"/><circle cx="11.5" cy="5.5" r="1.7" stroke="currentColor" stroke-width="1.3"/><path d="M4.5 5.2v5.6M11.5 7.2c0 2.6-2.2 3.3-5.3 4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <span>Git</span>
+          <span id="side-git-count" class="side-tab-badge" hidden></span>
+        </button>
+      </div>
+      <div id="side-pane-explorer" class="side-pane" role="tabpanel" aria-labelledby="side-tab-explorer">
       <div class="side-head">
         <h2>탐색기</h2>
         <div class="icon-actions">
@@ -1195,6 +1212,91 @@
       <div id="git-bar" class="git-bar" hidden></div>
       <div id="file-list"></div>
       <button id="more-files" type="button" class="quiet" hidden>더 보기</button>
+      </div>
+
+      <div id="side-pane-search" class="side-pane" role="tabpanel" aria-labelledby="side-tab-search" data-mode="content" hidden>
+        <div class="side-head">
+          <h2>검색</h2>
+          <div class="icon-actions">
+            <button id="side-search-collapse" type="button" title="결과 모두 접기/펼치기" aria-label="결과 모두 접기/펼치기">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M4 6.5 8 3l4 3.5M4 13l4-3.5 4 3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="side-search-refresh" type="button" title="다시 검색" aria-label="다시 검색">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.6h-2.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="sp-search-box">
+          <div id="side-search-mode" class="sp-seg" role="group" aria-label="검색 대상">
+            <button type="button" data-mode="content" aria-pressed="true">파일 내용</button>
+            <button type="button" data-mode="files" aria-pressed="false">파일 이름</button>
+          </div>
+          <div class="sp-input-row">
+            <input id="side-search-input" type="search" placeholder="파일 내용 검색" aria-label="검색어" autocomplete="off" spellcheck="false" maxlength="200">
+            <span class="sp-input-opts sp-content-only">
+              <button id="side-search-case" type="button" aria-pressed="false" title="대/소문자 구분">Aa</button>
+              <button id="side-search-word" type="button" aria-pressed="false" title="단어 단위로">ab</button>
+              <button id="side-search-regex" type="button" aria-pressed="false" title="정규식 (grep -E)">.*</button>
+            </span>
+          </div>
+          <input id="side-search-include" class="sp-content-only" type="text" placeholder="포함할 파일 (예: *.py, *.lean)" aria-label="포함할 파일" autocomplete="off" spellcheck="false" maxlength="200">
+          <label class="sp-check"><input id="side-search-folder" type="checkbox"> 탐색기의 현재 폴더에서만</label>
+        </div>
+        <div id="side-search-status" class="sp-status" role="status"></div>
+        <div id="side-search-results" class="sp-results"></div>
+      </div>
+
+      <div id="side-pane-git" class="side-pane" role="tabpanel" aria-labelledby="side-tab-git" hidden>
+        <div class="side-head">
+          <h2>소스 제어</h2>
+          <div class="icon-actions">
+            <button id="git-fetch" type="button" title="가져오기 (git fetch)" aria-label="원격 저장소에서 가져오기">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.5 10.5a4.8 4.8 0 1 1 9-2.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M12.5 8.2v5.3M10.4 11.4l2.1 2.1 2.1-2.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="git-pull" type="button" title="끌어오기 (git pull --ff-only)" aria-label="끌어오기">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 2.5v9M4.5 8 8 11.5 11.5 8M3.5 14h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="git-push" type="button" title="푸시 (git push)" aria-label="푸시">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 13.5v-9M4.5 8 8 4.5 11.5 8M3.5 2h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="git-panel-refresh" type="button" title="새로 고침" aria-label="Git 상태 새로 고침">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.6h-2.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="git-empty" class="git-empty" hidden>
+          <p>이 워크스페이스에서 Git 저장소를 찾지 못했습니다.</p>
+          <p class="ws-meta">탐색기의 현재 폴더 <code id="git-empty-folder">/workspace</code>에 새 저장소를 만들 수 있습니다. 저장소를 복제하려면 터미널에서 <code>git clone</code>을 쓰세요.</p>
+          <button id="git-init" type="button" class="primary">저장소 만들기 (git init)</button>
+          <p id="git-empty-error" class="ws-error" role="alert"></p>
+        </div>
+        <div id="git-main" class="git-main" hidden>
+          <div id="git-repo-row" class="git-repo-row" hidden>
+            <select id="git-repo-select" aria-label="저장소 선택"></select>
+          </div>
+          <div class="git-branch-row">
+            <button id="git-branch-btn" type="button" class="git-branch-btn">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="4.5" cy="12.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><circle cx="11.5" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M4.5 5.1v5.8M11.5 7.1c0 2.6-2.2 3.3-5.3 4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              <span id="git-branch-name">main</span>
+            </button>
+            <span id="git-sync-state" class="git-sync-state"></span>
+          </div>
+          <div class="git-commit-box">
+            <textarea id="git-commit-message" rows="3" maxlength="8000" placeholder="커밋 메시지 (Ctrl+Enter로 커밋)" aria-label="커밋 메시지"></textarea>
+            <div class="git-commit-actions">
+              <button id="git-commit" type="button" class="primary">✓ 커밋</button>
+              <label class="sp-check" title="새 커밋 대신 마지막 커밋에 합칩니다. 이미 푸시한 커밋에는 쓰지 마세요."><input id="git-amend" type="checkbox"> 마지막 커밋 수정</label>
+            </div>
+          </div>
+          <div id="git-panel-status" class="sp-status" role="status" hidden></div>
+          <div id="git-changes" class="git-change-list"></div>
+          <details class="git-history" open>
+            <summary>커밋 기록</summary>
+            <div id="git-log" class="git-log"></div>
+            <button id="git-log-more" type="button" class="quiet" hidden>더 보기</button>
+          </details>
+        </div>
+      </div>
       <div class="side-footer">
         <button id="graph-open" type="button" class="graph-shortcut">
           <span class="graph-shortcut-icon" aria-hidden="true">
@@ -1966,6 +2068,14 @@
       <p id="invite-error" class="ws-error" role="alert" hidden></p>
       <div id="workspace-members-list" class="ws-list"></div>
     </section>
+  </dialog>
+
+  <dialog id="git-viewer" class="workspace-dialog git-viewer">
+    <div class="dialog-head">
+      <h2 id="git-viewer-title">변경 내용</h2>
+      <button id="git-viewer-close" type="button" aria-label="닫기">×</button>
+    </div>
+    <div id="git-viewer-body" class="git-viewer-body"></div>
   </dialog>
 
   <dialog id="account-dialog" class="workspace-dialog">

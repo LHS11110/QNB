@@ -18,7 +18,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import agentlink, auth, mcp_pairing, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
+from . import agentlink, auth, gitops, wsearch, mcp_pairing, catagents, catdb, catdb_store, category, channels, codegraph, collab, gitstatus, identity, mailer, mcp_server, planner, reviews, runtime, stepper, store, verification, visualize, vmmetrics, memdb
 from .runtime import RequestError
 
 app = Flask(__name__)
@@ -1414,14 +1414,12 @@ def terminal_init_command(actor_id, account_name, actor_email, marker):
     """Per-user shell account inside the shared VM: own HOME, USER, prompt, whoami and git identity."""
     from shlex import quote
 
-    home = f"/var/tmp/qnb-home-u{int(actor_id)}"
-    name = re.sub(r"[\x00-\x1f\x7f$`\"'\\/]", "", account_name or "").strip()
-    name = re.sub(r"\s+", "_", name)[:40] or f"user{actor_id}"
+    home, name, email = gitops.identity(actor_id, account_name, actor_email)
     user = quote(name)
     ps1 = quote(name.replace("\\", "") + "@qnb:\\w$ ")
     whoami_lines = " ".join(quote(line) for line in ("#!/bin/sh", 'printf "%s\\n" "${USER:-workspace}"'))
     git_name = quote(name)
-    git_email = quote(actor_email or f"user{actor_id}@qnb.local")
+    git_email = quote(email)
     return (
         f" mkdir -p {home}/.config {home}/.cache {home}/.local/bin {home}/.local/share {home}/.local/state {home}/.npm-global"
         f" && chmod 700 {home}"
@@ -1566,9 +1564,9 @@ def vm_operation(ws, data):
     if resource == "visualize":
         return visualize_operation(data)
     if resource == "git":
-        if data.get("operation") != "status":
-            raise RequestError("지원하지 않는 Git 작업입니다.")
-        return gitstatus.status(g.workspace["vm_id"], data.get("path", "/"))
+        return git_operation(data)
+    if resource == "search":
+        return search_operation(data)
     if resource == "workspace":
         operation = data.get("operation")
         if operation == "read":
@@ -1583,6 +1581,59 @@ def vm_operation(ws, data):
             return read_workspace(operation, data.get("path"), data.get("cursor", 0))
         return change_workspace(data)
     raise RequestError("지원하지 않는 VM 작업입니다.")
+
+
+def git_actor():
+    owner_id, actor_id = g.workspace["owner_id"], g.account["id"]
+    return {"id": actor_id, "email": g.account["email"],
+            "name": identity.workspace_account_name(owner_id, actor_id)}
+
+
+def git_operation(data):
+    """Explorer decorations ("status") and the Git panel (qnb/gitops.py)."""
+    vm_id = g.workspace["vm_id"]
+    operation = data.get("operation")
+    repo = data.get("repo", "/")
+    if operation == "status":
+        return gitstatus.status(vm_id, data.get("path", "/"))
+    if operation == "repos":
+        return gitops.repositories(vm_id)
+    if operation == "panel":
+        return gitops.status(vm_id, repo)
+    if operation == "stage":
+        return gitops.stage(vm_id, repo, data.get("paths"))
+    if operation == "unstage":
+        return gitops.unstage(vm_id, repo, data.get("paths"))
+    if operation == "discard":
+        return gitops.discard(vm_id, repo, data.get("paths"), untracked=data.get("untracked") is True)
+    if operation == "diff":
+        return gitops.diff(vm_id, repo, data.get("path"), staged=data.get("staged") is True,
+                           untracked=data.get("untracked") is True)
+    if operation == "commit":
+        return gitops.commit(vm_id, repo, git_actor(), data.get("message"),
+                             amend=data.get("amend") is True, stage_all=data.get("stageAll") is True)
+    if operation == "log":
+        return gitops.log(vm_id, repo, data.get("skip", 0), data.get("limit", 50))
+    if operation == "show":
+        return gitops.show(vm_id, repo, data.get("sha"))
+    if operation == "branches":
+        return gitops.branches(vm_id, repo)
+    if operation == "checkout":
+        return gitops.checkout(vm_id, repo, data.get("branch"), create=data.get("create") is True)
+    if operation == "init":
+        return gitops.init(vm_id, data.get("path", "/"))
+    if operation in ("fetch", "pull", "push"):
+        return gitops.sync(vm_id, repo, git_actor(), operation)
+    raise RequestError("지원하지 않는 Git 작업입니다.")
+
+
+def search_operation(data):
+    vm_id = g.workspace["vm_id"]
+    if data.get("mode") == "files":
+        return wsearch.find_files(vm_id, data.get("query"), data.get("folder", "/"))
+    return wsearch.grep(vm_id, data.get("query"), data.get("folder", "/"), regex=data.get("regex") is True,
+                        case=data.get("caseSensitive") is True, word=data.get("wholeWord") is True,
+                        include=data.get("include"))
 
 
 def stream_workspace_file(ws, file_path):

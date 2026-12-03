@@ -376,6 +376,87 @@ window.QNBPresence?.attach({
   resolveAnchor: resolvePointerAnchor,
 });
 
+/* ---- keeping a tab's text, its CRDT copy and the server's staged document in step ----
+ * Invariant: the editor text is the CRDT text plus local edits not committed yet. Remote changes are
+ * only applied after committing those edits (synchronously, so no keystroke can slip in between), and
+ * the editor then shows the CRDT text. tab.crdtVersion counts local CRDT changes; tab.crdtAcked is the
+ * newest one the server acknowledged, so anything newer is re-sent (every send carries the whole doc). */
+function commitLocalEdits(tab) {
+  if (!tab?.collabSession) return false;
+  const delta = tab.collabSession.applyLocalText(serialize(tab));
+  if (!delta.changed) return false;
+  tab.crdtVersion = (tab.crdtVersion || 0) + 1;
+  scheduleEditSync(tab);
+  return true;
+}
+
+function hasUnackedEdits(tab) {
+  return (tab.crdtVersion || 0) !== (tab.crdtAcked || 0);
+}
+
+/* Remember the CRDT text whenever the server is known to have everything this tab has: the base for
+ * re-applying this tab's own edits if the server ever loses the document (see reattachTab). */
+function noteInSync(tab) {
+  if (tab?.collabSession && !hasUnackedEdits(tab)) tab.syncBase = tab.collabSession.text;
+}
+
+/* Show text that came from the CRDT (remote edits, re-attach) in the tab and any editor showing it. */
+function showSyncedText(tab, nextText) {
+  if (tab.text === nextText) return;
+  tab.text = nextText;
+  if (isNotebook(tab.path) && !tab.jsonMode) {
+    try {
+      const parsed = JSON.parse(nextText);
+      if (parsed && Array.isArray(parsed.cells)) tab.notebook = parsed;
+    } catch {
+      tab.notebook = null;
+    }
+  }
+  if (isMultiColumn() && editorColumns.some((c) => c.path === tab.path) && !graphVisible) {
+    renderMultiColumns(true);
+  } else if (activeTab() === tab && !graphVisible) {
+    if (isNotebook(tab.path) && !tab.jsonMode) renderNotebook(tab);
+    else renderPlainFile(tab, true);
+  }
+}
+
+/* Attach this connection to an open tab's file again (after a reconnect, or when the server says the
+ * tab's copy is stale) and reconcile: merge when the server still has the same document; otherwise the
+ * server re-created it from disk, so take that and re-apply only edits it never acknowledged. */
+function reattachTab(tab) {
+  if (!tab?.collabSession) return Promise.resolve();
+  if (tab.reattaching) return tab.reattaching;
+  tab.reattaching = (async () => {
+    clearTimeout(tab.editDebounce);
+    tab.editDebounce = null;
+    commitLocalEdits(tab);
+    const data = await collabRequest("stage_open", { path: tab.path });
+    if (tabs.get(tab.path) !== tab) return;
+    commitLocalEdits(tab); // typed while waiting: still a pure local diff, the CRDT has not moved
+    const keepLocal = hasUnackedEdits(tab);
+    const sentVersion = tab.crdtVersion || 0;
+    const outcome = tab.collabSession.reconcile(data.docBase64, { base: keepLocal ? tab.syncBase : null });
+    tab.collabSid = collabSelfSessionId;
+    tab.collaborators = data.collaborators || [];
+    tab.fileId = data.fileId || tab.fileId;
+    tab.etag = data.etag || tab.etag;
+    tab.resourceId = data.resourceId || tab.resourceId;
+    showSyncedText(tab, outcome.text);
+    syncRemoteCursors(tab.path);
+    if (outcome.push) {
+      const res = await collabRequest("stage_edit", { path: tab.path, changesBase64: [], docBase64: tab.collabSession.toBase64() });
+      tab.dirty = Boolean(res?.dirty);
+    } else {
+      tab.dirty = Boolean(data.dirty);
+    }
+    tab.crdtAcked = Math.max(tab.crdtAcked || 0, sentVersion);
+    noteInSync(tab);
+    renderTabs();
+    if (!outcome.related && keepLocal) status(`${basename(tab.path)}: 연결이 끊긴 동안의 편집을 다시 적용했습니다.`);
+  })().finally(() => { tab.reattaching = null; });
+  return tab.reattaching;
+}
+
 function applyRemoteStagePatch(msg) {
   const path = msg.path;
   stagedFilesState.set(path, {
@@ -393,30 +474,17 @@ function applyRemoteStagePatch(msg) {
   if (msg.originSessionId !== collabSelfSessionId) {
     let nextText = msg.text;
     if (tab.collabSession) {
+      // keystrokes still waiting for the edit debounce go into the CRDT first, or the remote text
+      // (which cannot contain them yet) would replace them
+      commitLocalEdits(tab);
       nextText = tab.collabSession.applyRemotePatch(msg);
-    }
-    if (typeof nextText === "string" && tab.text !== nextText) {
-      tab.text = nextText;
-      if (isNotebook(path) && !tab.jsonMode) {
-        try {
-          const parsed = JSON.parse(nextText);
-          if (parsed && Array.isArray(parsed.cells)) {
-            tab.notebook = parsed;
-          }
-        } catch {
-          tab.notebook = null;
-        }
+      if (nextText === null) {
+        reattachTab(tab).catch((err) => status("실시간 동기화 오류: " + err.message, true));
+        return;
       }
-      if (isMultiColumn() && editorColumns.some((c) => c.path === tab.path) && !graphVisible) {
-        renderMultiColumns(true);
-      } else if (activeTab() === tab && !graphVisible) {
-        if (isNotebook(tab.path) && !tab.jsonMode) {
-          renderNotebook(tab);
-        } else {
-          renderPlainFile(tab, true);
-        }
-      }
+      noteInSync(tab);
     }
+    if (typeof nextText === "string") showSyncedText(tab, nextText);
     const who = msg.actor?.handle || msg.actor?.nickname || msg.actor?.email || "협업자";
     const kindLabel = msg.actor?.kind === "mcp" ? "[MCP 에이전트] " : "";
     if (activeTab() === tab || (isMultiColumn() && editorColumns.some((c) => c.path === tab.path))) {
@@ -471,6 +539,13 @@ function handleCollabEvent(msg) {
     renderActiveCollabBanner(activeTab());
     window.QNBPresence?.prune(workspaceClients.map((c) => c.sessionId));
     for (const path of tabs.keys()) syncRemoteCursors(path);
+    // tabs opened over an earlier connection are not attached to this one: the server would treat
+    // their files as closed (and re-create their documents), so attach them again
+    for (const t of tabs.values()) {
+      if (t.collabSession && t.collabSid && t.collabSid !== collabSelfSessionId) {
+        reattachTab(t).catch((err) => status(`${basename(t.path)} 다시 연결 실패: ${err.message}`, true));
+      }
+    }
     return;
   }
 
@@ -1804,6 +1879,8 @@ async function ensureTabLoaded(path) {
           dirty: Boolean(data.dirty),
           collaborators: data.collaborators || [],
           collabSession,
+          collabSid: collabSelfSessionId,
+          syncBase: collabSession?.text ?? null,
           jsonMode: false,
           feedback: new Map(),
         });
@@ -2050,17 +2127,27 @@ function renderTabs() {
 
 async function flushLocalEdit(tab) {
   if (!tab || !tab.collabSession) return;
-  const text = serialize(tab);
-  const delta = tab.collabSession.applyLocalText(text);
-  if (!delta.changed) return;
-  const res = await collabRequest("stage_edit", {
-    path: tab.path,
-    changesBase64: delta.changesBase64,
-    docBase64: delta.docBase64,
-  });
-  if (typeof res?.text === "string" && res.text !== tab.text) {
-    tab.text = res.text;
+  if (tab.reattaching) await tab.reattaching.catch(() => {});
+  if (tabs.get(tab.path) !== tab) return;
+  const delta = tab.collabSession.applyLocalText(serialize(tab));
+  if (delta.changed) tab.crdtVersion = (tab.crdtVersion || 0) + 1;
+  if (!hasUnackedEdits(tab)) return;
+  const sentVersion = tab.crdtVersion;
+  let res;
+  try {
+    res = await collabRequest("stage_edit", {
+      path: tab.path,
+      changesBase64: delta.changed ? delta.changesBase64 : [],
+      docBase64: delta.docBase64,
+    });
+  } catch (error) {
+    if (error.status === 410) return reattachTab(tab);
+    throw error;
   }
+  tab.crdtAcked = Math.max(tab.crdtAcked || 0, sentVersion);
+  noteInSync(tab);
+  // res.text is the server's merge at that moment and may lack keystrokes typed since: it is never
+  // written back here. Other people's edits arrive as stage_patch events and go through the CRDT.
   if (typeof res?.dirty === "boolean") {
     tab.dirty = res.dirty;
     renderTabs();
@@ -3316,7 +3403,14 @@ $("reload-file").onclick = () => {
     tab.dirty = Boolean(data.dirty);
     tab.notebook = null;
     tab.remoteChange = null;
-    if (data.docBase64) tab.collabSession = QNBEditing.CollabSession.fromBase64(data.docBase64);
+    if (data.docBase64) {
+      tab.collabSession = QNBEditing.CollabSession.fromBase64(data.docBase64);
+      tab.collabSid = collabSelfSessionId;
+      tab.crdtVersion = tab.crdtAcked = 0;
+      tab.syncBase = tab.collabSession.text;
+      clearTimeout(tab.editDebounce);
+      tab.editDebounce = null;
+    }
     renderWorkbench();
   });
 };
@@ -4108,13 +4202,16 @@ function editorInstanceForPath(filePath) {
   return tab ? editors.get(tab) || null : null;
 }
 
-async function openCodeLocation(path, line) {
+/* Open a file with the caret at line (1-based) and column (0-based, UTF-16), selecting `length` chars. */
+async function openCodeLocation(path, line, col = 0, length = 0) {
   await openFile(path);
   const editor = editorInstanceForPath(path);
   if (!editor || !line) return;
   const { doc } = editor.view.state;
-  const position = doc.line(Math.max(1, Math.min(doc.lines, line))).from;
-  editor.view.dispatch({ selection: { anchor: position }, scrollIntoView: true });
+  const info = doc.line(Math.max(1, Math.min(doc.lines, line)));
+  const from = Math.min(info.from + Math.max(0, col | 0), info.to);
+  const to = Math.min(from + Math.max(0, length | 0), info.to);
+  editor.view.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true });
   editor.view.focus();
 }
 

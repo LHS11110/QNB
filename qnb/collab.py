@@ -15,6 +15,9 @@ from . import runtime, store
 from .runtime import RequestError
 
 COLLAB_TEXT_LIMIT = 512 * 1024  # 512 KiB max for CRDT staged editing
+RETIRED_DOCS = 64  # unstaged documents kept per workspace so a later staging continues their history
+RETIRED_BYTES = 24 * 1024 * 1024
+STALE_DOC_STATUS = 410  # tells the client to re-open (re-attach) the file and reconcile its copy
 CRDT_SCRIPT = Path(__file__).with_name("crdt_daemon.cjs")
 
 
@@ -70,6 +73,9 @@ class CrdtBridge:
                         raise BrokenPipeError("CRDT worker EOF")
                     resp = json.loads(line)
                     if not resp.get("ok"):
+                        if resp.get("error") == "STALE_DOC":
+                            # the client holds a copy from before the file was re-staged: it must re-open
+                            raise RequestError("파일이 서버에서 다시 열려 편집 문서를 다시 맞춥니다.", STALE_DOC_STATUS)
                         raise RequestError(f"Automerge 병합 오류: {resp.get('error', 'unknown')}", 409)
                     return resp["result"]
                 except (BrokenPipeError, OSError, ValueError) as err:
@@ -139,6 +145,23 @@ class WorkspaceRoom:
     lock: RLock = field(default_factory=RLock)
     files: dict = field(default_factory=dict)  # path -> StagedFile
     clients: dict = field(default_factory=dict)  # session_id -> {"queue": Queue, "actor": dict}
+    # path -> (file_id, automerge_b64) of documents unstaged when their last user left, newest last.
+    # Staging the file again continues that history, so copies still open in a tab that lost its
+    # connection keep merging with the new staging instead of being refused as unrelated.
+    retired: dict = field(default_factory=dict)
+
+    def retire(self, entry):
+        self.retired.pop(entry.path, None)
+        self.retired[entry.path] = (entry.file_id, entry.automerge_b64)
+        size = sum(len(doc) for _, doc in self.retired.values())
+        while self.retired and (len(self.retired) > RETIRED_DOCS or size > RETIRED_BYTES):
+            oldest = next(iter(self.retired))
+            size -= len(self.retired.pop(oldest)[1])
+
+    def forget(self, path, *, children=False):
+        prefix = path.rstrip("/") + "/"
+        for key in [k for k in self.retired if k == path or (children and k.startswith(prefix))]:
+            del self.retired[key]
 
 
 def _actor_payload(account, *, kind="browser"):
@@ -318,8 +341,10 @@ class StagingManager:
             room.clients[session_id] = {"queue": q, "actor": actor}
             snapshot = self._room_snapshot_locked(room)
             joined = self._clients_event_locked(room)
-        # Clients that were already connected only received their own snapshot, so tell them.
-        self._broadcast(owner_id, joined, exclude_session=session_id)
+            # Clients that were already connected only received their own snapshot, so tell them.
+            # Events are queued while the room lock is held so that every client sees them in the
+            # order the room state changed.
+            self._broadcast(owner_id, joined, exclude_session=session_id)
         return q, snapshot
 
     def unregister_client(self, owner_id, session_id):
@@ -344,9 +369,9 @@ class StagingManager:
                         "activeCount": len(entry.active_sessions),
                     })
             left = self._clients_event_locked(room)
-        for ev in events:
-            self._broadcast(owner_id, ev)
-        self._broadcast(owner_id, left)
+            for ev in events:
+                self._broadcast(owner_id, ev)
+            self._broadcast(owner_id, left)
         return events
 
     @staticmethod
@@ -474,7 +499,17 @@ class StagingManager:
         if len(text.encode("utf-8")) > COLLAB_TEXT_LIMIT:
             raise RequestError("실시간 협업 편집은 512 KiB 이하 텍스트 파일만 지원합니다.", 413)
         file_id = data.get("fileId") or uuid.uuid4().hex
-        init_res = self.bridge.init_doc(file_id, text)
+        retired = room.retired.pop(file_path, None)
+        init_res = None
+        if retired is not None:
+            try:
+                # same document as the last staging, moved on to whatever is on disk now
+                init_res = self.bridge.update_text(retired[1], retired[0], text)
+                file_id = retired[0]
+            except RequestError:
+                init_res = None
+        if init_res is None:
+            init_res = self.bridge.init_doc(file_id, text)
         entry = StagedFile(
             owner_id=room.owner_id,
             vm_id=vm_id,
@@ -524,8 +559,8 @@ class StagingManager:
                 "collaborators": entry.collaborators(),
                 "activeCount": len(entry.active_sessions),
             }
-        if presence_event:
-            self._broadcast(owner_id, presence_event)
+            if presence_event:
+                self._broadcast(owner_id, presence_event)
         return payload
 
     def edit_file(
@@ -600,10 +635,9 @@ class StagingManager:
                 "etag": unstage_event.get("etag", entry.disk_etag) if unstage_event else entry.disk_etag,
                 "resourceId": unstage_event.get("resourceId", entry.disk_resource_id) if unstage_event else entry.disk_resource_id,
             }
-
-        self._broadcast(owner_id, patch_event)
-        if unstage_event:
-            self._broadcast(owner_id, unstage_event)
+            self._broadcast(owner_id, patch_event)
+            if unstage_event:
+                self._broadcast(owner_id, unstage_event)
         return result
 
     def update_cursor(self, owner_id, path, session_id, actor, cursor_line, cursor_col=None):
@@ -625,7 +659,7 @@ class StagingManager:
                 "collaborators": entry.collaborators(),
                 "activeCount": len(entry.active_sessions),
             }
-        self._broadcast(owner_id, ev, exclude_session=session_id)
+            self._broadcast(owner_id, ev, exclude_session=session_id)
 
     def save_file(self, workspace, path, actor):
         file_path = runtime.path(path)
@@ -653,6 +687,7 @@ class StagingManager:
                     self._persist_stage(entry)
                 else:
                     room.files.pop(file_path, None)
+                    room.retire(entry)
                     self._delete_stage_db(owner_id, file_path)
                     unstage_event = {
                         "type": "file_unstaged",
@@ -693,10 +728,10 @@ class StagingManager:
                     "dirty": False,
                     "staged": False,
                 }
-        if saved_event:
-            self._broadcast(owner_id, saved_event)
-        if unstage_event:
-            self._broadcast(owner_id, unstage_event)
+            if saved_event:
+                self._broadcast(owner_id, saved_event)
+            if unstage_event:
+                self._broadcast(owner_id, unstage_event)
         return result
 
     def _flush_and_unstage_locked(self, room: WorkspaceRoom, file_path: str, actor, *, reason="zero_users"):
@@ -723,6 +758,7 @@ class StagingManager:
             entry.dirty = False
             auto_saved = True
         room.files.pop(file_path, None)
+        room.retire(entry)
         self._delete_stage_db(room.owner_id, file_path)
         return {
             "type": "file_unstaged",
@@ -769,8 +805,8 @@ class StagingManager:
                         "autoSaved": False,
                         "unstaged": False,
                     }
-        if event:
-            self._broadcast(owner_id, event)
+            if event:
+                self._broadcast(owner_id, event)
         return result
 
     def mutate_fs(self, workspace, actor, operation, path, **kwargs):
@@ -841,6 +877,8 @@ class StagingManager:
             )
             prefix = file_path.rstrip("/") + "/"
             with room.lock:
+                room.forget(file_path, children=True)
+                room.forget(target, children=True)
                 moved = {}
                 for k in list(room.files.keys()):
                     if k == file_path or k.startswith(prefix):
@@ -861,11 +899,10 @@ class StagingManager:
                             "UPDATE staged_files SET path = ?, updated_at = unixepoch() WHERE owner_id = ? AND path = ?",
                             (new_p, owner_id, old_p),
                         )
-            ev = {
-                "type": "fs_event", "action": "rename",
-                "path": file_path, "target": target, "actor": actor,
-            }
-            self._broadcast(owner_id, ev)
+                self._broadcast(owner_id, {
+                    "type": "fs_event", "action": "rename",
+                    "path": file_path, "target": target, "actor": actor,
+                })
             return res | {"target": target}
 
         if operation == "delete":
@@ -887,9 +924,9 @@ class StagingManager:
                 for k in list(room.files.keys()):
                     if k == file_path or k.startswith(prefix):
                         room.files.pop(k, None)
+                room.forget(file_path, children=True)
                 self._delete_stage_db(owner_id, file_path, include_children=True)
-            ev = {"type": "fs_event", "action": "delete", "path": file_path, "actor": actor}
-            self._broadcast(owner_id, ev)
+                self._broadcast(owner_id, {"type": "fs_event", "action": "delete", "path": file_path, "actor": actor})
             return res
 
         raise RequestError("지원하지 않는 파일 작업입니다.")
